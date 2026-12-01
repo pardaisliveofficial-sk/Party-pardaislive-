@@ -790,6 +790,53 @@ async function r2() {
     publicBase: publicBase.replace(/\/$/, ''),
   };
 }
+export async function uploadReelViaServerProxy(params: {
+  authorizationHeader: string;
+  key: string;
+  contentType: string;
+  buffer: Buffer;
+}) {
+  const user = await verifiedUser({
+    body: {},
+    event: { headers: { authorization: params.authorizationHeader } },
+  });
+  const key = String(params.key || '').trim();
+  const contentType = String(params.contentType || 'video/mp4').split(';')[0].trim().toLowerCase();
+  if (!key || !key.startsWith(`reels/${user.uid}/`) || key.includes('..')) {
+    throw new Error('Invalid reel upload key.');
+  }
+  if (!['video/mp4', 'video/webm', 'video/quicktime'].includes(contentType)) {
+    throw new Error('Choose an MP4, WebM or MOV video.');
+  }
+  if (!params.buffer || params.buffer.length < 1 || params.buffer.length > 100 * 1024 * 1024) {
+    throw new Error('Video must be between 1 byte and 100 MB.');
+  }
+  const storage = await r2();
+  const client = new S3Client({
+    region: 'auto',
+    endpoint: `https://${storage.accountId}.r2.cloudflarestorage.com`,
+    credentials: {
+      accessKeyId: storage.accessKeyId,
+      secretAccessKey: storage.secretAccessKey,
+    },
+  });
+  await client.send(
+    new PutObjectCommand({
+      Bucket: storage.bucket,
+      Key: key,
+      Body: params.buffer,
+      ContentType: contentType,
+      CacheControl: 'public, max-age=31536000, immutable',
+    }),
+  );
+  return {
+    uploaded: true,
+    key,
+    publicUrl: `${storage.publicBase}/${key}`,
+    size: params.buffer.length,
+    contentType,
+  };
+}
 function hmac(key, value, encoding) {
   const digest = createHmac('sha256', key).update(value, 'utf8');
   return encoding === 'hex' ? digest.digest('hex') : digest.digest();
@@ -1713,8 +1760,8 @@ export const handler = router({
       await enforceUserAccess(db, user, ctx, 'live');
       const profileSnap = await db.collection('ppUsers').doc(user.uid).get();
       const profile = profileSnap.data() || {};
-      const host = { uid: user.uid, displayName: profile.displayName || user.name || 'Pardais Member', username: profile.username || '', publicId: profile.publicId || profile.uniqueId || profile.username || '', photoURL: profile.photoURL || '', level: Number(profile.level || profile.userLevel || 1), vipLevel: profile.vipLevel || '', vipLabel: profile.vipLabel || '', cameraOn: true };
-      const liveRef = await db.collection('ppLiveStreams').add({ ownerUid: user.uid, hostName: host.displayName, host, title, channel, agoraUid: uid, status: 'live', viewers: 0, startedAt: new Date() });
+      const host = { uid: user.uid, displayName: profile.displayName || user.name || 'Pardais Member', username: profile.username || '', publicId: profile.publicId || profile.uniqueId || profile.username || '', photoURL: profile.photoURL || '', level: Number(profile.level || profile.userLevel || 1), vipLevel: profile.vipLevel || '', vipLabel: profile.vipLabel || '', cameraOn: true, micOn: true };
+      const liveRef = await db.collection('ppLiveStreams').add({ ownerUid: user.uid, hostName: host.displayName, host, title, channel, agoraUid: uid, status: 'live', cameraOn: true, micOn: true, kickedUids: [], viewers: 0, startedAt: new Date() });
       return json({ ...rtc, liveId: liveRef.id, host });
     } catch (e) { return error(e instanceof Error ? e.message : 'Could not start live.', 500); }
   }],
@@ -1727,15 +1774,53 @@ export const handler = router({
       const snap = await db.collection('ppLiveStreams').doc(body.liveId).get();
       if (!snap.exists || snap.data()?.status !== 'live') return error('This live broadcast has ended.', 404);
       const live = snap.data()!;
+      const ownerUid = String(live.ownerUid);
+      if (user.uid !== ownerUid) {
+        const kickedUids: string[] = Array.isArray(live.kickedUids) ? live.kickedUids.map(String) : [];
+        if (kickedUids.includes(user.uid)) {
+          return error('You were removed from this live broadcast by the host.', 403);
+        }
+        const activeBlock = await getActiveHostBlock(db, ownerUid, user.uid);
+        if (activeBlock) {
+          return error(activeBlock.message || 'You are blocked from joining this host’s broadcasts.', 403);
+        }
+      }
       const effectiveChannel = String(live.cohostChannel || live.channel);
       const rtc = await agoraCredentials(effectiveChannel, makeUid(user.uid), 'audience');
-      const profileSnap = await db.collection('ppUsers').doc(String(live.ownerUid)).get();
+      const profileSnap = await db.collection('ppUsers').doc(ownerUid).get();
       const profile = profileSnap.data() || {};
-      const host = { ...(live.host || {}), uid: live.ownerUid, displayName: profile.displayName || live.hostName || 'Pardais Member', username: profile.username || '', publicId: profile.publicId || profile.uniqueId || profile.username || '', photoURL: profile.photoURL || '', level: Number(profile.level || profile.userLevel || 1), vipLevel: profile.vipLevel || '', vipLabel: profile.vipLabel || '', cameraOn: live.cameraOn !== false };
+      const host = { ...(live.host || {}), uid: ownerUid, displayName: profile.displayName || live.hostName || 'Pardais Member', username: profile.username || '', publicId: profile.publicId || profile.uniqueId || profile.username || '', photoURL: profile.photoURL || '', level: Number(profile.level || profile.userLevel || 1), vipLevel: profile.vipLevel || '', vipLabel: profile.vipLabel || '', cameraOn: live.cameraOn !== false, micOn: live.micOn !== false };
       const viewerProfile = (await db.collection('ppUsers').doc(user.uid).get()).data() || {};
-      const joinEvent = { uid: user.uid, name: viewerProfile.displayName || user.name || 'Member', level: Number(viewerProfile.level || viewerProfile.userLevel || 1), photoURL: viewerProfile.photoURL || '', createdAt: new Date() };
-      await snap.ref.collection('joinEvents').add(joinEvent);
-      const followSnap = await db.collection('ppReelFollows').doc(user.uid + '_' + String(live.ownerUid)).get();
+      const joinEvent = {
+        uid: user.uid,
+        name: viewerProfile.displayName || user.name || 'Member',
+        username: viewerProfile.username || '',
+        publicId: viewerProfile.publicId || viewerProfile.uniqueId || viewerProfile.username || '',
+        level: Number(viewerProfile.level || viewerProfile.userLevel || 1),
+        vipLabel: viewerProfile.vipLabel || viewerProfile.vipLevel || '',
+        photoURL: viewerProfile.photoURL || '',
+        createdAt: new Date(),
+      };
+      await Promise.all([
+        snap.ref.collection('joinEvents').add(joinEvent),
+        user.uid !== ownerUid
+          ? snap.ref.collection('viewers').doc(user.uid).set(
+              {
+                uid: user.uid,
+                name: joinEvent.name,
+                username: joinEvent.username,
+                publicId: joinEvent.publicId,
+                level: joinEvent.level,
+                vipLabel: joinEvent.vipLabel,
+                photoURL: joinEvent.photoURL,
+                joinedAt: new Date(),
+                lastSeenAt: new Date(),
+              },
+              { merge: true },
+            )
+          : Promise.resolve(),
+      ]);
+      const followSnap = await db.collection('ppReelFollows').doc(user.uid + '_' + ownerUid).get();
       await snap.ref.update({ viewers: (Number(live.viewers || 0) + 1) });
       let cohostSession: any = null;
       if (live.cohostSessionId) {
@@ -1754,6 +1839,8 @@ export const handler = router({
         ...rtc,
         liveId: body.liveId,
         host,
+        cameraOn: live.cameraOn !== false,
+        micOn: live.micOn !== false,
         viewers: Number(live.viewers || 0) + 1,
         heartCount: Number(live.heartCount || 0),
         startedAt: live.startedAt?.toDate?.()?.toISOString?.() || null,
@@ -1834,44 +1921,65 @@ export const handler = router({
   'POST /api/live/camera': [async (ctx) => {
     try {
       const user = await verifiedUser(ctx);
-      const body = (ctx.body || {}) as { liveId?: string; cameraOn?: boolean };
-      if (!body.liveId || typeof body.cameraOn !== 'boolean') return error('Live and camera state are required.', 400);
+      const body = (ctx.body || {}) as { liveId?: string; cameraOn?: boolean; micOn?: boolean };
+      if (!body.liveId || (typeof body.cameraOn !== 'boolean' && typeof body.micOn !== 'boolean')) {
+        return error('Live and camera or mic state are required.', 400);
+      }
       const { db } = await services();
       const ref = db.collection('ppLiveStreams').doc(body.liveId);
       const snap = await ref.get();
       if (!snap.exists || snap.data()?.ownerUid !== user.uid || snap.data()?.status !== 'live') return error('Active host session not found.', 404);
       const live = snap.data()!;
       const now = new Date();
-      await ref.update({ cameraOn: body.cameraOn, updatedAt: now });
+      const livePatch: Record<string, any> = { updatedAt: now };
+      if (typeof body.cameraOn === 'boolean') livePatch.cameraOn = body.cameraOn;
+      if (typeof body.micOn === 'boolean') livePatch.micOn = body.micOn;
+      await ref.update(livePatch);
       if (live.cohostSessionId) {
         const sRef = db.collection('ppLivePkSessions').doc(String(live.cohostSessionId));
         const sSnap = await sRef.get();
         if (sSnap.exists && sSnap.data()?.status !== 'ended') {
           const sd = sSnap.data()!;
-          if (sd.leftLiveId === body.liveId) {
-            await sRef.update({ 'leftHost.cameraOn': body.cameraOn, updatedAt: now }).catch(() => undefined);
-          } else if (sd.rightLiveId === body.liveId) {
-            await sRef.update({ 'rightHost.cameraOn': body.cameraOn, updatedAt: now }).catch(() => undefined);
+          const sidePrefix = sd.leftLiveId === body.liveId ? 'leftHost' : sd.rightLiveId === body.liveId ? 'rightHost' : '';
+          if (sidePrefix) {
+            const pkPatch: Record<string, any> = { updatedAt: now };
+            if (typeof body.cameraOn === 'boolean') pkPatch[`${sidePrefix}.cameraOn`] = body.cameraOn;
+            if (typeof body.micOn === 'boolean') pkPatch[`${sidePrefix}.micOn`] = body.micOn;
+            await sRef.update(pkPatch).catch(() => undefined);
           }
         }
       }
-      return json({ cameraOn: body.cameraOn });
-    } catch (e) { return error(e instanceof Error ? e.message : 'Could not update camera state.', 500); }
+      return json({
+        cameraOn: typeof body.cameraOn === 'boolean' ? body.cameraOn : live.cameraOn !== false,
+        micOn: typeof body.micOn === 'boolean' ? body.micOn : live.micOn !== false,
+      });
+    } catch (e) { return error(e instanceof Error ? e.message : 'Could not update media state.', 500); }
   }],
   'GET /api/live/status/:id': [async (ctx) => {
     try {
       const { db } = await services();
       const liveId = ctx.params.id;
+      const callerUid = String(ctx.query?.uid || '').trim();
       const snap = await db.collection('ppLiveStreams').doc(liveId).get();
       if (!snap.exists) return error('Live not found.', 404);
       const live = snap.data()!;
-      const [events, roomEventsSnap, recvInvSnap, sentInvSnap] = await Promise.all([
+      const ownerUid = String(live.ownerUid || '');
+      const [events, roomEventsSnap, recvInvSnap, sentInvSnap, viewersSnap, modUids, callerBlock] = await Promise.all([
         snap.ref.collection('joinEvents').orderBy('createdAt', 'desc').limit(1).get(),
         snap.ref.collection('roomEvents').orderBy('createdAtMs', 'desc').limit(5).get().catch(() => ({ docs: [] as any[] })),
         db.collection('ppLiveCohostInvites').where('toLiveId', '==', liveId).limit(15).get().catch(() => ({ docs: [] as any[] })),
         db.collection('ppLiveCohostInvites').where('fromLiveId', '==', liveId).limit(15).get().catch(() => ({ docs: [] as any[] })),
+        snap.ref.collection('viewers').orderBy('joinedAt', 'desc').limit(60).get().catch(() => ({ docs: [] as any[] })),
+        ownerUid ? getHostModeratorUidSet(db, ownerUid) : Promise.resolve(new Set<string>()),
+        callerUid && ownerUid && callerUid !== ownerUid ? getActiveHostBlock(db, ownerUid, callerUid) : Promise.resolve(null),
       ]);
-      const latestEntry = events.empty ? null : { id: events.docs[0].id, ...events.docs[0].data() };
+      const latestEntry = events.empty
+        ? null
+        : {
+            id: events.docs[0].id,
+            ...events.docs[0].data(),
+            isModerator: modUids.has(String(events.docs[0].data()?.uid || '')),
+          };
       const recentLevelUps = (roomEventsSnap.docs || [])
         .map((d: any) => ({
           id: d.id,
@@ -1879,6 +1987,24 @@ export const handler = router({
           createdAt: d.data().createdAt?.toDate?.()?.toISOString?.() || null,
         }))
         .filter((ev: any) => ev.type === 'level_up');
+
+      const kickedUids = Array.isArray(live.kickedUids) ? live.kickedUids.map(String) : [];
+      const viewersList = (viewersSnap.docs || [])
+        .map((d: any) => {
+          const vd = d.data() || {};
+          const vUid = String(vd.uid || d.id);
+          return {
+            uid: vUid,
+            name: String(vd.name || 'Member'),
+            username: String(vd.username || ''),
+            publicId: String(vd.publicId || ''),
+            photoURL: String(vd.photoURL || ''),
+            level: Number(vd.level || 1),
+            vipLabel: String(vd.vipLabel || ''),
+            isModerator: modUids.has(vUid),
+          };
+        })
+        .filter((v: any) => v.uid && !kickedUids.includes(v.uid));
 
       let cohostSession: any = null;
       if (live.cohostSessionId) {
@@ -1920,7 +2046,12 @@ export const handler = router({
       return json({
         status: live.status,
         cameraOn: live.cameraOn !== false,
-        viewers: Number(live.viewers || 0),
+        micOn: live.micOn !== false,
+        viewers: Math.max(Number(live.viewers || 0), viewersList.length),
+        viewersList,
+        moderatorUids: Array.from(modUids),
+        kickedUids,
+        callerBlocked: callerBlock || null,
         heartCount: Number(live.heartCount || 0),
         startedAt: live.startedAt?.toDate?.()?.toISOString?.() || null,
         effectiveChannel: String(live.cohostChannel || live.channel || ''),
@@ -2124,6 +2255,7 @@ export const handler = router({
             level: Number(fu.level || fu.userLevel || fLive.host?.level || 1),
             publicId: String(fu.publicId || fu.uniqueId || fu.username || ''),
             cameraOn: fLive.cameraOn !== false,
+            micOn: fLive.micOn !== false,
             winStreak: Number(fStats.currentStreak ?? fu.pkCurrentStreak ?? 0),
           },
           rightLiveId: tSnap.id,
@@ -2136,6 +2268,7 @@ export const handler = router({
             level: Number(tu.level || tu.userLevel || tLive.host?.level || 1),
             publicId: String(tu.publicId || tu.uniqueId || tu.username || ''),
             cameraOn: tLive.cameraOn !== false,
+            micOn: tLive.micOn !== false,
             winStreak: Number(tStats.currentStreak ?? tu.pkCurrentStreak ?? 0),
           },
           pkRequestedByUid: null,
@@ -2836,12 +2969,109 @@ export const handler = router({
       const body = (ctx.body || {}) as { liveId?: string; commentId?: string };
       if (!body.liveId || !body.commentId) return error('Comment is required.', 400);
       const { db } = await services();
-      const ref = db.collection('ppLiveStreams').doc(body.liveId).collection('comments').doc(body.commentId);
-      const snap = await ref.get();
-      if (!snap.exists || snap.data()?.uid !== user.uid) return error('You can only delete your own comment.', 403);
-      await ref.delete();
+      const liveRef = db.collection('ppLiveStreams').doc(body.liveId);
+      const [liveSnap, snap] = await Promise.all([
+        liveRef.get(),
+        liveRef.collection('comments').doc(body.commentId).get(),
+      ]);
+      if (!snap.exists) return error('Comment not found.', 404);
+      const ownerUid = String(liveSnap.data()?.ownerUid || '');
+      const modUids = ownerUid ? await getHostModeratorUidSet(db, ownerUid) : new Set<string>();
+      const canDelete =
+        snap.data()?.uid === user.uid ||
+        (ownerUid && ownerUid === user.uid) ||
+        modUids.has(user.uid);
+      if (!canDelete) return error('You can only delete your own comment.', 403);
+      await snap.ref.delete();
       return json({ deleted: true });
     } catch (e) { return error(e instanceof Error ? e.message : 'Could not delete comment.', 500); }
+  }],
+  'POST /api/live/moderate': [async (ctx) => {
+    try {
+      const user = await verifiedUser(ctx);
+      const body = (ctx.body || {}) as {
+        liveId?: string;
+        targetUid?: string;
+        action?: 'kick_broadcast' | 'ban_24h' | 'ban_15d' | 'permanent_block';
+      };
+      if (!body.liveId || !body.targetUid || !body.action) {
+        return error('Live ID, target user, and action are required.', 400);
+      }
+      const { db } = await services();
+      const liveRef = db.collection('ppLiveStreams').doc(body.liveId);
+      const liveSnap = await liveRef.get();
+      if (!liveSnap.exists) return error('Live broadcast not found.', 404);
+      const live = liveSnap.data()!;
+      const ownerUid = String(live.ownerUid || '');
+      if (body.targetUid === ownerUid) return error('Cannot moderate the host.', 400);
+      const modUids = await getHostModeratorUidSet(db, ownerUid);
+      const isHostActor = ownerUid === user.uid;
+      const isModActor = modUids.has(user.uid);
+      if (!isHostActor && !isModActor) return error('Host or moderator permission required.', 403);
+      if (isModActor && !isHostActor && modUids.has(body.targetUid)) {
+        return error('Moderators cannot moderate another moderator.', 403);
+      }
+      const kickedUids: string[] = Array.isArray(live.kickedUids) ? live.kickedUids.map(String) : [];
+      if (!kickedUids.includes(body.targetUid)) kickedUids.push(body.targetUid);
+      await Promise.all([
+        liveRef.update({ kickedUids, updatedAt: new Date() }),
+        liveRef.collection('viewers').doc(body.targetUid).delete().catch(() => undefined),
+      ]);
+      const now = new Date();
+      if (body.action === 'ban_24h' || body.action === 'ban_15d' || body.action === 'permanent_block') {
+        const durationMs =
+          body.action === 'ban_24h'
+            ? 24 * 60 * 60 * 1000
+            : body.action === 'ban_15d'
+              ? 15 * 24 * 60 * 60 * 1000
+              : null;
+        const expiresAt = durationMs ? new Date(now.getTime() + durationMs) : null;
+        const targetSnap = await db.collection('ppUsers').doc(body.targetUid).get();
+        const targetData = targetSnap.data() || {};
+        await db.collection('ppHostBlocks').doc(`${ownerUid}_${body.targetUid}`).set(
+          {
+            hostUid: ownerUid,
+            targetUid: body.targetUid,
+            targetName: targetData.displayName || 'Member',
+            targetPhotoURL: targetData.photoURL || '',
+            targetPublicId: targetData.publicId || targetData.username || '',
+            type: body.action,
+            blockedByUid: user.uid,
+            createdAt: now,
+            expiresAt,
+            active: true,
+          },
+          { merge: true },
+        );
+      }
+      const label =
+        body.action === 'kick_broadcast'
+          ? 'User kicked from this live broadcast.'
+          : body.action === 'ban_24h'
+            ? 'User banned for 24 hours.'
+            : body.action === 'ban_15d'
+              ? 'User banned for 15 days.'
+              : 'User permanently blocked from your broadcasts.';
+      return json({ ok: true, message: label });
+    } catch (e) { return error(e instanceof Error ? e.message : 'Could not apply moderation action.', 500); }
+  }],
+  'POST /api/live/report': [async (ctx) => {
+    try {
+      const user = await verifiedUser(ctx);
+      const body = (ctx.body || {}) as { liveId?: string; targetUid?: string; reason?: string };
+      if (!body.targetUid) return error('Target user is required.', 400);
+      const { db } = await services();
+      await db.collection('ppReports').add({
+        reporterUid: user.uid,
+        targetUid: body.targetUid,
+        liveId: body.liveId || '',
+        source: 'live_broadcast',
+        reason: String(body.reason || 'Inappropriate behavior').slice(0, 200),
+        status: 'open',
+        createdAt: new Date(),
+      });
+      return json({ reported: true });
+    } catch (e) { return error(e instanceof Error ? e.message : 'Could not submit report.', 500); }
   }],
   'GET /api/live/comments/:id': [async (ctx) => {
     try {
@@ -3719,7 +3949,14 @@ export const handler = router({
       const { db } = await services();
       const ref = db.collection('ppPartyRooms').doc(ctx.params.id);
       const snap = await ref.get();
-      if (!snap.exists || snap.data()?.status !== 'active') return error('Party room is no longer active.', 404);
+      if (!snap.exists) return json({ status: 'ended', ended: true, roomTitle: '' });
+      if (snap.data()?.status !== 'active') {
+        return json({
+          status: 'ended',
+          ended: true,
+          roomTitle: String(snap.data()?.title || 'Party Room'),
+        });
+      }
       const room = snap.data()!;
       const ownerUid = String(room.ownerUid);
       const callerUid = String(ctx.query?.uid || '').trim();

@@ -617,7 +617,9 @@ export default function PartyRoomConnected({
   const [replyTo, setReplyTo] = useState<any>(null);
   const [editing, setEditing] = useState<any>(null);
 
-  // Gifts
+  // Gifts & Room Lifecycle Modals
+  const [closeRoomConfirmOpen, setCloseRoomConfirmOpen] = useState(false);
+  const [roomEndedOverlay, setRoomEndedOverlay] = useState(false);
   const [giftOpen, setGiftOpen] = useState(false);
   const [giftClosing, setGiftClosing] = useState(false);
   const closeGiftSheet = () => {
@@ -1332,6 +1334,25 @@ export default function PartyRoomConnected({
           api.get('/api/party/room/comments/' + roomId + '?limit=80'),
         ]);
         if (!alive) return;
+
+        // Real-time Room Ended detection for Guests -> show clear overlay and auto-exit!
+        if (state.data?.status === 'ended' || state.data?.ended === true) {
+          if (!ejectedRef.current) {
+            ejectedRef.current = true;
+            await stopLocalRtcMusic();
+            await stopAndCloseLocalMic(true);
+            const activeClient = clientRef.current;
+            clientRef.current = null;
+            await safeLeaveAgoraClient(activeClient);
+            if (!isHost) {
+              setRoomEndedOverlay(true);
+              window.setTimeout(() => onClose(), 2600);
+            } else {
+              onClose();
+            }
+          }
+          return;
+        }
 
         // Real-time Kick / Timed Ban / Permanent Block Enforcement!
         if (!isHost && currentUid && !ejectedRef.current) {
@@ -2143,8 +2164,11 @@ export default function PartyRoomConnected({
           <button
             type="button"
             className="pr-close-btn"
-            aria-label="Exit party room"
-            onClick={() => void leave()}
+            aria-label={isHost ? 'Close party room' : 'Exit party room'}
+            onClick={() => {
+              if (isHost) setCloseRoomConfirmOpen(true);
+              else void leave();
+            }}
           >
             <X size={18} />
           </button>
@@ -3285,132 +3309,152 @@ export default function PartyRoomConnected({
               aria-label="Send a Gift"
             >
               <div className="party-gift-handle" aria-hidden="true" />
-              <header>
-                <div>
-                  <small>PARTY GIFTS</small>
-                  <b><Gift /> Send a Gift</b>
+              <div className="party-gift-header-wallet">
+                <div className="party-gift-title-inline">
+                  <Gift size={15} />
+                  <b>Send a Gift</b>
                 </div>
-                <button
-                  type="button"
-                  aria-label="Close gift sheet"
-                  onClick={closeGiftSheet}
-                >
-                  <X />
-                </button>
-              </header>
-
-              <div className="party-gift-wallet">
-                <span>
-                  <Coins />
-                  <b>{coinBalance.toLocaleString()}</b>
-                  <small>Coins</small>
-                </span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setGiftOpen(false);
-                    setGiftClosing(false);
-                    onOpenWallet();
-                  }}
-                >
-                  <Plus /> Add Coins
-                </button>
+                <div className="party-gift-wallet-inline">
+                  <span>
+                    <Coins size={13} />
+                    <b>{coinBalance.toLocaleString()}</b>
+                  </span>
+                  <button
+                    type="button"
+                    className="party-gift-add-btn"
+                    onClick={() => {
+                      setGiftOpen(false);
+                      setGiftClosing(false);
+                      onOpenWallet();
+                    }}
+                  >
+                    <Plus size={12} /> Add Coins
+                  </button>
+                  <button
+                    type="button"
+                    className="party-gift-close-btn"
+                    aria-label="Close gift sheet"
+                    onClick={closeGiftSheet}
+                  >
+                    <X size={17} />
+                  </button>
+                </div>
               </div>
 
               <div className="party-gift-top-controls">
-                <div className="party-gift-recipient-block">
-                  <div className="party-gift-recipient-heading">
-                    <b>Send to · {activeRecipients.length} selected</b>
-                    {eligibleUids.length > 1 && (
-                      <button
-                        type="button"
-                        className={activeRecipients.length === eligibleUids.length ? 'selected' : ''}
-                        onClick={() => setSelectedRecipients(activeRecipients.length === eligibleUids.length ? [] : eligibleUids)}
-                      >
-                        {activeRecipients.length === eligibleUids.length ? 'Clear all' : 'Select all'}
-                      </button>
-                    )}
-                  </div>
+                <div className="party-gift-recipient-strip">
                   <div className="party-gift-recipients">
                     {eligibleRecipients.map((person) => (
                       <button
                         type="button"
                         key={person.uid}
                         className={activeRecipients.includes(person.uid) ? 'selected' : ''}
-                        onClick={() => setSelectedRecipients((current) => current.includes(person.uid) ? current.filter((uid) => uid !== person.uid) : [...current.filter((u) => u !== currentUserUid), person.uid])}
+                        onClick={() =>
+                          setSelectedRecipients((current) =>
+                            current.includes(person.uid)
+                              ? current.filter((uid) => uid !== person.uid)
+                              : [...current.filter((u) => u !== currentUserUid), person.uid],
+                          )
+                        }
+                        title={person.isHost ? 'Host' : person.name}
                       >
-                        <span>{person.photoURL ? <img src={person.photoURL} alt="" referrerPolicy="no-referrer" /> : (person.name || 'P').slice(0, 1)}</span>
-                        <small>{person.isHost ? 'Host' : person.name}</small>
+                        <span>
+                          {person.photoURL ? (
+                            <img src={person.photoURL} alt="" referrerPolicy="no-referrer" />
+                          ) : (
+                            (person.name || 'P').slice(0, 1)
+                          )}
+                        </span>
                         {activeRecipients.includes(person.uid) && <i>✓</i>}
                       </button>
                     ))}
-                    {!eligibleRecipients.length && <small className="pp-muted-hint">Wait for another member to join before gifting.</small>}
-                  </div>
-                </div>
-
-                <footer className="party-gift-send-row">
-                  <div className="party-gift-send-meta">
-                    <span>
-                      {effectiveRecipientCount} recipient(s) × <b>{requiredCoins.toLocaleString()} Coins</b>
-                      {selectedCombo > 1 ? ` (x${selectedCombo})` : ' / tap'}
-                    </span>
-                    {selectedGift && effectiveRecipientCount > 0 && (
-                      <small className={remainingCoins < 0 ? 'is-danger' : 'is-ok'}>
-                        {remainingCoins >= 0
-                          ? `Bal after: ${remainingCoins.toLocaleString()}`
-                          : `Short ${Math.abs(remainingCoins).toLocaleString()} Coins`}
-                      </small>
+                    {!eligibleRecipients.length && (
+                      <small className="pp-muted-hint">No recipients yet</small>
                     )}
                   </div>
-                  <button
-                    type="button"
-                    disabled={!canAffordSelection || giftBusy}
-                    onClick={() => { unlockGiftAudio(); sendGift(); }}
-                  >
-                    {giftBusy
-                      ? 'SENDING…'
-                      : requiredCoins > coinBalance
-                      ? 'LOW COINS'
-                      : selectedCombo > 1
-                      ? `SEND x${selectedCombo}`
-                      : 'SEND GIFT'}
-                  </button>
-                </footer>
+                  {eligibleUids.length > 1 && (
+                    <button
+                      type="button"
+                      className={`party-gift-selectall-btn ${activeRecipients.length === eligibleUids.length ? 'selected' : ''}`}
+                      onClick={() =>
+                        setSelectedRecipients(
+                          activeRecipients.length === eligibleUids.length ? [] : eligibleUids,
+                        )
+                      }
+                    >
+                      {activeRecipients.length === eligibleUids.length ? 'Clear' : 'All'}
+                    </button>
+                  )}
+                </div>
 
                 <div className="party-gift-tools-row">
                   <div className="party-gift-combo-inline" aria-label="Gift combo multiplier">
-                    <span className="pp-combo-inline-tag">
-                      Combo{giftComboCount > 0 ? ` ${giftComboCount}×` : ''}
-                    </span>
-                    {([1, 2, 3, 5, 10, 20] as const).map((qty) => {
-                      const comboCost = selectedUnitCoins > 0 ? selectedUnitCoins * qty * Math.max(1, effectiveRecipientCount) : 0;
-                      const comboTooExpensive = comboCost > 0 && comboCost > coinBalance;
-                      return (
-                        <button
-                          type="button"
-                          key={qty}
-                          className={`pp-combo-pill ${selectedCombo === qty ? 'selected' : ''} ${comboTooExpensive ? 'is-unaffordable' : ''}`}
-                          onClick={() => setSelectedCombo(qty)}
-                        >
-                          x{qty}
-                        </button>
-                      );
-                    })}
+                    {([1, 2, 3, 5, 10, 20] as const).map((qty) => (
+                      <button
+                        type="button"
+                        key={qty}
+                        className={`pp-combo-pill ${selectedCombo === qty ? 'selected' : ''}`}
+                        onClick={() => setSelectedCombo(qty)}
+                      >
+                        ×{qty}
+                      </button>
+                    ))}
                   </div>
                   <div className="party-gift-sort-row">
-                    <button type="button" className={giftSort === 'asc' ? 'selected' : ''} onClick={() => setGiftSort('asc')}>
-                      <ArrowUp /> Low to High
+                    <button
+                      type="button"
+                      className={giftSort === 'asc' ? 'selected' : ''}
+                      onClick={() => setGiftSort('asc')}
+                      title="Low to High"
+                    >
+                      <ArrowUp size={11} /> Low
                     </button>
-                    <button type="button" className={giftSort === 'desc' ? 'selected' : ''} onClick={() => setGiftSort('desc')}>
-                      <ArrowDown /> High to Low
+                    <button
+                      type="button"
+                      className={giftSort === 'desc' ? 'selected' : ''}
+                      onClick={() => setGiftSort('desc')}
+                      title="High to Low"
+                    >
+                      <ArrowDown size={11} /> High
                     </button>
                   </div>
+                  <button
+                    type="button"
+                    className={`party-gift-send-cta ${!canAffordSelection ? 'is-dimmed' : ''}`}
+                    disabled={giftBusy}
+                    onClick={() => {
+                      if (!selectedGift) {
+                        notify('Select a gift first.');
+                        return;
+                      }
+                      if (!activeRecipients.length) {
+                        notify('Select at least one recipient to send a gift.');
+                        return;
+                      }
+                      if (coinBalance <= 0 || requiredCoins > coinBalance) {
+                        notify('Insufficient coins. Please add coins to send this gift.');
+                        return;
+                      }
+                      unlockGiftAudio();
+                      sendGift();
+                    }}
+                  >
+                    {giftBusy
+                      ? 'SENDING…'
+                      : selectedCombo > 1
+                      ? `SEND ×${selectedCombo}`
+                      : 'SEND GIFT'}
+                  </button>
                 </div>
               </div>
 
               <div className="party-gift-grid" aria-label="Gift catalog">
                 {[...giftCatalog]
-                  .sort((a, b) => giftSort === 'asc' ? Number(a.coins || a.coinValue || 0) - Number(b.coins || b.coinValue || 0) : Number(b.coins || b.coinValue || 0) - Number(a.coins || a.coinValue || 0))
+                  .sort((a, b) =>
+                    giftSort === 'asc'
+                      ? Number(a.coins || a.coinValue || 0) - Number(b.coins || b.coinValue || 0)
+                      : Number(b.coins || b.coinValue || 0) - Number(a.coins || a.coinValue || 0),
+                  )
                   .map((gift) => {
                     const price = Math.max(0, Math.floor(Number(gift.coins || gift.coinValue || 0)));
                     const requiredForGift = price * multiplierForGrid;
@@ -3419,15 +3463,18 @@ export default function PartyRoomConnected({
                       <button
                         type="button"
                         key={gift.id}
-                        disabled={unaffordable}
-                        aria-disabled={unaffordable}
                         className={`${selectedGift?.id === gift.id ? 'selected' : ''} ${unaffordable ? 'is-unaffordable' : ''}`}
-                        onClick={() => { if (!unaffordable) setSelectedGift(gift); }}
+                        onClick={() => setSelectedGift(gift)}
                       >
-                        <span className="party-gift-thumb">{gift.thumbnailUrl || gift.imageUrl ? <img src={gift.thumbnailUrl || gift.imageUrl} alt={gift.name} referrerPolicy="no-referrer" /> : '🎁'}</span>
+                        <span className="party-gift-thumb">
+                          {gift.thumbnailUrl || gift.imageUrl ? (
+                            <img src={gift.thumbnailUrl || gift.imageUrl} alt={gift.name} referrerPolicy="no-referrer" />
+                          ) : (
+                            '🎁'
+                          )}
+                        </span>
                         <b>{gift.name}</b>
                         <small>{price.toLocaleString()} Coins</small>
-                        {unaffordable && <em className="pp-gift-lock-tag">Low Coins</em>}
                       </button>
                     );
                   })}
@@ -3620,6 +3667,48 @@ export default function PartyRoomConnected({
               )}
             </div>
           </section>
+        </div>
+      )}
+      {/* HOST CLOSE ROOM CONFIRMATION DIALOG */}
+      {isHost && closeRoomConfirmOpen && (
+        <div className="pp-exit-confirm-backdrop" onClick={() => setCloseRoomConfirmOpen(false)}>
+          <div className="pp-exit-confirm-card" onClick={(e) => e.stopPropagation()} role="alertdialog" aria-modal="true">
+            <h3>Close Party Room?</h3>
+            <p>Do you want to close this room? All seated guests and viewers will be disconnected.</p>
+            <div className="pp-exit-confirm-actions">
+              <button
+                type="button"
+                className="pp-exit-cancel-btn"
+                onClick={() => setCloseRoomConfirmOpen(false)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="pp-exit-danger-btn"
+                onClick={() => {
+                  setCloseRoomConfirmOpen(false);
+                  void leave();
+                }}
+              >
+                Yes, Close Room
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* GUEST ROOM ENDED OVERLAY */}
+      {roomEndedOverlay && (
+        <div className="pp-ended-overlay" role="status" aria-live="assertive">
+          <div className="pp-ended-card">
+            <span className="pp-ended-badge">PARTY ENDED</span>
+            <h3>This room has ended</h3>
+            <p>The host has closed this party room. Returning you to the home feed…</p>
+            <button type="button" className="pp-ended-btn" onClick={() => onClose()}>
+              Back to Home
+            </button>
+          </div>
         </div>
       )}
     </section>

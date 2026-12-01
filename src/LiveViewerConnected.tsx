@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { IAgoraRTCClient, IRemoteVideoTrack } from 'agora-rtc-sdk-ng';
 import { createLiveAgoraClient, safeLeaveAgoraClient } from './lib/agoraClient';
-import { api } from './lib/apiClient';
+import { api, resolveMediaUrl } from './lib/apiClient';
 import { auth } from './firebase';
 import { useScreenWakeLock } from './lib/wakeLock';
 import {
@@ -9,6 +9,7 @@ import {
   Coins,
   Gift,
   Heart,
+  MicOff,
   Pencil,
   Reply,
   Send,
@@ -23,9 +24,16 @@ import {
   Zap,
 } from 'lucide-react';
 import LivePkStage, { type PkMvpItem, type PkSessionData } from './components/LivePkStage';
+import LiveMemberSheets, { type LiveViewerPerson } from './components/LiveMemberSheets';
 
 type LiveItem = { id: string; hostName?: string; title?: string; ownerUid?: string; host?: any };
-type Props = { live: LiveItem; onClose: () => void; notify: (message: string) => void };
+type Props = {
+  live: LiveItem;
+  onClose: () => void;
+  notify: (message: string) => void;
+  onVisitProfile?: (user: { uid: string; displayName?: string; photoURL?: string; username?: string }) => void;
+  onOpenChat?: () => void;
+};
 type LiveGiftItem = { id?: string; name: string; coins: number; imageUrl?: string };
 
 const FALLBACK_LIVE_GIFTS: LiveGiftItem[] = [
@@ -39,7 +47,7 @@ const FALLBACK_LIVE_GIFTS: LiveGiftItem[] = [
 
 const COMBO_OPTIONS = [1, 2, 3, 5, 10, 20] as const;
 
-export default function LiveViewerConnected({ live, onClose, notify }: Props) {
+export default function LiveViewerConnected({ live, onClose, notify, onVisitProfile, onOpenChat }: Props) {
   useScreenWakeLock(true);
   const soloVideoRef = useRef<HTMLDivElement>(null);
   const leftVideoRef = useRef<HTMLDivElement>(null);
@@ -51,6 +59,10 @@ export default function LiveViewerConnected({ live, onClose, notify }: Props) {
 
   const [errorText, setErrorText] = useState('');
   const [viewers, setViewers] = useState(0);
+  const [viewersList, setViewersList] = useState<LiveViewerPerson[]>([]);
+  const [moderatorUids, setModeratorUids] = useState<string[]>([]);
+  const [viewersOpen, setViewersOpen] = useState(false);
+  const [inspectedUser, setInspectedUser] = useState<LiveViewerPerson | null>(null);
   const [host, setHost] = useState<any>(live.host || {});
   const [comments, setComments] = useState<any[]>([]);
   const [comment, setComment] = useState('');
@@ -73,6 +85,7 @@ export default function LiveViewerConnected({ live, onClose, notify }: Props) {
   const [giftBusy, setGiftBusy] = useState(false);
   const [elapsed, setElapsed] = useState(0);
   const [cameraOn, setCameraOn] = useState(true);
+  const [micOn, setMicOn] = useState(true);
   const [heartCount, setHeartCount] = useState(0);
   const [hearts, setHearts] = useState<number[]>([]);
   const [streamEnded, setStreamEnded] = useState(false);
@@ -270,6 +283,8 @@ export default function LiveViewerConnected({ live, onClose, notify }: Props) {
         const data = response.data;
         if (cancelled) return;
         setHost(data.host || {});
+        setCameraOn(data.cameraOn !== false && data.host?.cameraOn !== false);
+        setMicOn(data.micOn !== false && data.host?.micOn !== false);
         setGiftTargetUid(String(data.host?.uid || live.ownerUid || ''));
         setViewers(data.viewers || 0);
         setFollowing(Boolean(data.following));
@@ -328,16 +343,33 @@ export default function LiveViewerConnected({ live, onClose, notify }: Props) {
         .catch(() => {});
     const checkStatus = async () => {
       try {
-        const r = await api.get('/api/live/status/' + live.id);
+        const uidParam = auth.currentUser?.uid ? '?uid=' + encodeURIComponent(auth.currentUser.uid) : '';
+        const r = await api.get('/api/live/status/' + live.id + uidParam);
         if (!alive) return;
         const d = r.data || {};
         setCameraOn(d.cameraOn !== false);
+        setMicOn(d.micOn !== false);
         setViewers(Number(d.viewers || 0));
+        if (Array.isArray(d.viewersList)) setViewersList(d.viewersList);
+        if (Array.isArray(d.moderatorUids)) setModeratorUids(d.moderatorUids);
         setHeartCount(Number(d.heartCount || 0));
         setCohostSession(d.cohostSession || null);
         if (d.startedAt) {
           const start = Date.parse(d.startedAt);
           if (Number.isFinite(start)) started.current = start;
+        }
+
+        // Real-time Kick / Ban / Block Enforcement!
+        const myUidNow = auth.currentUser?.uid || '';
+        const kickedUids: string[] = Array.isArray(d.kickedUids) ? d.kickedUids : [];
+        if (myUidNow && !exitStarted && (d.callerBlocked || kickedUids.includes(myUidNow))) {
+          exitStarted = true;
+          const activeClient = clientRef.current;
+          clientRef.current = null;
+          void safeLeaveAgoraClient(activeClient);
+          notify(d.callerBlocked?.message || 'You were removed from this live broadcast by moderation.');
+          onCloseRef.current();
+          return;
         }
 
         // Switch Agora audience channel seamlessly when host enters or exits 1v1 co-host
@@ -627,9 +659,22 @@ export default function LiveViewerConnected({ live, onClose, notify }: Props) {
       {!isCohost ? (
         <div className="solo-camera-backdrop pp-live-video" ref={soloVideoRef}>
           {!cameraOn && (
-            <div className="pp-camera-off">
-              <img src={host.photoURL || '/resources/pardais-party-app-icon.png'} alt="Host" />
-              <span><VideoOff /> Camera Off</span>
+            <div className="pp-camera-off pp-camera-off-fullscreen">
+              <img
+                src={resolveMediaUrl(host.photoURL || '') || '/resources/pardais-party-app-icon.png'}
+                alt="Host"
+                referrerPolicy="no-referrer"
+              />
+            </div>
+          )}
+          {(!cameraOn || !micOn) && (
+            <div className="pp-solo-media-badges">
+              {!cameraOn && (
+                <span className="pp-media-status-pill"><VideoOff size={12} /> Cam Off</span>
+              )}
+              {!micOn && (
+                <span className="pp-media-status-pill is-mic"><MicOff size={12} /> Mic Off</span>
+              )}
             </div>
           )}
           <div className="solo-camera-shade" />
@@ -672,8 +717,9 @@ export default function LiveViewerConnected({ live, onClose, notify }: Props) {
         </div>
       )}
 
+      {/* Lower-50% Party-Style Joining Entry Banner */}
       {entry && (
-        <div className={'party-entry-banner ' + (Number(entry.level || 1) > 10 ? 'premium' : 'normal')}>
+        <div className={`party-entry-banner pp-live-entry-lower ${Number(entry.level || 1) > 10 ? 'premium' : 'normal'}`}>
           <span>👋</span>
           <div><b>{entry.name}</b><small>joined the live · LV.{entry.level || 1}</small></div>
           <i>JOINED</i>
@@ -682,13 +728,37 @@ export default function LiveViewerConnected({ live, onClose, notify }: Props) {
 
       <header className="experience-top solo-host-top">
         <div className="pp-live-top-left">
-          <div className="solo-host-identity pp-live-host">
-            <img src={host.photoURL || '/resources/pardais-party-app-icon.png'} alt="" />
+          <div
+            className="solo-host-identity pp-live-host"
+            role="button"
+            tabIndex={0}
+            onClick={() => {
+              const hUid = String(host.uid || live.ownerUid || '');
+              if (!hUid) return;
+              setInspectedUser({
+                uid: hUid,
+                name: host.displayName || host.username || live.hostName || 'Host',
+                username: host.username || '',
+                publicId: host.publicId || '',
+                photoURL: host.photoURL || '',
+                level: Number(host.level || 1),
+                vipLabel: host.vipLabel || host.vipLevel || '',
+                isHost: true,
+              });
+            }}
+          >
+            <img src={resolveMediaUrl(host.photoURL || '') || '/resources/pardais-party-app-icon.png'} alt="" referrerPolicy="no-referrer" />
             <div>
               <b>{host.displayName || host.username || live.hostName || 'Host'} <i>VIP {host.vipLabel || host.vipLevel || '—'}</i></b>
               <small>ID: {host.publicId || host.username || '—'} · Lv.{host.level || 1}</small>
             </div>
-            <button className="pp-follow" onClick={() => void toggleFollow()}>
+            <button
+              className="pp-follow"
+              onClick={(e) => {
+                e.stopPropagation();
+                void toggleFollow();
+              }}
+            >
               <Heart fill={following ? 'currentColor' : 'none'} />{following ? 'Following' : '+'}
             </button>
           </div>
@@ -704,7 +774,9 @@ export default function LiveViewerConnected({ live, onClose, notify }: Props) {
       <div className="solo-live-meta">
         <span className="live-pill-red">● {isCohost ? (cohostSession?.status === 'pk_active' ? 'PK LIVE' : '1v1 LIVE') : 'LIVE'}</span>
         <span className="live-hd"><Clock /> {time}</span>
-        <span className="live-viewers"><Users /> {viewers}</span>
+        <button type="button" className="live-viewers live-viewers-btn" onClick={() => setViewersOpen(true)} aria-label="View live viewers">
+          <Users /> {viewers}
+        </button>
         <span className="pp-heart-total"><Heart fill="currentColor" /> {heartCount.toLocaleString()}</span>
         <button className="solo-rank-button"><Trophy /> Ranking</button>
         <button onClick={() => void share()} aria-label="Share"><Share2 /></button>
@@ -715,21 +787,42 @@ export default function LiveViewerConnected({ live, onClose, notify }: Props) {
       )}
 
       <div className={`pp-live-comments ${isCohost ? 'is-pk-comments' : ''}`}>
-        {comments.slice(-6).map((c) => (
-          <p key={c.id}>
-            <b>{c.name}</b> {c.replyTo && <em className="pp-comment-reply-tag">↳ @{c.replyTo.name} </em>}
-            {c.text}
-            <span className="pp-comment-actions">
-              <button onClick={() => { setReplyTo(c); setEditing(null); }}><Reply /></button>
-              {c.uid === auth.currentUser?.uid && (
-                <>
-                  <button onClick={() => { setEditing(c); setComment(c.text); setReplyTo(null); }}><Pencil /></button>
-                  <button onClick={() => void deleteComment(c)}><Trash2 /></button>
-                </>
-              )}
-            </span>
-          </p>
-        ))}
+        {comments.slice(-6).map((c) => {
+          const isOwn = c.uid === currentUid;
+          const amMod = Boolean(currentUid && moderatorUids.includes(currentUid));
+          return (
+            <p key={c.id}>
+              <button
+                type="button"
+                className="pp-comment-author-btn"
+                onClick={() => {
+                  if (!c.uid) return;
+                  setInspectedUser({
+                    uid: c.uid,
+                    name: c.name || 'Member',
+                    photoURL: c.photoURL || '',
+                    level: c.level || 1,
+                    isHost: c.uid === String(host.uid || live.ownerUid || ''),
+                    isModerator: moderatorUids.includes(c.uid),
+                  });
+                }}
+              >
+                {c.name}
+              </button>{' '}
+              {c.replyTo && <em className="pp-comment-reply-tag">↳ @{c.replyTo.name} </em>}
+              <span>{c.text}</span>
+              <span className="pp-comment-actions">
+                <button type="button" onClick={() => { setReplyTo(c); setEditing(null); }} aria-label="Reply"><Reply /></button>
+                {isOwn && (
+                  <button type="button" onClick={() => { setEditing(c); setComment(c.text); setReplyTo(null); }} aria-label="Edit"><Pencil /></button>
+                )}
+                {(isOwn || amMod) && (
+                  <button type="button" onClick={() => void deleteComment(c)} aria-label="Delete"><Trash2 /></button>
+                )}
+              </span>
+            </p>
+          );
+        })}
       </div>
 
       {giftOpen && (
@@ -897,44 +990,42 @@ export default function LiveViewerConnected({ live, onClose, notify }: Props) {
                 ))}
               </div>
               <div className="pp-live-gifts-grid">
-                {giftCatalog.slice(0, 12).map((g) => {
+                {giftCatalog.slice(0, 16).map((g) => {
                   const costForCombo = g.coins * selectedCombo;
                   const unaffordable = costForCombo > coinBalance;
                   return (
                     <button
                       type="button"
                       key={g.id || g.name}
-                      disabled={unaffordable}
-                      aria-disabled={unaffordable}
                       className={`${selectedGift?.name === g.name ? 'selected' : ''} ${unaffordable ? 'is-unaffordable' : ''}`}
-                      onClick={() => { if (!unaffordable) setSelectedGift(g); }}
+                      onClick={() => setSelectedGift(g)}
                     >
                       {g.imageUrl ? <img src={g.imageUrl} alt={g.name} className="pp-live-gift-img" referrerPolicy="no-referrer" /> : <Gift />}
                       <span>{g.name}</span>
                       <small>{g.coins.toLocaleString()} Coins</small>
-                      {unaffordable && <em className="pp-gift-lock-tag">Low Coins</em>}
                     </button>
                   );
                 })}
               </div>
-              {selectedGift && (
-                <div className={`pp-gift-confirm-summary ${!canAffordLiveGift ? 'is-short' : ''}`}>
-                  <div className="pp-gcs-row">
-                    <span>{selectedGift.name} ({selectedGift.coins.toLocaleString()} Coins) × x{selectedCombo}</span>
-                    <strong>{selectedTotal.toLocaleString()} Coins</strong>
-                  </div>
-                  <div className="pp-gcs-row">
-                    <span>Available → Remaining</span>
-                    <b className={remainingLiveBalance < 0 ? 'is-danger' : 'is-ok'}>
-                      {coinBalance.toLocaleString()} → {remainingLiveBalance >= 0 ? remainingLiveBalance.toLocaleString() : `Short ${Math.abs(remainingLiveBalance).toLocaleString()}`}
-                    </b>
-                  </div>
-                </div>
-              )}
               <div className="pp-live-gift-footer">
                 <button type="button" className="pp-live-gift-close" onClick={closeGiftSheet}>Close</button>
-                <button type="button" className="pp-live-gift-send" disabled={!canAffordLiveGift} onClick={() => void sendSelectedGift()}>
-                  {giftBusy ? 'Sending…' : selectedGift ? `SEND GIFT${selectedCombo > 1 ? ` x${selectedCombo}` : ''}` : 'Select a Gift'}
+                <button
+                  type="button"
+                  className={`pp-live-gift-send ${!canAffordLiveGift ? 'is-dimmed' : ''}`}
+                  disabled={giftBusy}
+                  onClick={() => {
+                    if (!selectedGift) {
+                      notify('Select a gift first.');
+                      return;
+                    }
+                    if (coinBalance <= 0 || selectedTotal > coinBalance) {
+                      notify('Insufficient coins. Please add coins to send this gift.');
+                      return;
+                    }
+                    void sendSelectedGift();
+                  }}
+                >
+                  {giftBusy ? 'Sending…' : selectedGift ? `SEND GIFT${selectedCombo > 1 ? ` ×${selectedCombo}` : ''}` : 'Select a Gift'}
                 </button>
               </div>
             </>
@@ -943,8 +1034,36 @@ export default function LiveViewerConnected({ live, onClose, notify }: Props) {
         </div>
       )}
 
+      {/* Shared Viewer List & Member Action Sheet */}
+      <LiveMemberSheets
+        liveId={live.id}
+        hostUid={String(host.uid || live.ownerUid || '')}
+        isHost={false}
+        isModerator={Boolean(currentUid && moderatorUids.includes(currentUid))}
+        moderatorUids={moderatorUids}
+        viewers={viewersList}
+        viewersOpen={viewersOpen}
+        onCloseViewers={() => setViewersOpen(false)}
+        inspectedUser={inspectedUser}
+        onSelectUser={setInspectedUser}
+        onVisitProfile={onVisitProfile}
+        onOpenChat={onOpenChat}
+        notify={notify}
+      />
+
       {errorText && <div className="solo-host-chat-locked">{errorText}</div>}
-      {streamEnded && <div className="pp-stream-ended"><b>This live is off</b><span>Stream ended. Leaving in 3 seconds…</span></div>}
+      {streamEnded && (
+        <div className="pp-ended-overlay" role="status" aria-live="assertive">
+          <div className="pp-ended-card">
+            <span className="pp-ended-badge">LIVE ENDED</span>
+            <h3>This live is off</h3>
+            <p>The host has ended this live broadcast. Returning you to the home feed…</p>
+            <button type="button" className="pp-ended-btn" onClick={onClose}>
+              Back to Home
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Single Flush-Bottom Transparent Viewer Bar (Matches Mockup Screen 4) */}
       <div className="solo-viewer-control-panel pp-live-single-bar">

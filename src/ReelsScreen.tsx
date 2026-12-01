@@ -396,11 +396,13 @@ export default function ReelsScreen({
       setUploadProgress(0);
       await new Promise<void>((resolve, reject) => {
         const xhr = new XMLHttpRequest();
-        xhr.open('PUT', uploadUrl, true);
+        xhr.open('POST', '/api/reels/upload-proxy', true);
+        xhr.setRequestHeader('Authorization', `Bearer ${firebaseToken}`);
         xhr.setRequestHeader('Content-Type', contentType);
+        xhr.setRequestHeader('X-Reel-Key', key);
         xhr.upload.onprogress = (event) => {
           if (event.lengthComputable) {
-            setUploadProgress(Math.round((event.loaded / event.total) * 100));
+            setUploadProgress(Math.min(99, Math.round((event.loaded / event.total) * 100)));
           }
         };
         xhr.onload = () => {
@@ -408,33 +410,23 @@ export default function ReelsScreen({
             setUploadProgress(100);
             resolve();
           } else {
-            reject(
-              new Error(
-                'R2 upload failed (' +
-                  xhr.status +
-                  '): ' +
-                  (xhr.responseText || 'Check R2 CORS PUT and API token permissions.').slice(0, 180),
-              ),
-            );
+            let errMsg = `Video upload failed (${xhr.status})`;
+            try {
+              const parsed = JSON.parse(xhr.responseText || '{}');
+              if (parsed?.error) errMsg = String(parsed.error);
+            } catch {
+              if (xhr.responseText) errMsg = xhr.responseText.slice(0, 180);
+            }
+            reject(new Error(errMsg));
           }
         };
         xhr.onerror = () =>
-          reject(
-            new Error(
-              'Could not connect to R2. Confirm this app domain is in R2 CORS Allowed Origins and PUT is allowed.',
-            ),
-          );
+          reject(new Error('Network interrupted while uploading video. Please check your internet connection and retry.'));
         xhr.ontimeout = () =>
-          reject(new Error('R2 upload timed out. Check internet connection and retry.'));
-        xhr.timeout = 180000;
+          reject(new Error('Video upload timed out. Please try again on a stable connection.'));
+        xhr.timeout = 240000;
         xhr.send(videoFile);
       });
-      const check = await api.post('/api/reels/verify-upload', { firebaseToken, key });
-      if (check.data?.uploaded !== true) {
-        throw new Error(
-          'R2 upload completed but the object could not be verified. Check R2 API token Object Read permission.',
-        );
-      }
       setUploadState('publishing');
       await api.post('/api/reels/publish', {
         firebaseToken,
@@ -1582,11 +1574,49 @@ export default function ReelsScreen({
               </div>
 
               <div className="tt-field">
-                <label>Hashtags</label>
+                <label>Hashtags (Tap to select viral tags)</label>
+                <div className="tt-hashtag-presets" role="group" aria-label="Viral hashtag presets">
+                  {[
+                    'PardaisParty',
+                    'PardaisViral',
+                    'Viral',
+                    'Trending',
+                    'ForYou',
+                    'FYP',
+                    'LiveParty',
+                    'Pakistan',
+                    'MusicVibes',
+                    'Entertainment',
+                  ].map((tag) => {
+                    const activeTokens = hashtags
+                      .split(/[ ,#]+/)
+                      .map((t) => t.trim())
+                      .filter(Boolean);
+                    const isSelected = activeTokens.some((t) => t.toLowerCase() === tag.toLowerCase());
+                    return (
+                      <button
+                        key={tag}
+                        type="button"
+                        className={`tt-hashtag-chip ${isSelected ? 'is-selected' : ''}`}
+                        onClick={() => {
+                          if (isSelected) {
+                            const next = activeTokens.filter((t) => t.toLowerCase() !== tag.toLowerCase());
+                            setHashtags(next.map((t) => `#${t}`).join(' '));
+                          } else {
+                            const next = [...activeTokens, tag].slice(0, 12);
+                            setHashtags(next.map((t) => `#${t}`).join(' '));
+                          }
+                        }}
+                      >
+                        #{tag}
+                      </button>
+                    );
+                  })}
+                </div>
                 <input
                   value={hashtags}
                   onChange={(e) => setHashtags(e.target.value)}
-                  placeholder="fyp viral pardais"
+                  placeholder="#PardaisParty #Viral #Trending"
                 />
               </div>
 

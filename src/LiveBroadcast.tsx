@@ -11,11 +11,14 @@ import {
   Heart,
   Mic,
   MicOff,
+  Pencil,
   RefreshCw,
+  Reply,
   Send,
   Share2,
   Sparkles,
   Swords,
+  Trash2,
   Trophy,
   UserPlus,
   Users,
@@ -24,12 +27,19 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import { api } from './lib/apiClient';
+import { api, resolveMediaUrl } from './lib/apiClient';
 import { auth } from './firebase';
 import { useScreenWakeLock } from './lib/wakeLock';
 import LivePkStage, { type PkMvpItem, type PkSessionData } from './components/LivePkStage';
+import LiveMemberSheets, { type LiveViewerPerson } from './components/LiveMemberSheets';
 
-type Props = { title: string; onClose: () => void; notify: (message: string) => void };
+type Props = {
+  title: string;
+  onClose: () => void;
+  notify: (message: string) => void;
+  onVisitProfile?: (user: { uid: string; displayName?: string; photoURL?: string; username?: string }) => void;
+  onOpenChat?: () => void;
+};
 
 type SoloCandidate = {
   liveId: string;
@@ -56,7 +66,7 @@ type CohostInvite = {
   status: string;
 };
 
-export default function LiveBroadcast({ title, onClose, notify }: Props) {
+export default function LiveBroadcast({ title, onClose, notify, onVisitProfile, onOpenChat }: Props) {
   useScreenWakeLock(true);
   const soloVideoRef = useRef<HTMLDivElement>(null);
   const leftVideoRef = useRef<HTMLDivElement>(null);
@@ -75,10 +85,19 @@ export default function LiveBroadcast({ title, onClose, notify }: Props) {
   const [busy, setBusy] = useState(true);
   const [elapsed, setElapsed] = useState(0);
   const [viewers, setViewers] = useState(0);
+  const [viewersList, setViewersList] = useState<LiveViewerPerson[]>([]);
+  const [moderatorUids, setModeratorUids] = useState<string[]>([]);
+  const [viewersOpen, setViewersOpen] = useState(false);
+  const [inspectedUser, setInspectedUser] = useState<LiveViewerPerson | null>(null);
   const [heartCount, setHeartCount] = useState(0);
   const [hearts, setHearts] = useState<number[]>([]);
   const [comments, setComments] = useState<any[]>([]);
   const [comment, setComment] = useState('');
+  const [replyTo, setReplyTo] = useState<any>(null);
+  const [editing, setEditing] = useState<any>(null);
+  const [entry, setEntry] = useState<any>(null);
+  const seenEntryIds = useRef<Set<string>>(new Set());
+  const [exitConfirmMode, setExitConfirmMode] = useState<'pk' | 'cohost' | 'solo' | null>(null);
   const [errorText, setErrorText] = useState('');
   const [cameraIndex, setCameraIndex] = useState(0);
   const [ranking, setRanking] = useState(false);
@@ -365,8 +384,17 @@ export default function LiveBroadcast({ title, onClose, notify }: Props) {
         const d = r.data || {};
         setHeartCount(Number(d.heartCount || 0));
         setViewers(Number(d.viewers || 0));
+        if (Array.isArray(d.viewersList)) setViewersList(d.viewersList);
+        if (Array.isArray(d.moderatorUids)) setModeratorUids(d.moderatorUids);
         setIncomingInvite(d.incomingInvite || null);
         setOutgoingInvite(d.outgoingInvite || null);
+
+        if (d.latestEntry?.id && !seenEntryIds.current.has(d.latestEntry.id)) {
+          seenEntryIds.current.add(d.latestEntry.id);
+          const nextEntry = d.latestEntry;
+          setEntry(nextEntry);
+          window.setTimeout(() => setEntry((curr: any) => (curr?.id === nextEntry.id ? null : curr)), 4500);
+        }
 
         const nextSession: PkSessionData | null = d.cohostSession || null;
         setCohostSession(nextSession);
@@ -593,20 +621,35 @@ export default function LiveBroadcast({ title, onClose, notify }: Props) {
 
   const toggleMic = async () => {
     const t = tracksRef.current[0];
+    const next = !micOn;
     if (t) {
-      await t.setEnabled(!micOn);
-      setMicOn((v) => !v);
+      await t.setEnabled(next);
+    }
+    setMicOn(next);
+    try {
+      const firebaseToken = await auth.currentUser?.getIdToken();
+      if (liveIdRef.current && firebaseToken) {
+        await api.post('/api/live/camera', { firebaseToken, liveId: liveIdRef.current, micOn: next });
+      }
+    } catch {
+      // ignore transient sync failure
     }
   };
 
   const toggleCamera = async () => {
     const t = tracksRef.current[1];
+    const next = !cameraOn;
     if (t) {
-      const next = !cameraOn;
       await t.setEnabled(next);
-      setCameraOn(next);
+    }
+    setCameraOn(next);
+    try {
       const firebaseToken = await auth.currentUser?.getIdToken();
-      if (liveIdRef.current) await api.post('/api/live/camera', { firebaseToken, liveId: liveIdRef.current, cameraOn: next });
+      if (liveIdRef.current && firebaseToken) {
+        await api.post('/api/live/camera', { firebaseToken, liveId: liveIdRef.current, cameraOn: next });
+      }
+    } catch {
+      // ignore transient sync failure
     }
   };
 
@@ -630,10 +673,47 @@ export default function LiveBroadcast({ title, onClose, notify }: Props) {
     if (!comment.trim() || !liveIdRef.current) return;
     try {
       const firebaseToken = await auth.currentUser?.getIdToken();
-      await api.post('/api/live/comment', { firebaseToken, liveId: liveIdRef.current, text: comment.trim() });
+      if (editing) {
+        await api.post('/api/live/comment/update', {
+          firebaseToken,
+          liveId: liveIdRef.current,
+          commentId: editing.id,
+          text: comment.trim(),
+        });
+      } else {
+        await api.post('/api/live/comment', {
+          firebaseToken,
+          liveId: liveIdRef.current,
+          text: comment.trim(),
+          replyTo: replyTo ? { id: replyTo.id, name: replyTo.name, text: replyTo.text } : null,
+        });
+      }
       setComment('');
+      setReplyTo(null);
+      setEditing(null);
     } catch (e) {
       notify(e instanceof Error ? e.message : 'Comment failed.');
+    }
+  };
+
+  const deleteComment = async (c: any) => {
+    if (!liveIdRef.current) return;
+    try {
+      const firebaseToken = await auth.currentUser?.getIdToken();
+      await api.post('/api/live/comment/delete', { firebaseToken, liveId: liveIdRef.current, commentId: c.id });
+      setComments((prev) => prev.filter((item) => item.id !== c.id));
+    } catch (e) {
+      notify(e instanceof Error ? e.message : 'Could not delete comment.');
+    }
+  };
+
+  const handleExitButtonTap = () => {
+    if (cohostSession?.status === 'pk_active') {
+      setExitConfirmMode('pk');
+    } else if (isCohost) {
+      setExitConfirmMode('cohost');
+    } else {
+      setExitConfirmMode('solo');
     }
   };
 
@@ -696,9 +776,22 @@ export default function LiveBroadcast({ title, onClose, notify }: Props) {
       {!isCohost ? (
         <div className="solo-camera-backdrop pp-live-video" ref={soloVideoRef}>
           {!cameraOn && (
-            <div className="pp-camera-off">
-              <img src={profile.photoURL || '/resources/pardais-party-app-icon.png'} alt="Host" />
-              <span><VideoOff /> Camera Off</span>
+            <div className="pp-camera-off pp-camera-off-fullscreen">
+              <img
+                src={resolveMediaUrl(profile.photoURL || '') || '/resources/pardais-party-app-icon.png'}
+                alt="Host"
+                referrerPolicy="no-referrer"
+              />
+            </div>
+          )}
+          {(!cameraOn || !micOn) && (
+            <div className="pp-solo-media-badges">
+              {!cameraOn && (
+                <span className="pp-media-status-pill"><VideoOff size={12} /> Cam Off</span>
+              )}
+              {!micOn && (
+                <span className="pp-media-status-pill is-mic"><MicOff size={12} /> Mic Off</span>
+              )}
             </div>
           )}
           <div className="solo-camera-shade" />
@@ -745,11 +838,20 @@ export default function LiveBroadcast({ title, onClose, notify }: Props) {
         </div>
       )}
 
-      {/* Top Header: Host Identity + (When in 1v1: Glowing PK Button right beside Host Name) + Close X */}
+      {/* Lower-50% Party-Style Joining Entry Banner */}
+      {entry && (
+        <div className={`party-entry-banner pp-live-entry-lower ${Number(entry.level || 1) > 10 ? 'premium' : 'normal'}`}>
+          <span>👋</span>
+          <div><b>{entry.name}</b><small>joined the live · LV.{entry.level || 1}</small></div>
+          <i>JOINED</i>
+        </div>
+      )}
+
+      {/* Top Header: Host Identity + (When in 1v1: Glowing PK Button right beside Host Name) + Multi-Function Close X */}
       <header className="experience-top solo-host-top">
         <div className="pp-live-top-left">
           <div className="solo-host-identity pp-live-host">
-            <img src={profile.photoURL || '/resources/pardais-party-app-icon.png'} alt="" />
+            <img src={resolveMediaUrl(profile.photoURL || '') || '/resources/pardais-party-app-icon.png'} alt="" referrerPolicy="no-referrer" />
             <div>
               <b>{profile.displayName || profile.username || 'Host'} <i>VIP {profile.vipLabel || profile.vipLevel || '—'}</i></b>
               <small>ID: {profile.publicId || profile.username || '—'} · Lv.{profile.level || 1}</small>
@@ -767,7 +869,7 @@ export default function LiveBroadcast({ title, onClose, notify }: Props) {
             </button>
           )}
         </div>
-        <button className="solo-exit-button" onClick={() => void endLive()} aria-label="End Live">
+        <button className="solo-exit-button" onClick={handleExitButtonTap} aria-label="Exit">
           <X />
         </button>
       </header>
@@ -776,7 +878,9 @@ export default function LiveBroadcast({ title, onClose, notify }: Props) {
       <div className="solo-live-meta">
         <span className="live-pill-red">● {busy ? 'CONNECTING' : isCohost ? '1v1 LIVE' : 'LIVE'}</span>
         <span className="live-hd">HD · {time}</span>
-        <span className="live-viewers"><Users /> {viewers}</span>
+        <button type="button" className="live-viewers live-viewers-btn" onClick={() => setViewersOpen(true)} aria-label="View live viewers">
+          <Users /> {viewers}
+        </button>
         <span className="pp-heart-total"><Heart fill="currentColor" /> {heartCount.toLocaleString()}</span>
         <button className="solo-rank-button" onClick={() => setRanking((v) => !v)}><Trophy /> Ranking</button>
         <button onClick={() => void share()} aria-label="Share"><Share2 /></button>
@@ -798,13 +902,62 @@ export default function LiveBroadcast({ title, onClose, notify }: Props) {
         </div>
       )}
 
-      {/* Live Comments Stream */}
+      {/* Live Comments Stream (Party-Style: Tap Name for Host Controls, @Tag Reply, Edit, Delete) */}
       <div className={`pp-live-comments ${isCohost ? 'is-pk-comments' : ''}`}>
-        {comments.slice(-5).map((c) => (
-          <p key={c.id}>
-            <b>{c.name || 'Member'}</b> {c.text}
-          </p>
-        ))}
+        {comments.slice(-6).map((c) => {
+          const isOwn = c.uid === myUid;
+          return (
+            <p key={c.id}>
+              <button
+                type="button"
+                className="pp-comment-author-btn"
+                onClick={() => {
+                  if (!c.uid) return;
+                  setInspectedUser({
+                    uid: c.uid,
+                    name: c.name || 'Member',
+                    photoURL: c.photoURL || '',
+                    level: c.level || 1,
+                    isHost: c.uid === myUid,
+                    isModerator: moderatorUids.includes(c.uid),
+                  });
+                }}
+              >
+                {c.name || 'Member'}
+              </button>{' '}
+              {c.replyTo && <em className="pp-comment-reply-tag">↳ @{c.replyTo.name} </em>}
+              <span>{c.text}</span>
+              <span className="pp-comment-actions">
+                <button
+                  type="button"
+                  aria-label="Reply"
+                  onClick={() => {
+                    setReplyTo(c);
+                    setEditing(null);
+                  }}
+                >
+                  <Reply />
+                </button>
+                {isOwn && (
+                  <button
+                    type="button"
+                    aria-label="Edit"
+                    onClick={() => {
+                      setEditing(c);
+                      setComment(c.text);
+                      setReplyTo(null);
+                    }}
+                  >
+                    <Pencil />
+                  </button>
+                )}
+                <button type="button" aria-label="Delete" onClick={() => void deleteComment(c)}>
+                  <Trash2 />
+                </button>
+              </span>
+            </p>
+          );
+        })}
       </div>
 
       {ranking && (
@@ -1035,13 +1188,95 @@ export default function LiveBroadcast({ title, onClose, notify }: Props) {
         </div>
       )}
 
+      {/* Multi-Step Exit Confirmation Modal (PK -> 1v1 -> Solo Live) */}
+      {exitConfirmMode && (
+        <div className="pp-exit-confirm-backdrop" onClick={() => setExitConfirmMode(null)}>
+          <div className="pp-exit-confirm-card" onClick={(e) => e.stopPropagation()} role="alertdialog" aria-modal="true">
+            <h3>
+              {exitConfirmMode === 'pk'
+                ? 'End PK Match?'
+                : exitConfirmMode === 'cohost'
+                  ? 'Leave 1 vs 1 Co-Host?'
+                  : 'End Live Broadcast?'}
+            </h3>
+            <p>
+              {exitConfirmMode === 'pk'
+                ? 'Do you want to end this PK match? Both hosts will stay connected in 1 vs 1 Live.'
+                : exitConfirmMode === 'cohost'
+                  ? 'Do you want to end 1 vs 1 and return to your Solo Live broadcast?'
+                  : 'Do you want to end your live? All viewers will see that this live has ended.'}
+            </p>
+            <div className="pp-exit-confirm-actions">
+              <button
+                type="button"
+                className="pp-exit-cancel-btn"
+                onClick={() => setExitConfirmMode(null)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="pp-exit-danger-btn"
+                onClick={() => {
+                  const mode = exitConfirmMode;
+                  setExitConfirmMode(null);
+                  if (mode === 'pk') void returnToCohostOnly();
+                  else if (mode === 'cohost') void leaveCohost();
+                  else void endLive();
+                }}
+              >
+                {exitConfirmMode === 'pk'
+                  ? 'Yes, End PK'
+                  : exitConfirmMode === 'cohost'
+                    ? 'Return to Solo'
+                    : 'Yes, End Live'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Shared Viewer List & Party-Style Host Moderation Sheet */}
+      <LiveMemberSheets
+        liveId={liveIdRef.current}
+        hostUid={myUid}
+        isHost={true}
+        isModerator={false}
+        moderatorUids={moderatorUids}
+        viewers={viewersList}
+        viewersOpen={viewersOpen}
+        onCloseViewers={() => setViewersOpen(false)}
+        inspectedUser={inspectedUser}
+        onSelectUser={setInspectedUser}
+        onVisitProfile={onVisitProfile}
+        onOpenChat={onOpenChat}
+        notify={notify}
+      />
+
+      {/* Reply / Edit Context Bar */}
+      {(replyTo || editing) && (
+        <div className="pp-live-reply-bar">
+          <span>{editing ? 'Editing your comment' : `Replying to @${replyTo.name}`}</span>
+          <button
+            type="button"
+            onClick={() => {
+              setReplyTo(null);
+              setEditing(null);
+              setComment('');
+            }}
+          >
+            <X size={13} />
+          </button>
+        </div>
+      )}
+
       {/* Single Flush-Bottom Transparent Host Bar: Comment Input + Invite (2 Heads) + Boosters (when 1v1) + Mic + Cam + Flip */}
       <div className="solo-host-control-panel pp-live-single-bar">
         <form className="pp-live-composer pp-live-composer-inline" onSubmit={sendComment}>
           <input
             value={comment}
             onChange={(e) => setComment(e.target.value)}
-            placeholder="Comment as host…"
+            placeholder={editing ? 'Edit comment…' : replyTo ? `Reply to @${replyTo.name}…` : 'Comment as host…'}
           />
           <button type="submit" disabled={!comment.trim()} aria-label="Send comment">
             <Send />

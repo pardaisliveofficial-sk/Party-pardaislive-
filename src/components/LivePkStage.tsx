@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type RefObject } from 'react';
-import { Crown, Flame, Gift, Heart, Plus, RotateCcw, Sparkles, Swords, Trophy, VideoOff, Zap } from 'lucide-react';
+import { Crown, Flame, Gift, Heart, MicOff, Plus, RotateCcw, Sparkles, Swords, Trophy, VideoOff, Zap } from 'lucide-react';
+import { resolveMediaUrl } from '../lib/apiClient';
 
 export type PkHostInfo = {
   uid: string;
@@ -8,6 +9,7 @@ export type PkHostInfo = {
   level?: number;
   publicId?: string;
   cameraOn?: boolean;
+  micOn?: boolean;
   winStreak?: number;
 };
 
@@ -440,9 +442,22 @@ export default function LivePkStage({
         >
           <div className="pp-pk-video-slot" ref={leftVideoRef} />
           {session.leftHost?.cameraOn === false && (
-            <div className="pp-pk-cam-off">
-              <img src={session.leftHost?.photoURL || '/resources/pardais-party-app-icon.png'} alt={leftName} referrerPolicy="no-referrer" />
-              <span><VideoOff size={12} /> Off</span>
+            <div className="pp-pk-cam-off pp-pk-cam-off-full">
+              <img
+                src={resolveMediaUrl(session.leftHost?.photoURL || '') || '/resources/pardais-party-app-icon.png'}
+                alt={leftName}
+                referrerPolicy="no-referrer"
+              />
+            </div>
+          )}
+          {(session.leftHost?.cameraOn === false || session.leftHost?.micOn === false) && (
+            <div className="pp-pk-media-badges is-left">
+              {session.leftHost?.cameraOn === false && (
+                <span className="pp-media-status-pill"><VideoOff size={11} /> Cam Off</span>
+              )}
+              {session.leftHost?.micOn === false && (
+                <span className="pp-media-status-pill is-mic"><MicOff size={11} /> Mic Off</span>
+              )}
             </div>
           )}
 
@@ -521,9 +536,22 @@ export default function LivePkStage({
         >
           <div className="pp-pk-video-slot" ref={rightVideoRef} />
           {session.rightHost?.cameraOn === false && (
-            <div className="pp-pk-cam-off">
-              <img src={session.rightHost?.photoURL || '/resources/pardais-party-app-icon.png'} alt={rightName} referrerPolicy="no-referrer" />
-              <span><VideoOff size={12} /> Off</span>
+            <div className="pp-pk-cam-off pp-pk-cam-off-full">
+              <img
+                src={resolveMediaUrl(session.rightHost?.photoURL || '') || '/resources/pardais-party-app-icon.png'}
+                alt={rightName}
+                referrerPolicy="no-referrer"
+              />
+            </div>
+          )}
+          {(session.rightHost?.cameraOn === false || session.rightHost?.micOn === false) && (
+            <div className="pp-pk-media-badges is-right">
+              {session.rightHost?.cameraOn === false && (
+                <span className="pp-media-status-pill"><VideoOff size={11} /> Cam Off</span>
+              )}
+              {session.rightHost?.micOn === false && (
+                <span className="pp-media-status-pill is-mic"><MicOff size={11} /> Mic Off</span>
+              )}
             </div>
           )}
 

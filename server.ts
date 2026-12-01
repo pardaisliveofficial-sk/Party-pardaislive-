@@ -1,7 +1,7 @@
 import express, { type NextFunction, type Request, type Response } from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { handler } from './backend/index.ts';
+import { handler, uploadReelViaServerProxy } from './backend/index.ts';
 import { mountRouter } from './backend/httpRouter.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -41,7 +41,7 @@ async function startServer() {
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Credentials', 'true');
       res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization,X-Device-Id');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization,X-Device-Id,X-Reel-Key');
       if (req.method === 'OPTIONS') {
         res.status(204).end();
         return;
@@ -52,6 +52,34 @@ async function startServer() {
     }
     next();
   });
+
+  // Server-side R2 proxy for Reel video uploads (bypasses browser-to-R2 CORS completely!)
+  app.post(
+    '/api/reels/upload-proxy',
+    express.raw({
+      type: ['video/mp4', 'video/webm', 'video/quicktime', 'application/octet-stream'],
+      limit: '105mb',
+    }),
+    async (req: Request, res: Response) => {
+      try {
+        const authHeader = String(req.headers.authorization || '');
+        const key = String(req.headers['x-reel-key'] || req.query?.key || '').trim();
+        const contentType = String(req.headers['content-type'] || 'video/mp4');
+        const bodyBuf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+        const result = await uploadReelViaServerProxy({
+          authorizationHeader: authHeader,
+          key,
+          contentType,
+          buffer: bodyBuf,
+        });
+        res.status(200).json(result);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Could not upload reel video.';
+        const status = /sign in/i.test(msg) ? 401 : /invalid|choose|must be/i.test(msg) ? 400 : 500;
+        res.status(status).json({ error: msg });
+      }
+    },
+  );
 
   app.use(express.json({ limit: '20mb' }));
   app.use(express.urlencoded({ extended: true, limit: '20mb' }));

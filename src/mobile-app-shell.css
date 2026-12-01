@@ -7584,61 +7584,86 @@ textarea.pp-sa-input {
 
 .party-gift-handle {
   flex-shrink: 0 !important;
-  width: 38px !important;
+  width: 36px !important;
   height: 4px !important;
   border-radius: 999px !important;
-  background: rgba(255, 255, 255, 0.35) !important;
-  margin: 0 auto 2px !important;
+  background: rgba(255, 255, 255, 0.32) !important;
+  margin: 0 auto 1px !important;
 }
 
-/* Header row */
-.party-gift-drawer > header {
+/* Single Ultra-Compact Header + Wallet Line (~32px) */
+.party-gift-header-wallet {
   flex-shrink: 0 !important;
   display: flex !important;
   align-items: center !important;
   justify-content: space-between !important;
   gap: 8px !important;
-  padding: 0 !important;
+  min-height: 30px !important;
+  padding: 0 2px !important;
 }
 
-.party-gift-drawer > header > div {
-  display: flex !important;
-  flex-direction: column !important;
-  gap: 1px !important;
-}
-
-.party-gift-drawer > header small {
-  font-size: 9px !important;
-  font-weight: 800 !important;
-  letter-spacing: 0.13em !important;
-  color: #fbbf24 !important;
-  line-height: 1.1 !important;
-}
-
-.party-gift-drawer > header b {
+.party-gift-title-inline {
   display: inline-flex !important;
   align-items: center !important;
   gap: 6px !important;
-  font-size: 15px !important;
-  font-weight: 800 !important;
   color: #ffffff !important;
-  line-height: 1.15 !important;
+  font-size: 14px !important;
+  font-weight: 800 !important;
+  white-space: nowrap !important;
 }
 
-.party-gift-drawer > header b svg {
-  width: 16px !important;
-  height: 16px !important;
+.party-gift-title-inline svg {
   color: #f472b6 !important;
+  flex-shrink: 0 !important;
 }
 
-.party-gift-drawer > header > button,
+.party-gift-wallet-inline {
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 6px !important;
+}
+
+.party-gift-wallet-inline > span {
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 4px !important;
+  padding: 3px 8px !important;
+  border-radius: 999px !important;
+  background: rgba(245, 158, 11, 0.16) !important;
+  border: 1px solid rgba(251, 191, 36, 0.3) !important;
+  font-size: 12.5px !important;
+  font-weight: 800 !important;
+  color: #fff7db !important;
+  font-variant-numeric: tabular-nums !important;
+}
+
+.party-gift-wallet-inline > span svg {
+  color: #fbbf24 !important;
+}
+
+.party-gift-add-btn {
+  min-height: 26px !important;
+  padding: 3px 9px !important;
+  border-radius: 999px !important;
+  border: 0 !important;
+  background: linear-gradient(135deg, #fbbf24, #f59e0b) !important;
+  color: #1c1204 !important;
+  font-size: 11px !important;
+  font-weight: 800 !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 3px !important;
+  white-space: nowrap !important;
+}
+
+.party-gift-close-btn,
 .pp-live-gifts-x {
-  width: 30px !important;
-  height: 30px !important;
+  width: 28px !important;
+  height: 28px !important;
   padding: 0 !important;
   border-radius: 50% !important;
   border: 0 !important;
-  background: transparent !important;
+  background: rgba(255, 255, 255, 0.08) !important;
   color: rgba(255, 255, 255, 0.88) !important;
   display: grid !important;
   place-items: center !important;
@@ -7646,229 +7671,141 @@ textarea.pp-sa-input {
   flex-shrink: 0 !important;
 }
 
-.party-gift-drawer > header > button svg {
-  width: 19px !important;
-  height: 19px !important;
-}
-
-/* Compact Wallet Bar */
-.party-gift-drawer > .party-gift-wallet {
-  flex-shrink: 0 !important;
-  display: flex !important;
-  align-items: center !important;
-  justify-content: space-between !important;
-  padding: 4px 4px 4px 10px !important;
-  border-radius: 12px !important;
-  background: linear-gradient(135deg, rgba(245, 158, 11, 0.16), rgba(236, 72, 153, 0.1)) !important;
-  border: 1px solid rgba(251, 191, 36, 0.25) !important;
-}
-
-.party-gift-drawer > .party-gift-wallet > span {
-  display: inline-flex !important;
-  align-items: center !important;
-  gap: 6px !important;
-}
-
-.party-gift-drawer > .party-gift-wallet > span svg {
-  width: 15px !important;
-  height: 15px !important;
-  color: #fbbf24 !important;
-}
-
-.party-gift-drawer > .party-gift-wallet > span b {
-  font-size: 14.5px !important;
-  font-weight: 800 !important;
-  color: #fff7db !important;
-  font-variant-numeric: tabular-nums !important;
-}
-
-.party-gift-drawer > .party-gift-wallet > span small {
-  font-size: 11px !important;
-  color: rgba(255, 245, 214, 0.78) !important;
-}
-
-.party-gift-drawer > .party-gift-wallet > button {
-  min-height: 28px !important;
-  padding: 4px 11px !important;
-  border-radius: 999px !important;
-  border: 0 !important;
-  background: linear-gradient(135deg, #fbbf24, #f59e0b) !important;
-  color: #1c1204 !important;
-  font-size: 11.5px !important;
-  font-weight: 800 !important;
-  display: inline-flex !important;
-  align-items: center !important;
-  gap: 4px !important;
-  box-shadow: 0 3px 10px rgba(245, 158, 11, 0.3) !important;
-}
-
-/* Compact Fixed Controls Container */
+/* Zero-Box Ultra-Compact Controls (~72px total -> leaves 30%+ screen height for gift scrolling!) */
 .party-gift-drawer > .party-gift-top-controls {
   flex-shrink: 0 !important;
   display: flex !important;
   flex-direction: column !important;
-  gap: 6px !important;
+  gap: 5px !important;
+  padding: 0 !important;
+  margin: 0 !important;
+  border: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
 }
 
-/* Recipients Card — Circular Avatars with Name Below (matching right-side reference) */
-.party-gift-drawer .party-gift-recipient-block {
-  display: flex !important;
-  flex-direction: column !important;
-  gap: 4px !important;
-  padding: 6px 8px !important;
-  border-radius: 12px !important;
-  background: rgba(255, 255, 255, 0.04) !important;
-  border: 1px solid rgba(255, 255, 255, 0.08) !important;
-}
-
-.party-gift-drawer .party-gift-recipient-heading {
+/* Frameless Inline Circular DP Strip + Compact All Button */
+.party-gift-recipient-strip {
   display: flex !important;
   align-items: center !important;
   justify-content: space-between !important;
-  font-size: 11px !important;
-}
-
-.party-gift-drawer .party-gift-recipient-heading button {
-  min-height: 22px !important;
-  padding: 2px 9px !important;
-  font-size: 10.5px !important;
-  border-radius: 999px !important;
+  gap: 8px !important;
+  padding: 0 !important;
+  margin: 0 !important;
+  border: 0 !important;
+  background: transparent !important;
 }
 
 .party-gift-drawer .party-gift-recipients {
   display: flex !important;
-  align-items: flex-start !important;
-  gap: 10px !important;
+  align-items: center !important;
+  gap: 7px !important;
+  flex: 1 1 auto !important;
+  min-width: 0 !important;
   overflow-x: auto !important;
   overflow-y: hidden !important;
-  padding: 2px 0 0 !important;
+  scrollbar-width: none !important;
+  padding: 2px 0 !important;
+  margin: 0 !important;
+  border: 0 !important;
+  background: transparent !important;
   touch-action: pan-x !important;
+}
+
+.party-gift-drawer .party-gift-recipients::-webkit-scrollbar {
+  display: none !important;
 }
 
 .party-gift-drawer .party-gift-recipients button {
   position: relative !important;
   flex: 0 0 auto !important;
+  width: 32px !important;
+  height: 32px !important;
   min-height: 0 !important;
-  width: 48px !important;
-  padding: 2px !important;
-  border-radius: 10px !important;
-  border: 1px solid transparent !important;
+  padding: 0 !important;
+  border-radius: 50% !important;
+  border: 0 !important;
   background: transparent !important;
-  flex-direction: column !important;
-  align-items: center !important;
-  gap: 2px !important;
-  box-shadow: none !important;
-}
-
-.party-gift-drawer .party-gift-recipients button.selected {
-  background: rgba(251, 191, 36, 0.1) !important;
-  border-color: rgba(251, 191, 36, 0.45) !important;
+  display: grid !important;
+  place-items: center !important;
   box-shadow: none !important;
 }
 
 .party-gift-drawer .party-gift-recipients button > span {
-  width: 34px !important;
-  height: 34px !important;
-  border: 1.5px solid rgba(255, 255, 255, 0.28) !important;
+  width: 30px !important;
+  height: 30px !important;
+  border-radius: 50% !important;
+  border: 1.5px solid rgba(255, 255, 255, 0.3) !important;
+  overflow: hidden !important;
+  display: grid !important;
+  place-items: center !important;
+  font-size: 12px !important;
+  font-weight: 800 !important;
+  background: rgba(124, 58, 237, 0.35) !important;
+  color: #ffffff !important;
+}
+
+.party-gift-drawer .party-gift-recipients button > span img {
+  width: 100% !important;
+  height: 100% !important;
+  object-fit: cover !important;
 }
 
 .party-gift-drawer .party-gift-recipients button.selected > span {
   border-color: #fbbf24 !important;
-  box-shadow: 0 0 0 1px rgba(251, 191, 36, 0.35) !important;
-}
-
-.party-gift-drawer .party-gift-recipients button > small {
-  font-size: 10px !important;
-  max-width: 46px !important;
-  line-height: 1.15 !important;
+  box-shadow: 0 0 0 1.5px rgba(251, 191, 36, 0.45) !important;
 }
 
 .party-gift-drawer .party-gift-recipients button > i {
   position: absolute !important;
-  top: 0 !important;
-  right: 3px !important;
-  width: 15px !important;
-  height: 15px !important;
-  font-size: 9.5px !important;
+  top: -1px !important;
+  right: -2px !important;
+  width: 13px !important;
+  height: 13px !important;
+  border-radius: 50% !important;
+  font-style: normal !important;
+  font-size: 8.5px !important;
+  font-weight: 900 !important;
+  display: grid !important;
+  place-items: center !important;
   background: #22c55e !important;
   color: #ffffff !important;
   border: 1.5px solid #161028 !important;
 }
 
-/* Compact Send Gift Action Bar */
-.party-gift-drawer .party-gift-send-row {
-  display: flex !important;
-  align-items: center !important;
-  justify-content: space-between !important;
-  gap: 8px !important;
-  margin: 0 !important;
-  padding: 5px 6px 5px 10px !important;
-  border-radius: 12px !important;
-  background: rgba(255, 255, 255, 0.06) !important;
-  border: 1px solid rgba(255, 255, 255, 0.1) !important;
-  position: static !important;
-}
-
-.party-gift-send-meta {
-  min-width: 0 !important;
-  display: flex !important;
-  flex-direction: column !important;
-  gap: 1px !important;
-}
-
-.party-gift-send-meta > span {
-  font-size: 11.5px !important;
-  color: rgba(255, 255, 255, 0.85) !important;
-  white-space: nowrap !important;
-  overflow: hidden !important;
-  text-overflow: ellipsis !important;
-}
-
-.party-gift-send-meta > span b {
-  display: inline !important;
-  color: #fbbf24 !important;
-  font-size: 12px !important;
-}
-
-.party-gift-send-meta > small {
-  font-size: 10px !important;
+.party-gift-selectall-btn {
+  flex-shrink: 0 !important;
+  min-height: 24px !important;
+  padding: 2px 10px !important;
+  border-radius: 999px !important;
+  border: 1px solid rgba(255, 255, 255, 0.18) !important;
+  background: rgba(255, 255, 255, 0.08) !important;
+  color: #ffffff !important;
+  font-size: 10.5px !important;
   font-weight: 700 !important;
 }
 
-.party-gift-send-meta > small.is-ok {
-  color: rgba(134, 239, 172, 0.85) !important;
+.party-gift-selectall-btn.selected {
+  background: rgba(251, 191, 36, 0.22) !important;
+  border-color: rgba(251, 191, 36, 0.55) !important;
+  color: #fde68a !important;
 }
 
-.party-gift-send-meta > small.is-danger {
-  color: #fca5a5 !important;
-}
-
-.party-gift-drawer .party-gift-send-row > button {
-  min-height: 34px !important;
-  padding: 6px 16px !important;
-  border-radius: 999px !important;
-  font-size: 12px !important;
-  font-weight: 900 !important;
-  letter-spacing: 0.04em !important;
-  background: linear-gradient(100deg, #f59e0b 0%, #ec4899 55%, #a855f7 100%) !important;
-  box-shadow: 0 4px 14px rgba(236, 72, 153, 0.35) !important;
-  animation: none !important;
-  flex-shrink: 0 !important;
-}
-
-/* Slim Combo + Sort Row */
+/* Single Non-Clipping Tools Row: Combo Pills + Compact Sort + SEND GIFT CTA */
 .party-gift-tools-row {
   display: flex !important;
   align-items: center !important;
   justify-content: space-between !important;
-  gap: 6px !important;
+  gap: 5px !important;
   flex-wrap: nowrap !important;
+  width: 100% !important;
+  min-width: 0 !important;
 }
 
 .party-gift-combo-inline {
   display: flex !important;
   align-items: center !important;
-  gap: 4px !important;
+  gap: 3px !important;
   overflow-x: auto !important;
   scrollbar-width: none !important;
   touch-action: pan-x !important;
@@ -7880,21 +7817,13 @@ textarea.pp-sa-input {
   display: none !important;
 }
 
-.pp-combo-inline-tag {
-  font-size: 10px !important;
-  font-weight: 800 !important;
-  color: #fbbf24 !important;
-  white-space: nowrap !important;
-  margin-right: 1px !important;
-}
-
 .party-gift-combo-inline .pp-combo-pill {
   flex: 0 0 auto !important;
-  min-width: 30px !important;
+  min-width: 26px !important;
   height: 24px !important;
-  padding: 0 7px !important;
+  padding: 0 5px !important;
   border-radius: 7px !important;
-  font-size: 10.5px !important;
+  font-size: 10px !important;
   font-weight: 800 !important;
   line-height: 1 !important;
 }
@@ -7903,20 +7832,44 @@ textarea.pp-sa-input {
   flex-shrink: 0 !important;
   display: flex !important;
   align-items: center !important;
-  gap: 5px !important;
+  gap: 3px !important;
 }
 
 .party-gift-tools-row .party-gift-sort-row button {
   min-height: 24px !important;
   height: 24px !important;
-  padding: 0 8px !important;
+  padding: 0 6px !important;
   border-radius: 7px !important;
   font-size: 10px !important;
   font-weight: 700 !important;
   white-space: nowrap !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 2px !important;
 }
 
-/* Catalog Grid — ONLY this area scrolls internally */
+.party-gift-send-cta {
+  flex-shrink: 0 !important;
+  min-height: 28px !important;
+  padding: 4px 11px !important;
+  border-radius: 999px !important;
+  border: 0 !important;
+  background: linear-gradient(100deg, #f59e0b 0%, #ec4899 55%, #a855f7 100%) !important;
+  color: #ffffff !important;
+  font-size: 10.5px !important;
+  font-weight: 900 !important;
+  letter-spacing: 0.03em !important;
+  white-space: nowrap !important;
+  box-shadow: 0 3px 10px rgba(236, 72, 153, 0.35) !important;
+}
+
+.party-gift-send-cta.is-dimmed,
+.pp-live-gift-send.is-dimmed {
+  opacity: 0.58 !important;
+  filter: saturate(0.65) !important;
+}
+
+/* Catalog Grid — Dedicated ~33-36dvh Internal Scroll Area (Zero Outer Page Scroll) */
 .party-gift-drawer > .party-gift-grid {
   flex: 1 1 auto !important;
   min-height: 0 !important;
@@ -7938,6 +7891,22 @@ textarea.pp-sa-input {
   padding: 6px 4px !important;
   gap: 3px !important;
   border-radius: 12px !important;
+  display: flex !important;
+  flex-direction: column !important;
+  align-items: center !important;
+  justify-content: center !important;
+  cursor: pointer !important;
+}
+
+.party-gift-drawer > .party-gift-grid > button.is-unaffordable,
+.pp-live-gifts-grid > button.is-unaffordable {
+  opacity: 0.55 !important;
+  filter: grayscale(0.25) !important;
+}
+
+.party-gift-drawer > .party-gift-grid > button.is-unaffordable.selected,
+.pp-live-gifts-grid > button.is-unaffordable.selected {
+  opacity: 0.85 !important;
 }
 
 .party-gift-drawer > .party-gift-grid > button .party-gift-thumb {
@@ -7949,10 +7918,12 @@ textarea.pp-sa-input {
 
 .party-gift-drawer > .party-gift-grid > button b {
   font-size: 10.5px !important;
+  line-height: 1.2 !important;
 }
 
 .party-gift-drawer > .party-gift-grid > button small {
   font-size: 9.5px !important;
+  line-height: 1.15 !important;
 }
 
 /* Solo Live / PK Viewer Gift Sheet (same 50dvh, 100vw edge-to-edge rules) */
@@ -7969,7 +7940,6 @@ textarea.pp-sa-input {
 .pp-live-gifts-backdrop > .pp-live-gifts .pp-gift-drawer-tabs,
 .pp-live-gifts-backdrop > .pp-live-gifts .pp-pk-gift-target-bar,
 .pp-live-gifts-backdrop > .pp-live-gifts .pp-combo-pills,
-.pp-live-gifts-backdrop > .pp-live-gifts .pp-gift-confirm-summary,
 .pp-live-gifts-backdrop > .pp-live-gifts .pp-live-gift-footer {
   flex-shrink: 0 !important;
 }
@@ -7985,20 +7955,480 @@ textarea.pp-sa-input {
   touch-action: pan-y !important;
 }
 
+/* ============================================================================
+   FULL-SCREEN HD DP ON CAMERA OFF + SYNCED MIC OFF INDICATOR (SOLO + 1V1 PK)
+   ============================================================================ */
+.pp-camera-off.pp-camera-off-fullscreen {
+  position: absolute !important;
+  inset: 0 !important;
+  width: 100% !important;
+  height: 100% !important;
+  padding: 0 !important;
+  margin: 0 !important;
+  background: #0a0914 !important;
+  display: block !important;
+  z-index: 2 !important;
+}
+
+.pp-camera-off.pp-camera-off-fullscreen img {
+  width: 100% !important;
+  height: 100% !important;
+  max-width: none !important;
+  max-height: none !important;
+  border-radius: 0 !important;
+  border: 0 !important;
+  object-fit: cover !important;
+  object-position: center !important;
+  display: block !important;
+}
+
+.pp-pk-cam-off.pp-pk-cam-off-full {
+  position: absolute !important;
+  inset: 0 !important;
+  width: 100% !important;
+  height: 100% !important;
+  padding: 0 !important;
+  margin: 0 !important;
+  background: #0b0a16 !important;
+  display: block !important;
+  z-index: 2 !important;
+}
+
+.pp-pk-cam-off.pp-pk-cam-off-full img {
+  width: 100% !important;
+  height: 100% !important;
+  border-radius: 0 !important;
+  border: 0 !important;
+  object-fit: cover !important;
+  object-position: center !important;
+  display: block !important;
+}
+
+.pp-solo-media-badges {
+  position: absolute;
+  top: 128px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 12;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  pointer-events: none;
+}
+
+.pp-pk-media-badges {
+  position: absolute;
+  top: 10px;
+  z-index: 14;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  pointer-events: none;
+}
+
+.pp-pk-media-badges.is-left {
+  left: 8px;
+}
+
+.pp-pk-media-badges.is-right {
+  right: 8px;
+}
+
+.pp-media-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(10, 10, 18, 0.76);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  color: #ffffff;
+  font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+  backdrop-filter: blur(8px);
+}
+
+.pp-media-status-pill.is-mic {
+  background: rgba(220, 38, 38, 0.82);
+  border-color: rgba(252, 165, 165, 0.45);
+}
+
+/* ============================================================================
+   LOWER-50% PARTY-STYLE ENTRY BANNER FOR SOLO LIVE & 1V1 PK
+   ============================================================================ */
+.party-entry-banner.pp-live-entry-lower {
+  position: fixed !important;
+  top: auto !important;
+  bottom: calc(215px + env(safe-area-inset-bottom, 0px)) !important;
+  left: 12px !important;
+  right: auto !important;
+  max-width: min(84vw, 310px) !important;
+  z-index: 42 !important;
+  pointer-events: none !important;
+}
+
+/* ============================================================================
+   EXIT CONFIRMATION DIALOG & ROOM / LIVE ENDED OVERLAY
+   ============================================================================ */
+.pp-exit-confirm-backdrop,
+.pp-ended-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 360;
+  background: rgba(5, 6, 14, 0.72);
+  backdrop-filter: blur(8px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.pp-exit-confirm-card,
+.pp-ended-card {
+  width: min(90vw, 340px);
+  padding: 22px 20px 18px;
+  border-radius: 20px;
+  background: linear-gradient(180deg, #1d1536 0%, #110d22 100%);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.7);
+  color: #ffffff;
+  text-align: center;
+}
+
+.pp-exit-confirm-card h3,
+.pp-ended-card h3 {
+  margin: 4px 0 8px;
+  font-size: 18px;
+  font-weight: 800;
+}
+
+.pp-exit-confirm-card p,
+.pp-ended-card p {
+  margin: 0 0 16px;
+  font-size: 13px;
+  line-height: 1.45;
+  color: rgba(255, 255, 255, 0.78);
+}
+
+.pp-exit-confirm-actions {
+  display: flex;
+  gap: 10px;
+}
+
+.pp-exit-cancel-btn,
+.pp-exit-danger-btn,
+.pp-ended-btn {
+  flex: 1;
+  min-height: 40px;
+  border-radius: 999px;
+  border: 0;
+  font-size: 13px;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+.pp-exit-cancel-btn {
+  background: rgba(255, 255, 255, 0.12);
+  color: #ffffff;
+}
+
+.pp-exit-danger-btn {
+  background: linear-gradient(135deg, #ef4444, #dc2626);
+  color: #ffffff;
+}
+
+.pp-ended-badge {
+  display: inline-block;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: rgba(239, 68, 68, 0.22);
+  border: 1px solid rgba(248, 113, 113, 0.45);
+  color: #fca5a5;
+  font-size: 10px;
+  font-weight: 900;
+  letter-spacing: 0.12em;
+  margin-bottom: 6px;
+}
+
+.pp-ended-btn {
+  width: 100%;
+  background: linear-gradient(135deg, #ec4899, #8b5cf6);
+  color: #ffffff;
+}
+
+/* ============================================================================
+   INTERACTIVE COMMENTS, VIEWER COUNT BUTTON, REPLY BAR & LIVE MEMBER SHEETS
+   ============================================================================ */
+.live-viewers.live-viewers-btn {
+  cursor: pointer;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+}
+
+.pp-comment-author-btn {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  background: transparent;
+  color: #fde68a;
+  font-size: inherit;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+.pp-live-reply-bar {
+  position: fixed;
+  left: 12px;
+  right: 12px;
+  bottom: calc(62px + env(safe-area-inset-bottom, 0px));
+  z-index: 44;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 12px;
+  border-radius: 12px;
+  background: rgba(20, 15, 38, 0.92);
+  border: 1px solid rgba(251, 191, 36, 0.35);
+  color: #fef3c7;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.pp-live-reply-bar button {
+  border: 0;
+  background: transparent;
+  color: #ffffff;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+
+.pp-viewer-list-btn {
+  width: 100%;
+  text-align: left;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  cursor: pointer;
+}
+
+.pp-viewer-fallback-dp,
+.pp-member-sheet-fallback {
+  width: 42px;
+  height: 42px;
+  border-radius: 50%;
+  background: linear-gradient(135deg, #7c3aed, #ec4899);
+  color: #ffffff;
+  font-weight: 800;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.pp-viewer-chevron {
+  color: rgba(255, 255, 255, 0.5);
+  flex-shrink: 0;
+}
+
+.pp-mod-mini-badge {
+  display: inline-block;
+  margin-left: 5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(56, 189, 248, 0.22);
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  color: #7dd3fc;
+  font-size: 9px;
+  font-style: normal;
+  font-weight: 900;
+  vertical-align: middle;
+}
+
+.pp-mod-mini-badge.is-host {
+  background: rgba(251, 191, 36, 0.22);
+  border-color: rgba(251, 191, 36, 0.48);
+  color: #fde68a;
+}
+
+.pp-live-member-sheet {
+  gap: 12px !important;
+}
+
+.pp-member-sheet-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.pp-member-sheet-identity {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: #ffffff;
+  text-align: left;
+  cursor: pointer;
+}
+
+.pp-member-sheet-identity img {
+  width: 48px;
+  height: 48px;
+  border-radius: 50%;
+  object-fit: cover;
+  border: 2px solid rgba(251, 191, 36, 0.6);
+}
+
+.pp-member-sheet-identity h4 {
+  margin: 0 0 2px;
+  font-size: 15px;
+  font-weight: 800;
+}
+
+.pp-member-sheet-identity small {
+  color: rgba(255, 255, 255, 0.68);
+  font-size: 11.5px;
+}
+
+.pp-member-action-grid,
+.pp-member-mod-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.pp-member-act-btn {
+  min-height: 36px;
+  padding: 6px 10px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.08);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.pp-member-act-btn.is-primary {
+  background: linear-gradient(135deg, #ec4899, #8b5cf6);
+  border-color: transparent;
+}
+
+.pp-member-act-btn.is-following {
+  background: rgba(34, 197, 94, 0.18);
+  border-color: rgba(74, 222, 128, 0.45);
+  color: #bbf7d0;
+}
+
+.pp-member-act-btn.is-mod {
+  background: rgba(56, 189, 248, 0.18);
+  border-color: rgba(56, 189, 248, 0.45);
+  color: #bae6fd;
+}
+
+.pp-member-act-btn.is-warn {
+  background: rgba(245, 158, 11, 0.18);
+  border-color: rgba(251, 191, 36, 0.45);
+  color: #fde68a;
+}
+
+.pp-member-act-btn.is-danger {
+  background: rgba(239, 68, 68, 0.18);
+  border-color: rgba(248, 113, 113, 0.45);
+  color: #fecaca;
+}
+
+.pp-member-dm-form,
+.pp-member-report-box {
+  display: flex;
+  gap: 8px;
+}
+
+.pp-member-dm-form input,
+.pp-member-report-box select {
+  flex: 1;
+  min-width: 0;
+  height: 36px;
+  padding: 0 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.07);
+  color: #ffffff;
+  font-size: 12.5px;
+}
+
+.pp-member-dm-form button,
+.pp-member-report-box button {
+  padding: 0 14px;
+  border-radius: 10px;
+  border: 0;
+  background: linear-gradient(135deg, #ec4899, #8b5cf6);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+.pp-member-mod-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.pp-member-mod-heading {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 800;
+  color: #fca5a5;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+
+.pp-member-confirm-inline {
+  padding: 10px;
+  border-radius: 12px;
+  background: rgba(239, 68, 68, 0.14);
+  border: 1px solid rgba(248, 113, 113, 0.35);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.pp-member-confirm-inline > div {
+  display: flex;
+  gap: 8px;
+}
+
+.pp-member-confirm-inline button {
+  flex: 1;
+  min-height: 32px;
+  border-radius: 999px;
+  border: 0;
+  background: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+.pp-member-confirm-inline button.is-danger {
+  background: #ef4444;
+}
+
 /* Small Android viewport tuning */
 @media (max-height: 700px) {
   .party-gift-drawer {
     gap: 4px !important;
     padding: 5px 10px calc(6px + env(safe-area-inset-bottom, 0px)) !important;
-  }
-
-  .party-gift-drawer .party-gift-recipient-block {
-    padding: 4px 7px !important;
-  }
-
-  .party-gift-drawer .party-gift-recipients button > span {
-    width: 30px !important;
-    height: 30px !important;
   }
 
   .party-gift-drawer > .party-gift-grid > button {
@@ -8012,15 +8442,4 @@ textarea.pp-sa-input {
   }
 }
 
-@media (max-width: 380px) {
-  .party-gift-tools-row {
-    flex-wrap: wrap !important;
-    gap: 4px !important;
-  }
-
-  .party-gift-tools-row .party-gift-sort-row {
-    width: 100% !important;
-    justify-content: center !important;
-  }
-}
 
