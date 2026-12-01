@@ -1,0 +1,212 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net: Default-deny all paths unless explicitly permitted
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isOptionalString(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isValidUserProfile(data) {
+      return data.keys().hasAll([
+          'uid',
+          'email',
+          'displayName',
+          'username',
+          'photoURL',
+          'accountStatus',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'email',
+          'displayName',
+          'username',
+          'photoURL',
+          'photoKey',
+          'coverURL',
+          'coverKey',
+          'bio',
+          'dateOfBirth',
+          'accountStatus',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.uid is string
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.email is string
+        && data.email.size() <= 256
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 120
+        && data.username is string
+        && data.username.size() >= 1
+        && data.username.size() <= 60
+        && data.username.matches('^[a-zA-Z0-9_.-]+$')
+        && data.photoURL is string
+        && data.photoURL.size() <= 2048
+        && isOptionalString(data, 'photoKey', 512)
+        && isOptionalString(data, 'coverURL', 2048)
+        && isOptionalString(data, 'coverKey', 512)
+        && isOptionalString(data, 'bio', 500)
+        && isOptionalString(data, 'dateOfBirth', 32)
+        && data.accountStatus is string
+        && data.accountStatus.size() <= 32
+        && data.accountStatus in ['active', 'deletion_pending']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /ppUsers/{userId} {
+      // PII isolated: only the profile owner may read their own document;
+      // privileged fields (coinBalance, earningDiamonds, level, vipLabel, agencyName)
+      // are strictly excluded from client writes and managed by the server Admin SDK.
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+
+      allow create: if isVerifiedUser()
+        && isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming())
+        && incoming().accountStatus == 'active'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().accountStatus == existing().accountStatus
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && existing().accountStatus == 'active'
+        && (
+          // Action: Update editable profile details only
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'displayName',
+            'username',
+            'photoURL',
+            'photoKey',
+            'coverURL',
+            'coverKey',
+            'bio',
+            'dateOfBirth',
+            'updatedAt'
+          ])
+        );
+
+      allow delete: if false;
+    }
+
+    // Server-authoritative collections (managed exclusively via verified Express Admin SDK APIs):
+    // Prevents client-side tampering with permanent moderators, timed/permanent bans,
+    // party room seats/hearts/comments, reports, follows, or wallet ledgers.
+    match /hostModerators/{hostId}/{document=**} {
+      allow read, write: if false;
+    }
+
+    match /hostBlocks/{hostId}/{document=**} {
+      allow read, write: if false;
+    }
+
+    match /ppPartyRooms/{roomId}/{document=**} {
+      allow read, write: if false;
+    }
+
+    match /ppReports/{reportId} {
+      allow read, write: if false;
+    }
+
+    match /ppReelFollows/{followId} {
+      allow read, write: if false;
+    }
+
+    match /ppWalletTransactions/{txId} {
+      allow read, write: if false;
+    }
+
+    match /ppDailyCheckins/{userId} {
+      allow read, write: if false;
+    }
+
+    match /ppWithdrawRequests/{requestId} {
+      allow read, write: if false;
+    }
+
+    match /ppKycSubmissions/{userId} {
+      allow read, write: if false;
+    }
+
+    match /ppReferralProfiles/{userId} {
+      allow read, write: if false;
+    }
+
+    match /ppReferralCodes/{code} {
+      allow read, write: if false;
+    }
+
+    match /ppReferrals/{inviteeId} {
+      allow read, write: if false;
+    }
+
+    match /ppUserControls/{userId} {
+      allow read, write: if false;
+    }
+
+    match /ppBlockedDevices/{deviceId} {
+      allow read, write: if false;
+    }
+
+    match /ppAdminConfig/{configKey} {
+      allow read, write: if false;
+    }
+
+    match /ppStoreCatalog/{itemId} {
+      allow read, write: if false;
+    }
+
+    match /ppAgencies/{agencyId} {
+      allow read, write: if false;
+    }
+
+    match /ppGiftCatalog/{giftId} {
+      allow read, write: if false;
+    }
+
+    match /ppAdminAuditLogs/{logId} {
+      allow read, write: if false;
+    }
+  }
+}

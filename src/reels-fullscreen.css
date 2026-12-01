@@ -1,0 +1,1389 @@
+/* ==========================================================================
+   TikTok-Style Reels Fullscreen UI
+   Isolated tt-* namespace prevents legacy screen-normalization rules bleeding in
+   ========================================================================== */
+
+html,
+body,
+#root {
+  min-height: 100%;
+}
+
+.app-shell.reels-mode {
+  min-height: 100dvh !important;
+  height: 100dvh !important;
+  padding: 0 !important;
+  overflow: hidden !important;
+  background: #000 !important;
+}
+
+.reels-mode .ambient,
+.reels-mode .bottom-nav {
+  display: none !important;
+}
+
+.reels-mode .main-content {
+  position: fixed !important;
+  z-index: 120 !important;
+  inset: 0 !important;
+  width: 100vw !important;
+  max-width: none !important;
+  height: 100dvh !important;
+  min-height: 100dvh !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  overflow: hidden !important;
+  background: #000 !important;
+}
+
+/* Root Stage */
+.tt-reels-root {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100dvh;
+  background: #000;
+  color: #fff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Roboto, Inter, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+
+.tt-stage {
+  position: relative;
+  width: 100%;
+  height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  background: #000;
+  overflow: hidden;
+}
+
+/* Top Floating Transparent Bar */
+.tt-topbar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: calc(env(safe-area-inset-top, 0px) + 10px) 10px 8px;
+  pointer-events: none;
+}
+
+.tt-top-tabs {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  pointer-events: auto;
+}
+
+.tt-top-tab {
+  position: relative;
+  min-height: 40px;
+  padding: 6px 2px 10px;
+  border: 0;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.68);
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.55);
+  cursor: pointer;
+  transition: color 160ms ease, transform 160ms ease;
+  white-space: nowrap;
+}
+
+.tt-top-tab:active {
+  transform: scale(0.95);
+}
+
+.tt-top-tab.is-active {
+  color: #fff;
+  font-weight: 700;
+}
+
+.tt-tab-indicator {
+  position: absolute;
+  left: 50%;
+  bottom: 2px;
+  transform: translateX(-50%);
+  width: 26px;
+  height: 3px;
+  border-radius: 999px;
+  background: #fff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+}
+
+.tt-top-right-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  pointer-events: auto;
+}
+
+.tt-top-icon-btn {
+  width: 40px;
+  height: 40px;
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.24);
+  backdrop-filter: blur(6px);
+  color: #fff;
+  filter: drop-shadow(0 1px 4px rgba(0, 0, 0, 0.55));
+  pointer-events: auto;
+  cursor: pointer;
+  transition: transform 150ms ease, background-color 150ms ease;
+}
+
+.tt-top-icon-btn:active {
+  transform: scale(0.9);
+  background: rgba(0, 0, 0, 0.42);
+}
+
+.tt-top-upload-btn {
+  height: 40px;
+  padding: 0 4px;
+  border: 0;
+  background: transparent;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+
+.tt-create-pill {
+  position: relative;
+  width: 34px;
+  height: 24px;
+  border-radius: 7px;
+  background: #fff;
+  color: #000;
+  display: grid;
+  place-items: center;
+  box-shadow:
+    -2.5px 0 0 #25f4ee,
+    2.5px 0 0 #fe2c55,
+    0 2px 8px rgba(0, 0, 0, 0.45);
+  transition: transform 150ms ease;
+}
+
+.tt-top-upload-btn:active .tt-create-pill {
+  transform: scale(0.9);
+}
+
+/* Inline Top Search Bar */
+.tt-search-bar {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border-radius: 12px;
+  background: rgba(18, 18, 22, 0.88);
+  backdrop-filter: blur(12px);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  pointer-events: auto;
+  color: rgba(255, 255, 255, 0.72);
+}
+
+.tt-search-bar input {
+  flex: 1;
+  min-width: 0;
+  height: 32px;
+  border: 0;
+  background: transparent;
+  color: #fff;
+  font-size: 14px;
+  outline: none;
+}
+
+.tt-search-bar input::placeholder {
+  color: rgba(255, 255, 255, 0.5);
+}
+
+.tt-search-clear {
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.14);
+  color: #fff;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+
+.tt-search-cancel {
+  border: 0;
+  background: transparent;
+  color: #fe2c55;
+  font-size: 14px;
+  font-weight: 600;
+  padding: 6px 4px;
+  cursor: pointer;
+}
+
+/* Feed Error Banner */
+.tt-feed-error {
+  position: absolute;
+  top: calc(env(safe-area-inset-top, 0px) + 60px);
+  left: 14px;
+  right: 14px;
+  z-index: 35;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: rgba(34, 12, 18, 0.92);
+  border: 1px solid rgba(254, 44, 85, 0.45);
+  color: #ffd5dd;
+  font-size: 13px;
+}
+
+.tt-feed-error button {
+  flex-shrink: 0;
+  border: 0;
+  border-radius: 8px;
+  padding: 6px 12px;
+  background: #fe2c55;
+  color: #fff;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+/* Video Viewport Above Bottom Nav */
+.tt-viewport {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  background: #000;
+  overflow: hidden;
+}
+
+.tt-snap-feed {
+  width: 100%;
+  height: 100%;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scroll-snap-type: y mandatory;
+  scroll-behavior: smooth;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.tt-snap-feed::-webkit-scrollbar {
+  display: none;
+}
+
+.tt-snap-feed > video[aria-hidden='true'] {
+  display: none;
+}
+
+.tt-slide {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  min-height: 100%;
+  scroll-snap-align: start;
+  scroll-snap-stop: always;
+  background: #000;
+  overflow: hidden;
+}
+
+.tt-video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  background: #000;
+  cursor: pointer;
+}
+
+/* Readability Scrims */
+.tt-scrim-top {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 118px;
+  background: linear-gradient(180deg, rgba(0, 0, 0, 0.56) 0%, rgba(0, 0, 0, 0) 100%);
+  pointer-events: none;
+  z-index: 2;
+}
+
+.tt-scrim-bottom {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 230px;
+  background: linear-gradient(
+    0deg,
+    rgba(0, 0, 0, 0.92) 0%,
+    rgba(0, 0, 0, 0.48) 46%,
+    rgba(0, 0, 0, 0) 100%
+  );
+  pointer-events: none;
+  z-index: 2;
+}
+
+/* Center Play Indicator */
+.tt-play-indicator {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 12;
+  width: 76px;
+  height: 76px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.28);
+  color: rgba(255, 255, 255, 0.88);
+  padding-left: 4px;
+  cursor: pointer;
+  animation: ttFadeIn 160ms ease-out both;
+}
+
+/* Double-tap Crimson Heart Burst */
+.tt-heart-burst {
+  position: absolute;
+  left: 50%;
+  top: 46%;
+  transform: translate(-50%, -50%);
+  z-index: 15;
+  color: #fe2c55;
+  pointer-events: none;
+  filter: drop-shadow(0 8px 20px rgba(0, 0, 0, 0.45));
+  animation: ttHeartBurst 760ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* Right-Side TikTok Action Rail */
+.tt-rail {
+  position: absolute;
+  right: 10px;
+  bottom: calc(20px + env(safe-area-inset-bottom, 0px));
+  z-index: 10;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+}
+
+.tt-avatar-wrap {
+  position: relative;
+  margin-bottom: 8px;
+}
+
+.tt-avatar-btn {
+  width: 48px;
+  height: 48px;
+  padding: 0;
+  border: 2px solid #fff;
+  border-radius: 50%;
+  background: #1c1c22;
+  color: #fff;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.45);
+  cursor: pointer;
+  transition: transform 150ms ease;
+}
+
+.tt-avatar-btn:active {
+  transform: scale(0.92);
+}
+
+.tt-avatar-btn img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.tt-follow-badge {
+  position: absolute;
+  left: 50%;
+  bottom: -10px;
+  transform: translateX(-50%);
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: #fe2c55;
+  color: #fff;
+  display: grid;
+  place-items: center;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
+  cursor: pointer;
+  transition: transform 160ms ease, background-color 160ms ease;
+}
+
+.tt-follow-badge:active {
+  transform: translateX(-50%) scale(0.88);
+}
+
+.tt-follow-badge.is-followed {
+  background: #fff;
+  color: #fe2c55;
+}
+
+.tt-rail-btn {
+  min-width: 48px;
+  min-height: 44px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: #fff;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  cursor: pointer;
+  transition: transform 140ms ease, color 160ms ease;
+}
+
+.tt-rail-btn:active {
+  transform: scale(0.86);
+}
+
+.tt-rail-btn svg {
+  filter: drop-shadow(0 2px 5px rgba(0, 0, 0, 0.5));
+}
+
+.tt-rail-btn span {
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  color: #fff;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.65);
+}
+
+.tt-rail-btn.is-liked {
+  color: #fe2c55;
+}
+
+.tt-rail-btn.is-saved {
+  color: #face15;
+}
+
+.tt-rail-btn.is-pop svg {
+  animation: ttIconPop 360ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Spinning Vinyl Record Sound Disc */
+.tt-vinyl-btn {
+  margin-top: 6px;
+  width: 46px;
+  height: 46px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+
+.tt-vinyl-disc {
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background:
+    radial-gradient(circle at center, #111 0 36%, transparent 37%),
+    conic-gradient(
+      from 0deg,
+      #1a1a1d 0deg,
+      #34343a 45deg,
+      #161618 90deg,
+      #2e2e34 150deg,
+      #151518 220deg,
+      #333339 285deg,
+      #1a1a1d 360deg
+    );
+  border: 2px solid rgba(255, 255, 255, 0.22);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.6);
+  animation: ttVinylSpin 7s linear infinite;
+  animation-play-state: paused;
+}
+
+.tt-vinyl-btn.is-spinning .tt-vinyl-disc {
+  animation-play-state: running;
+}
+
+.tt-vinyl-core {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  overflow: hidden;
+  background: #232329;
+  color: #fff;
+  display: grid;
+  place-items: center;
+  border: 1.5px solid rgba(255, 255, 255, 0.25);
+}
+
+.tt-vinyl-core img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+/* Bottom-Left Creator Info & Caption */
+.tt-meta {
+  position: absolute;
+  left: 14px;
+  right: 78px;
+  bottom: calc(20px + env(safe-area-inset-bottom, 0px));
+  z-index: 10;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.7);
+}
+
+.tt-author-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: #fff;
+  cursor: pointer;
+  max-width: 100%;
+}
+
+.tt-author-name {
+  font-size: 16px;
+  font-weight: 800;
+  letter-spacing: 0.01em;
+  line-height: 1.25;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tt-vip-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 11px;
+  font-weight: 700;
+  color: #ffd36a;
+  flex-shrink: 0;
+}
+
+.tt-caption-text {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.38;
+  color: rgba(255, 255, 255, 0.94);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.tt-caption-text.is-expanded {
+  display: block;
+  -webkit-line-clamp: unset;
+}
+
+.tt-hashtags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.tt-hashtags button {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: #fff;
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1.3;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.7);
+  cursor: pointer;
+}
+
+.tt-music-row {
+  margin-top: 2px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  border: 0;
+  padding: 2px 0;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.9);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.tt-music-label {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Hairline Video Playback Progress Bar */
+.tt-progress-track {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: env(safe-area-inset-bottom, 0px);
+  height: 2px;
+  background: rgba(255, 255, 255, 0.16);
+  z-index: 11;
+  pointer-events: none;
+}
+
+.tt-progress-fill {
+  height: 100%;
+  background: rgba(255, 255, 255, 0.82);
+  transition: width 180ms linear;
+}
+
+/* Empty & Loading States */
+.tt-state-panel {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 32px 24px;
+  text-align: center;
+  color: rgba(255, 255, 255, 0.8);
+}
+
+.tt-state-panel b {
+  font-size: 17px;
+  color: #fff;
+}
+
+.tt-state-panel span {
+  font-size: 13px;
+  color: rgba(255, 255, 255, 0.56);
+  max-width: 280px;
+  line-height: 1.45;
+}
+
+.tt-spinner {
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  border: 2.5px solid rgba(255, 255, 255, 0.16);
+  border-top-color: #fe2c55;
+  border-right-color: #25f4ee;
+  animation: ttVinylSpin 0.75s linear infinite;
+}
+
+/* Buttons */
+.tt-primary-cta {
+  min-height: 44px;
+  padding: 0 24px;
+  border: 0;
+  border-radius: 10px;
+  background: #fe2c55;
+  color: #fff;
+  font-size: 14px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: opacity 150ms ease, transform 150ms ease;
+}
+
+.tt-primary-cta:active {
+  transform: scale(0.97);
+}
+
+.tt-primary-cta:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.tt-primary-cta.is-muted {
+  background: rgba(255, 255, 255, 0.14);
+  color: #fff;
+}
+
+.tt-secondary-cta {
+  min-height: 44px;
+  padding: 0 20px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  border-radius: 10px;
+  background: transparent;
+  color: #fff;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+/* Desktop Auxiliary Up/Down/Mute Controls */
+.tt-desktop-controls {
+  display: none;
+}
+
+/* Bottom Sheets & Modals */
+.tt-sheet-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 320;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.62);
+  backdrop-filter: blur(4px);
+  animation: ttFadeIn 160ms ease-out both;
+}
+
+.tt-sheet-backdrop.tt-center-modal {
+  align-items: center;
+  padding: 20px;
+}
+
+.tt-sheet {
+  width: 100%;
+  max-width: 460px;
+  max-height: 78dvh;
+  display: flex;
+  flex-direction: column;
+  border-radius: 18px 18px 0 0;
+  background: #16161a;
+  color: #fff;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  padding: 8px 16px calc(16px + env(safe-area-inset-bottom, 0px));
+  animation: ttSlideUp 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.tt-sheet-handle {
+  width: 38px;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.22);
+  margin: 4px auto 10px;
+}
+
+.tt-sheet-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.tt-sheet-head h3 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.tt-sheet-close {
+  width: 36px;
+  height: 36px;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.08);
+  color: #fff;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+
+/* Share Sheet Grid */
+.tt-share-grid {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 10px;
+  padding: 18px 2px 8px;
+}
+
+.tt-share-grid button {
+  border: 0;
+  padding: 4px 0;
+  background: transparent;
+  color: #fff;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+}
+
+.tt-share-grid small {
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.78);
+  white-space: nowrap;
+}
+
+.tt-share-circle {
+  width: 48px;
+  height: 48px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.11);
+  color: #fff;
+  display: grid;
+  place-items: center;
+}
+
+.tt-share-circle.tt-share-accent {
+  background: #fe2c55;
+}
+
+.tt-share-circle.tt-share-gold {
+  background: linear-gradient(135deg, #f59e0b, #fbbf24);
+  color: #111;
+}
+
+/* Comments Sheet */
+.tt-comments-sheet {
+  height: min(68dvh, 560px);
+}
+
+.tt-comments-empty {
+  flex: 1;
+  display: grid;
+  place-items: center;
+  color: rgba(255, 255, 255, 0.5);
+  font-size: 14px;
+}
+
+.tt-comments-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 12px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.tt-comment-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.tt-comment-avatar {
+  flex: 0 0 34px;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.12);
+  color: #fff;
+  font-size: 13px;
+  font-weight: 700;
+  display: grid;
+  place-items: center;
+}
+
+.tt-comment-body {
+  flex: 1;
+  min-width: 0;
+}
+
+.tt-comment-body b {
+  display: block;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.62);
+  margin-bottom: 2px;
+}
+
+.tt-comment-body p {
+  margin: 0 0 4px;
+  font-size: 14px;
+  line-height: 1.4;
+  color: #fff;
+  overflow-wrap: anywhere;
+}
+
+.tt-reply-tag {
+  color: #25f4ee;
+  font-size: 12px;
+}
+
+.tt-comment-reply-btn {
+  border: 0;
+  padding: 2px 0;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.54);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.tt-reply-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 10px;
+  margin-bottom: 6px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.06);
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.75);
+}
+
+.tt-reply-banner button {
+  border: 0;
+  background: transparent;
+  color: #fe2c55;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.tt-comment-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.tt-comment-form input {
+  flex: 1;
+  min-width: 0;
+  height: 42px;
+  padding: 0 14px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 999px;
+  background: #0e0e11;
+  color: #fff;
+  font-size: 14px;
+  outline: none;
+}
+
+.tt-comment-form input:focus {
+  border-color: rgba(255, 255, 255, 0.32);
+}
+
+.tt-comment-send {
+  width: 42px;
+  height: 42px;
+  border: 0;
+  border-radius: 50%;
+  background: #fe2c55;
+  color: #fff;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+
+.tt-comment-send:disabled {
+  background: rgba(255, 255, 255, 0.14);
+  color: rgba(255, 255, 255, 0.4);
+  cursor: not-allowed;
+}
+
+/* Profile & Sound Center Modals */
+.tt-profile-modal {
+  position: relative;
+  width: min(90vw, 350px);
+  padding: 28px 22px 22px;
+  border-radius: 20px;
+  background: #16161a;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  color: #fff;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  text-align: center;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
+}
+
+.tt-modal-x {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+}
+
+.tt-profile-modal-avatar {
+  width: 80px;
+  height: 80px;
+  border-radius: 50%;
+  border: 2.5px solid #fff;
+  background: #23232a;
+  overflow: hidden;
+  display: grid;
+  place-items: center;
+  margin-bottom: 4px;
+}
+
+.tt-profile-modal-avatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.tt-sound-disc-lg {
+  border-color: #25f4ee;
+  background: radial-gradient(circle, #2a2a32 0%, #111 72%);
+}
+
+.tt-profile-modal h3 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 800;
+}
+
+.tt-handle {
+  margin: 0;
+  font-size: 13px;
+  color: rgba(255, 255, 255, 0.6);
+}
+
+.tt-bio {
+  margin: 4px 0 0;
+  font-size: 13px;
+  color: rgba(255, 255, 255, 0.8);
+  line-height: 1.45;
+}
+
+.tt-stats-line {
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.55);
+}
+
+.tt-profile-modal-actions {
+  margin-top: 10px;
+  width: 100%;
+  display: flex;
+  gap: 8px;
+}
+
+.tt-profile-modal-actions button {
+  flex: 1;
+}
+
+/* Upload Sheet */
+.tt-upload-body {
+  overflow-y: auto;
+  padding-top: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.tt-selected-sound {
+  margin: 4px 0 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: #25f4ee;
+}
+
+.tt-dropzone {
+  position: relative;
+  display: grid;
+  justify-items: center;
+  gap: 6px;
+  padding: 24px 14px;
+  border-radius: 14px;
+  border: 1.5px dashed rgba(255, 255, 255, 0.22);
+  background: rgba(255, 255, 255, 0.04);
+  text-align: center;
+  cursor: pointer;
+}
+
+.tt-dropzone b {
+  font-size: 14px;
+}
+
+.tt-dropzone small {
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.56);
+}
+
+.tt-dropzone input {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.tt-upload-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tt-upload-preview video {
+  width: 100%;
+  max-height: 220px;
+  border-radius: 12px;
+  background: #000;
+}
+
+.tt-upload-preview button {
+  align-self: flex-start;
+  border: 0;
+  border-radius: 8px;
+  padding: 7px 12px;
+  background: rgba(255, 255, 255, 0.12);
+  color: #fff;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.tt-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.tt-field label {
+  font-size: 12px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.68);
+}
+
+.tt-field input,
+.tt-field textarea {
+  width: 100%;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 10px;
+  padding: 11px 12px;
+  background: #0e0e11;
+  color: #fff;
+  font-size: 14px;
+  outline: none;
+}
+
+.tt-field textarea {
+  min-height: 76px;
+  resize: vertical;
+}
+
+.tt-field > small {
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.45);
+  text-align: right;
+}
+
+.tt-privacy-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.tt-privacy-row button {
+  min-height: 40px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.04);
+  color: rgba(255, 255, 255, 0.72);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.tt-privacy-row button.is-selected {
+  border-color: #fe2c55;
+  background: rgba(254, 44, 85, 0.16);
+  color: #fff;
+}
+
+.tt-upload-status {
+  margin: 0;
+  font-size: 12px;
+  color: #25f4ee;
+}
+
+.tt-upload-error {
+  margin: 0;
+  font-size: 12px;
+  color: #ff7a94;
+}
+
+.tt-upload-bar {
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  overflow: hidden;
+}
+
+.tt-upload-bar i {
+  display: block;
+  height: 100%;
+  background: linear-gradient(90deg, #25f4ee, #fe2c55);
+}
+
+.tt-publish-cta {
+  width: 100%;
+  margin-top: 4px;
+}
+
+/* Desktop 9:16 Theater Framing */
+@media (min-width: 768px) {
+  .tt-reels-root {
+    background: #08080b;
+  }
+
+  .tt-stage {
+    width: min(440px, 100vw);
+    height: 100dvh;
+    border-inline: 1px solid rgba(255, 255, 255, 0.08);
+    box-shadow: 0 0 60px rgba(0, 0, 0, 0.75);
+  }
+
+  .tt-desktop-controls {
+    position: fixed;
+    right: max(20px, calc(50% - 292px));
+    top: 50%;
+    transform: translateY(-50%);
+    z-index: 40;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .tt-desktop-controls button {
+    width: 44px;
+    height: 44px;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 50%;
+    background: rgba(28, 28, 34, 0.85);
+    color: #fff;
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    transition: background-color 150ms ease, transform 150ms ease;
+  }
+
+  .tt-desktop-controls button:hover:not(:disabled) {
+    background: rgba(52, 52, 62, 0.95);
+  }
+
+  .tt-desktop-controls button:disabled {
+    opacity: 0.35;
+    cursor: not-allowed;
+  }
+}
+
+/* Narrow Mobile Spacing Polish */
+@media (max-width: 390px) {
+  .tt-top-tabs {
+    gap: 10px;
+  }
+
+  .tt-top-tab {
+    font-size: 13.5px;
+  }
+
+  .tt-top-icon-btn {
+    width: 36px;
+    height: 36px;
+  }
+
+  .tt-rail {
+    right: 6px;
+    gap: 13px;
+  }
+}
+
+/* Keyframes (Compositor-Only) */
+@keyframes ttVinylSpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes ttHeartBurst {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(0.35) rotate(-10deg);
+  }
+  28% {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1.18) rotate(4deg);
+  }
+  65% {
+    opacity: 0.95;
+    transform: translate(-50%, -58%) scale(1.05) rotate(0deg);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -72%) scale(1.45) rotate(-4deg);
+  }
+}
+
+@keyframes ttIconPop {
+  0% {
+    transform: scale(1);
+  }
+  40% {
+    transform: scale(1.28);
+  }
+  75% {
+    transform: scale(0.92);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+@keyframes ttFadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes ttSlideUp {
+  from {
+    transform: translateY(28px);
+    opacity: 0.6;
+  }
+  to {
+    transform: translateY(0);
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tt-vinyl-disc,
+  .tt-spinner,
+  .tt-heart-burst,
+  .tt-rail-btn.is-pop svg {
+    animation: none !important;
+  }
+}

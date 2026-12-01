@@ -1,0 +1,393 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private authenticated user profile for Pardais Party members stored in Firestore.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Authentication UID matching the document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Authenticated user email address (PII).",
+          "maxLength": 256
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Member display name shown in profile.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "username": {
+          "type": "string",
+          "description": "Member handle.",
+          "minLength": 1,
+          "maxLength": 60,
+          "pattern": "^[a-zA-Z0-9_.-]+$"
+        },
+        "photoURL": {
+          "type": "string",
+          "description": "Profile avatar URL.",
+          "maxLength": 2048
+        },
+        "photoKey": {
+          "type": "string",
+          "description": "Optional object storage key for avatar image.",
+          "maxLength": 512
+        },
+        "coverURL": {
+          "type": "string",
+          "description": "Optional profile cover banner URL.",
+          "maxLength": 2048
+        },
+        "coverKey": {
+          "type": "string",
+          "description": "Optional object storage key for cover image.",
+          "maxLength": 512
+        },
+        "bio": {
+          "type": "string",
+          "description": "Short member biography.",
+          "maxLength": 500
+        },
+        "dateOfBirth": {
+          "type": "string",
+          "description": "Optional date of birth string.",
+          "maxLength": 32
+        },
+        "accountStatus": {
+          "type": "string",
+          "description": "Account lifecycle status.",
+          "enum": ["active", "deletion_pending"],
+          "maxLength": 32
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the profile was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the profile was last updated."
+        }
+      },
+      "required": [
+        "uid",
+        "email",
+        "displayName",
+        "username",
+        "photoURL",
+        "accountStatus",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "HostModerator": {
+      "title": "HostModerator",
+      "description": "Permanent host-level moderator appointment (max 10 per host), managed strictly by backend Admin SDK.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "hostUid": { "type": "string" },
+        "name": { "type": "string" },
+        "username": { "type": "string" },
+        "publicId": { "type": "string" },
+        "photoURL": { "type": "string" },
+        "level": { "type": "number" },
+        "vipLabel": { "type": "string" },
+        "appointedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "hostUid", "appointedAt"]
+    },
+    "HostBlock": {
+      "title": "HostBlock",
+      "description": "Host-level temporary ban (24h/15d) or permanent block enforced server-side across all broadcasts.",
+      "type": "object",
+      "properties": {
+        "hostUid": { "type": "string" },
+        "targetUid": { "type": "string" },
+        "type": { "type": "string", "enum": ["ban_24h", "ban_15d", "permanent_block"] },
+        "reason": { "type": "string" },
+        "blockedAt": { "type": "string", "format": "date-time" },
+        "expiresAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["hostUid", "targetUid", "type", "blockedAt"]
+    },
+    "PartyRoom": {
+      "title": "PartyRoom",
+      "description": "Live voice party room state managed exclusively via backend Admin SDK.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string" },
+        "title": { "type": "string" },
+        "status": { "type": "string", "enum": ["active", "ended"] },
+        "seats": { "type": "number" },
+        "heartCount": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "title", "status", "createdAt"]
+    },
+    "DailyCheckin": {
+      "title": "DailyCheckin",
+      "description": "Server-authoritative 7-day progressive coin check-in state per user.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "streakDay": { "type": "number" },
+        "lastRewardCoins": { "type": "number" },
+        "totalClaimedCoins": { "type": "number" },
+        "lastClaimAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "streakDay", "lastClaimAt"]
+    },
+    "WithdrawRequest": {
+      "title": "WithdrawRequest",
+      "description": "Server-authoritative Diamond withdrawal request (min 10,000 Diamonds = Rs. 1,000).",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "diamonds": { "type": "number" },
+        "pkrAmount": { "type": "number" },
+        "method": { "type": "string", "enum": ["Easypaisa", "JazzCash", "Bank Transfer"] },
+        "accountTitle": { "type": "string" },
+        "accountNumber": { "type": "string" },
+        "status": { "type": "string", "enum": ["pending", "approved", "paid", "rejected"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "diamonds", "pkrAmount", "method", "status", "createdAt"]
+    },
+    "KycSubmission": {
+      "title": "KycSubmission",
+      "description": "Sensitive user KYC submission with CNIC/ID proof reviewed by Admins within 24 hours.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "fullName": { "type": "string" },
+        "payoutMobile": { "type": "string" },
+        "cnicNumber": { "type": "string" },
+        "payoutMethod": { "type": "string" },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "submittedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "fullName", "payoutMobile", "cnicNumber", "status", "submittedAt"]
+    },
+    "ReferralProfile": {
+      "title": "ReferralProfile",
+      "description": "Server-authoritative Share & Earn referral code and cumulative Diamond earnings summary per user.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "referralCode": { "type": "string", "minLength": 4, "maxLength": 24, "pattern": "^[A-Z0-9]+$" },
+        "referralCount": { "type": "number" },
+        "referralDiamondsEarned": { "type": "number" },
+        "referredByUid": { "type": "string" },
+        "referredByCode": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "referralCode", "createdAt"]
+    },
+    "ReferralCodeIndex": {
+      "title": "ReferralCodeIndex",
+      "description": "Server-authoritative unique invite code to inviter UID mapping.",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "minLength": 4, "maxLength": 24, "pattern": "^[A-Z0-9]+$" },
+        "uid": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["code", "uid", "createdAt"]
+    },
+    "ReferralRecord": {
+      "title": "ReferralRecord",
+      "description": "Server-authoritative one-time referral reward record crediting +500 Diamonds to the inviter's Earning Wallet upon friend registration.",
+      "type": "object",
+      "properties": {
+        "inviteeUid": { "type": "string" },
+        "inviterUid": { "type": "string" },
+        "referralCode": { "type": "string" },
+        "inviteeName": { "type": "string" },
+        "inviteePhoto": { "type": "string" },
+        "rewardDiamonds": { "type": "number" },
+        "status": { "type": "string", "enum": ["credited"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["inviteeUid", "inviterUid", "referralCode", "rewardDiamonds", "status", "createdAt"]
+    },
+    "UserControl": {
+      "title": "UserControl",
+      "description": "Server-authoritative Super Admin moderation state per user (ban, suspend, device block, live/party permissions, wallet freeze).",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "banned": { "type": "boolean" },
+        "banReason": { "type": "string" },
+        "suspended": { "type": "boolean" },
+        "suspendedUntil": { "type": "string", "format": "date-time" },
+        "deviceBlocked": { "type": "boolean" },
+        "lastDeviceId": { "type": "string" },
+        "liveDisabled": { "type": "boolean" },
+        "partyDisabled": { "type": "boolean" },
+        "walletFrozen": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid"]
+    },
+    "BlockedDevice": {
+      "title": "BlockedDevice",
+      "description": "Server-authoritative blocked device IDs enforced across all accounts.",
+      "type": "object",
+      "properties": {
+        "deviceId": { "type": "string" },
+        "blocked": { "type": "boolean" },
+        "targetUid": { "type": "string" },
+        "reason": { "type": "string" },
+        "blockedBy": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["deviceId", "blocked"]
+    },
+    "AdminConfig": {
+      "title": "AdminConfig",
+      "description": "Server-authoritative global app settings, public API integration flags, and about app metadata.",
+      "type": "object",
+      "properties": {
+        "key": { "type": "string" },
+        "updatedBy": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["key"]
+    },
+    "StoreCatalogItem": {
+      "title": "StoreCatalogItem",
+      "description": "Super Admin managed store item (VIP frames, entry effects, themes, badges, packages).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "category": { "type": "string" },
+        "coins": { "type": "number" },
+        "badge": { "type": "string" },
+        "active": { "type": "boolean" }
+      },
+      "required": ["id", "name", "category", "coins", "active"]
+    },
+    "OfficialAgency": {
+      "title": "OfficialAgency",
+      "description": "Super Admin managed official coin seller and host agencies.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "code": { "type": "string" },
+        "name": { "type": "string" },
+        "initials": { "type": "string" },
+        "status": { "type": "string", "enum": ["ACTIVE", "PAUSED"] },
+        "whatsapp": { "type": "string" }
+      },
+      "required": ["id", "name", "status"]
+    },
+    "GiftCatalogItem": {
+      "title": "GiftCatalogItem",
+      "description": "Super Admin managed virtual gifts used in Party Rooms and Live streams.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "coins": { "type": "number" },
+        "category": { "type": "string" },
+        "active": { "type": "boolean" }
+      },
+      "required": ["id", "name", "coins", "active"]
+    },
+    "AdminAuditLog": {
+      "title": "AdminAuditLog",
+      "description": "Immutable Super Admin audit trail recording every moderation and configuration action.",
+      "type": "object",
+      "properties": {
+        "adminEmail": { "type": "string" },
+        "action": { "type": "string" },
+        "targetId": { "type": "string" },
+        "details": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["adminEmail", "action", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/ppUsers/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Owner-isolated Pardais Party member profile document containing PII."
+    },
+    "/hostModerators/{hostId}/members/{moderatorId}": {
+      "schema": { "$ref": "#/entities/HostModerator" },
+      "description": "Server-authoritative permanent moderators appointed by hostId (max 10)."
+    },
+    "/hostBlocks/{hostId}/users/{targetUid}": {
+      "schema": { "$ref": "#/entities/HostBlock" },
+      "description": "Server-authoritative timed bans (24h/15d) and permanent blocks for hostId."
+    },
+    "/ppPartyRooms/{roomId}": {
+      "schema": { "$ref": "#/entities/PartyRoom" },
+      "description": "Server-authoritative live Party Room documents and subcollections (comments, joinEvents, gifts, moderationLogs)."
+    },
+    "/ppDailyCheckins/{userId}": {
+      "schema": { "$ref": "#/entities/DailyCheckin" },
+      "description": "Server-authoritative daily check-in streak and 24-hour cooldown state."
+    },
+    "/ppWithdrawRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/WithdrawRequest" },
+      "description": "Server-authoritative Diamond withdrawal requests."
+    },
+    "/ppKycSubmissions/{userId}": {
+      "schema": { "$ref": "#/entities/KycSubmission" },
+      "description": "Server-authoritative KYC identity and payout submissions for Admin verification."
+    },
+    "/ppReferralProfiles/{userId}": {
+      "schema": { "$ref": "#/entities/ReferralProfile" },
+      "description": "Server-authoritative Share & Earn referral profile and earned Diamond counters."
+    },
+    "/ppReferralCodes/{code}": {
+      "schema": { "$ref": "#/entities/ReferralCodeIndex" },
+      "description": "Server-authoritative lookup index from invite code to inviter UID."
+    },
+    "/ppReferrals/{inviteeId}": {
+      "schema": { "$ref": "#/entities/ReferralRecord" },
+      "description": "Server-authoritative one-time referral reward records (+500 Diamonds per registered friend)."
+    },
+    "/ppUserControls/{userId}": {
+      "schema": { "$ref": "#/entities/UserControl" },
+      "description": "Server-authoritative Super Admin user restrictions and wallet freeze controls."
+    },
+    "/ppBlockedDevices/{deviceId}": {
+      "schema": { "$ref": "#/entities/BlockedDevice" },
+      "description": "Server-authoritative blocked device ID registry."
+    },
+    "/ppAdminConfig/{configKey}": {
+      "schema": { "$ref": "#/entities/AdminConfig" },
+      "description": "Server-authoritative global app settings, public API config, and about info."
+    },
+    "/ppStoreCatalog/{itemId}": {
+      "schema": { "$ref": "#/entities/StoreCatalogItem" },
+      "description": "Super Admin managed Store catalog items."
+    },
+    "/ppAgencies/{agencyId}": {
+      "schema": { "$ref": "#/entities/OfficialAgency" },
+      "description": "Super Admin managed official coin seller and host agencies."
+    },
+    "/ppGiftCatalog/{giftId}": {
+      "schema": { "$ref": "#/entities/GiftCatalogItem" },
+      "description": "Super Admin managed virtual gift catalog."
+    },
+    "/ppAdminAuditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AdminAuditLog" },
+      "description": "Server-authoritative Super Admin audit log."
+    }
+  }
+}

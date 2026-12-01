@@ -1,0 +1,8 @@
+{
+  "name": "Pardais Party",
+  "description": "Real-time voice party rooms, live audio stages, reels, gifts, and social community.",
+  "requestFramePermissions": [
+    "camera",
+    "microphone"
+  ]
+}
