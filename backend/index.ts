@@ -218,20 +218,41 @@ function safeChannel(value) {
   const channel = String(value || '').trim().replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 60);
   return channel.length >= 3 ? channel : 'pardais-' + randomUUID().slice(0, 12);
 }
+async function readFirstSecret(names: string[]): Promise<string> {
+  for (const name of names) {
+    try {
+      const value = await secrets.readSecret(name);
+      if (typeof value === 'string' && value.trim()) return value.trim();
+    } catch {
+      // Try the next supported Railway/environment variable alias.
+    }
+  }
+  return '';
+}
 async function r2() {
+  // Support both canonical CLOUDFLARE_R2_* names and the shorter R2_* names
+  // already configured in Railway. Existing Railway values do not need renaming.
   const [accountId, accessKeyId, secretAccessKey, bucket, publicBase] = await Promise.all([
-    secrets.readSecret('CLOUDFLARE_R2_ACCOUNT_ID'),
-    secrets.readSecret('CLOUDFLARE_R2_ACCESS_KEY_ID'),
-    secrets.readSecret('CLOUDFLARE_R2_SECRET_ACCESS_KEY'),
-    secrets.readSecret('CLOUDFLARE_R2_BUCKET_NAME'),
-    secrets.readSecret('CLOUDFLARE_R2_PUBLIC_BASE_URL'),
+    readFirstSecret(['CLOUDFLARE_R2_ACCOUNT_ID', 'R2_ACCOUNT_ID']),
+    readFirstSecret(['CLOUDFLARE_R2_ACCESS_KEY_ID', 'R2_ACCESS_KEY_ID']),
+    readFirstSecret(['CLOUDFLARE_R2_SECRET_ACCESS_KEY', 'R2_SECRET_ACCESS_KEY']),
+    readFirstSecret(['CLOUDFLARE_R2_BUCKET_NAME', 'R2_BUCKET_NAME']),
+    readFirstSecret(['CLOUDFLARE_R2_PUBLIC_BASE_URL', 'R2_PUBLIC_URL']),
   ]);
+  const missing = [
+    !accountId && 'CLOUDFLARE_R2_ACCOUNT_ID (or R2_ACCOUNT_ID)',
+    !accessKeyId && 'CLOUDFLARE_R2_ACCESS_KEY_ID (or R2_ACCESS_KEY_ID)',
+    !secretAccessKey && 'CLOUDFLARE_R2_SECRET_ACCESS_KEY (or R2_SECRET_ACCESS_KEY)',
+    !bucket && 'CLOUDFLARE_R2_BUCKET_NAME (or R2_BUCKET_NAME)',
+    !publicBase && 'CLOUDFLARE_R2_PUBLIC_BASE_URL (or R2_PUBLIC_URL)',
+  ].filter(Boolean);
+  if (missing.length) throw new Error('Missing required R2 server environment variable(s): ' + missing.join(', '));
   return {
-    accountId: accountId.trim(),
-    accessKeyId: accessKeyId.trim(),
-    secretAccessKey: secretAccessKey.trim(),
-    bucket: bucket.trim(),
-    publicBase: publicBase.trim().replace(/\/$/, ''),
+    accountId,
+    accessKeyId,
+    secretAccessKey,
+    bucket,
+    publicBase: publicBase.replace(/\/$/, ''),
   };
 }
 function hmac(key, value, encoding) {
@@ -327,8 +348,18 @@ export const handler = router({
   'GET /api/_healthcheck': [async () => json({ message: 'Success' })],
   'GET /api/integrations/status': [async () => {
     const names = await secrets.listSecretNames();
-    const required = ['FIREBASE_ADMIN_SERVICE_ACCOUNT_JSON','CLOUDFLARE_R2_ACCOUNT_ID','CLOUDFLARE_R2_ACCESS_KEY_ID','CLOUDFLARE_R2_SECRET_ACCESS_KEY','CLOUDFLARE_R2_BUCKET_NAME','CLOUDFLARE_R2_PUBLIC_BASE_URL','AGORA_APP_ID','AGORA_APP_CERTIFICATE'];
-    return json({ configured: required.every(n => names.includes(n)), missing: required.filter(n => !names.includes(n)) });
+    const groups = [
+      ['FIREBASE_ADMIN_SERVICE_ACCOUNT_JSON'],
+      ['CLOUDFLARE_R2_ACCOUNT_ID', 'R2_ACCOUNT_ID'],
+      ['CLOUDFLARE_R2_ACCESS_KEY_ID', 'R2_ACCESS_KEY_ID'],
+      ['CLOUDFLARE_R2_SECRET_ACCESS_KEY', 'R2_SECRET_ACCESS_KEY'],
+      ['CLOUDFLARE_R2_BUCKET_NAME', 'R2_BUCKET_NAME'],
+      ['CLOUDFLARE_R2_PUBLIC_BASE_URL', 'R2_PUBLIC_URL'],
+      ['AGORA_APP_ID'],
+      ['AGORA_APP_CERTIFICATE'],
+    ];
+    const missing = groups.filter(group => !group.some(name => names.includes(name))).map(group => group.join(' or '));
+    return json({ configured: missing.length === 0, missing });
   }],
   'POST /api/profile/upload': [async (ctx) => {
     try {
