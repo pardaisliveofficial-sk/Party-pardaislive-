@@ -1,0 +1,18 @@
+Pardais Party v1.0.7 R2 + Android UI asset/scroll restoration
+
+This package is based on the R2 Variable Alias Fix source.
+Preserved from R2 source:
+- backend/index.ts and server.ts (including R2 environment variable aliases)
+- google-services.json for Firebase project gen-lang-client-0468444352 and Android package com.pardaisparty.app
+- existing application screens, UI and business logic
+
+Restored from the earlier Android/scroll/branding setup:
+- src/native-scroll-fix.css and import from src/main.tsx
+- original Pardais Party assets/ (icon foreground, icon-only, background, splash images)
+- capacitor-assets dependency and android:assets / android:prepare scripts
+- Android build workflow step that runs capacitor-assets generate
+- Capacitor SplashScreen 2-second display and fade-out settings
+- Android prepare script for version 1.0.7 / code 9 and Credential Manager Gradle flags
+
+The GitHub Actions workflow regenerates native Android launcher/splash resources on every build.
+This source ZIP has not itself been built or tested on a physical Android device.
