@@ -1,37 +1,51 @@
-Pardais Party repository repair report
-App release target: 1.0.6 (versionCode 8)
+Pardais Party complete source package
+Release target: 1.0.6
+Android versionCode: 8
 Package ID: com.pardaisparty.app
-Frontend: https://pardaisparty.soulverseapps.com
+Frontend URL: https://pardaisparty.soulverseapps.com
+API URL: https://api.pardaisparty.soulverseapps.com
 
-Files changed:
+Source basis:
+- Built from the newly uploaded complete source archive: Pardais-party--main.zip.
+- All original non-empty source files and assets are preserved.
+- The new archive had no zero-byte files at intake.
+
+Integration changes:
 1. package.json
-   - version set to 1.0.6
-   - start script uses tsx server.ts (Node does not reliably execute this TS server via node server.ts)
-   - tsx added
-   - Capacitor 7.4.3 core/CLI/android and required plugins added
-   - Node engine raised to >=22.12.0
-2. server.ts
-   - Express HTTP server added
-   - mounts backend/index.ts handler through backend/httpRouter.ts
-   - listens on Railway PORT / 0.0.0.0
-   - CORS allows Pardais Party frontend and optional CORS_ORIGINS
-   - health endpoint /api/_healthcheck is provided by backend route
-3. railway.json
-   - valid JSON retained
-   - healthcheckPath /api/_healthcheck added
-   - npm run start retained
-4. vite.config.ts
-   - Vite React config added
-5. .github/workflows/android-build.yml
-   - removed npm cache setting because no package-lock.json is present (the previous workflow failed at setup-node)
-   - Node 22, Java 21, Capacitor sync, Android version/permissions, debug APK and optional signed release APK/AAB
-   - uses existing scripts/prepare-android.mjs
+   - version changed to 1.0.6
+   - start script set to tsx server.ts
+   - Capacitor 7.4.3 runtime/Android/CLI dependencies and app/statusbar/splash plugins added
+   - Node engine set to >=22.12.0
+2. capacitor.config.ts added
+   - appId com.pardaisparty.app
+   - appName Pardais Party
+   - remote frontend URL configured
+3. server.ts
+   - original server retained
+   - default CORS allowlist includes the hosted frontend domain
+4. src/lib/apiClient.ts
+   - API default points to api.pardaisparty.soulverseapps.com; VITE_API_BASE_URL can override it
+5. .env.example
+   - documents production frontend/API domains
+6. railway.json
+   - npm install + npm run build build command
+   - npm run start
+   - /health healthcheck
+7. bun.lock removed because package dependencies were updated for Capacitor and the repository build is standardized on npm; retaining the old Bun lock would leave its dependency graph stale.
+8. scripts/prepare-android.mjs added
+   - sets Android versionName 1.0.6 and versionCode 8
+   - adds internet/camera/microphone/audio/Bluetooth Connect manifest permissions
+9. .github/workflows/android-build.yml added
+   - Node 22; no npm cache because no package-lock.json exists
+   - npm install, Vite build, Capacitor add/sync, Java 21
+   - builds and uploads debug APK
+   - builds signed release APK/AAB only when signing secrets are present
 
-IMPORTANT SOURCE LIMITATION:
-The uploaded repository itself contains 60 zero-byte files. Most importantly:
-- src/App.tsx is empty, but src/main.tsx imports it as the default App component.
-- server.ts was empty (now restored).
-- vite.config.ts was empty (now restored).
-- several UI components, hooks, CSS files, images, gift media, icons and security_spec.md are also zero bytes.
-The original App.tsx and other missing content cannot be reconstructed from this ZIP without guessing. Therefore the Railway server startup path has been implemented, but neither the frontend production build nor Android APK/AAB build has been executed/verified. The Android workflow intentionally checks src/App.tsx and stops clearly until the original non-empty app source is restored.
-No credentials or signing keystore were added. Signed APK/AAB require GitHub Actions signing secrets.
+Verification:
+- ZIP structure and all source file sizes checked.
+- No zero-byte files in the uploaded complete source archive.
+- package.json, railway.json and Capacitor config parsed/checked.
+- stale bun.lock removed to avoid Railpack/Nixpacks selecting an out-of-date Bun dependency lock; npm install is used consistently.
+- Actual npm build, Railway deployment and Android Gradle build were not run in this environment.
+- GitHub release signing secrets are not included. Add RELEASE_KEYSTORE_BASE64, RELEASE_STORE_PASSWORD, RELEASE_KEY_ALIAS, RELEASE_KEY_PASSWORD to GitHub Actions secrets to build signed release APK/AAB.
+- Set Railway variable FIREBASE_ADMIN_SERVICE_ACCOUNT_JSON and any other required production secrets; never commit credentials into this ZIP.

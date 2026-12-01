@@ -1,46 +1,44 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-const root = process.cwd();
-const gradleGroovy = path.join(root, 'android/app/build.gradle');
-const gradleKts = path.join(root, 'android/app/build.gradle.kts');
-const manifest = path.join(root, 'android/app/src/main/AndroidManifest.xml');
-const versionName = '1.0.6';
-const versionCode = 8;
+const manifestPath = path.resolve('android/app/src/main/AndroidManifest.xml');
+const gradleGroovy = path.resolve('android/app/build.gradle');
+const gradleKts = path.resolve('android/app/build.gradle.kts');
 
-if (!fs.existsSync(path.join(root, 'android'))) {
-  console.error('Android project missing. Run: npx cap add android');
-  process.exit(1);
+if (!fs.existsSync(manifestPath)) {
+  throw new Error(`Android manifest not found: ${manifestPath}. Run npx cap add android and npx cap sync android first.`);
 }
 
-let gradlePath = fs.existsSync(gradleGroovy) ? gradleGroovy : (fs.existsSync(gradleKts) ? gradleKts : null);
-if (!gradlePath) throw new Error('Could not find android/app/build.gradle or build.gradle.kts');
-let gradle = fs.readFileSync(gradlePath, 'utf8');
-if (gradlePath.endsWith('.kts')) {
-  gradle = gradle.replace(/versionCode\s*=\s*\d+/, `versionCode = ${versionCode}`);
-  gradle = gradle.replace(/versionName\s*=\s*"[^"]*"/, `versionName = "${versionName}"`);
-} else {
-  gradle = gradle.replace(/versionCode\s+\d+/, `versionCode ${versionCode}`);
-  gradle = gradle.replace(/versionName\s+"[^"]*"/, `versionName "${versionName}"`);
-}
-if (!/versionCode\s*(?:=\s*)?8\b/.test(gradle) || !/versionName\s*(?:=\s*)?"1\.0\.6"/.test(gradle)) {
-  throw new Error('Version fields were not found in Gradle file; update manually before release.');
-}
-fs.writeFileSync(gradlePath, gradle);
-
-if (fs.existsSync(manifest)) {
-  let xml = fs.readFileSync(manifest, 'utf8');
-  const permissions = [
-    'android.permission.INTERNET',
-    'android.permission.CAMERA',
-    'android.permission.RECORD_AUDIO',
-    'android.permission.MODIFY_AUDIO_SETTINGS',
-  ];
-  const missing = permissions.filter(p => !xml.includes(`android:name="${p}"`));
-  if (missing.length) {
-    const tags = missing.map(p => `    <uses-permission android:name="${p}" />`).join('\n') + '\n';
-    xml = xml.replace(/<manifest\b[^>]*>\s*/, match => match + tags);
-    fs.writeFileSync(manifest, xml);
+let manifest = fs.readFileSync(manifestPath, 'utf8');
+const permissions = [
+  'android.permission.INTERNET',
+  'android.permission.CAMERA',
+  'android.permission.RECORD_AUDIO',
+  'android.permission.MODIFY_AUDIO_SETTINGS',
+  'android.permission.BLUETOOTH_CONNECT',
+];
+for (const permission of permissions) {
+  const tag = `<uses-permission android:name="${permission}" />`;
+  if (!manifest.includes(`android:name="${permission}"`)) {
+    manifest = manifest.replace(/<manifest\b[^>]*>/, (match) => `${match}\n    ${tag}`);
   }
 }
-console.log(`Android release metadata set: ${versionName} (versionCode ${versionCode})`);
+fs.writeFileSync(manifestPath, manifest);
+
+const gradlePath = fs.existsSync(gradleGroovy) ? gradleGroovy : gradleKts;
+if (!fs.existsSync(gradlePath)) {
+  throw new Error('Android app Gradle file not found after Capacitor sync.');
+}
+let gradle = fs.readFileSync(gradlePath, 'utf8');
+if (gradlePath.endsWith('.kts')) {
+  gradle = gradle.replace(/versionCode\s*=\s*\d+/, 'versionCode = 8');
+  gradle = gradle.replace(/versionName\s*=\s*["'][^"']*["']/, 'versionName = "1.0.6"');
+} else {
+  gradle = gradle.replace(/versionCode\s+\d+/, 'versionCode 8');
+  gradle = gradle.replace(/versionName\s+["'][^"']*["']/, "versionName '1.0.6'");
+}
+if (!/versionCode\s*(?:=)?\s*8\b/.test(gradle) || !/versionName\s*(?:=)?\s*["']1\.0\.6["']/.test(gradle)) {
+  throw new Error('Could not set Android versionCode 8 / versionName 1.0.6 in Gradle file.');
+}
+fs.writeFileSync(gradlePath, gradle);
+console.log('Android version set to 1.0.6 (versionCode 8); permissions added.');

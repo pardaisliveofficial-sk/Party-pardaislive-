@@ -1,51 +1,165 @@
-import express from 'express';
-import { mountRouter } from './backend/httpRouter.ts';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { handler } from './backend/index.ts';
+import { mountRouter } from './backend/httpRouter.ts';
 
-const app = express();
-app.disable('x-powered-by');
-app.set('trust proxy', 1);
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const PORT = Number(process.env.PORT || 3000);
+const isProduction = process.env.NODE_ENV === 'production';
 
-app.use(express.json({ limit: '10mb' }));
-app.use(express.urlencoded({ extended: true, limit: '10mb' }));
+function parseAllowedOrigins(): Set<string> {
+  const defaults = ['https://pardaisparty.soulverseapps.com'];
+  const configured = String(process.env.ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((origin) => origin.trim().replace(/\/$/, ''))
+    .filter((origin) => origin && origin !== '*');
+  return new Set([...defaults, ...configured]);
+}
 
-const defaultOrigins = [
-  'https://pardaisparty.soulverseapps.com',
-];
-const configuredOrigins = String(process.env.CORS_ORIGINS || '')
-  .split(',')
-  .map((value) => value.trim())
-  .filter(Boolean);
-const allowedOrigins = new Set([...defaultOrigins, ...configuredOrigins]);
+async function startServer() {
+  const app = express();
+  const allowedOrigins = parseAllowedOrigins();
 
-app.use((req, res, next) => {
-  const origin = req.headers.origin;
-  if (origin && allowedOrigins.has(origin)) {
-    res.setHeader('Access-Control-Allow-Origin', origin);
-    res.setHeader('Vary', 'Origin');
-    res.setHeader('Access-Control-Allow-Credentials', 'true');
-  }
-  if (req.method === 'OPTIONS') {
-    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
-    res.setHeader(
-      'Access-Control-Allow-Headers',
-      String(req.headers['access-control-request-headers'] || 'Authorization,Content-Type'),
+  // Trust Railway / reverse-proxy headers (X-Forwarded-For, X-Forwarded-Proto)
+  app.set('trust proxy', 1);
+  app.disable('x-powered-by');
+
+  // Baseline security headers
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    next();
+  });
+
+  // Strict CORS allowlist for cross-origin frontends (never wildcard on authenticated routes)
+  app.use((req, res, next) => {
+    const requestOrigin = req.headers.origin?.replace(/\/$/, '');
+    if (requestOrigin && allowedOrigins.has(requestOrigin)) {
+      res.setHeader('Access-Control-Allow-Origin', requestOrigin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization,X-Device-Id');
+      if (req.method === 'OPTIONS') {
+        res.status(204).end();
+        return;
+      }
+    } else if (req.method === 'OPTIONS' && req.path.startsWith('/api/')) {
+      res.status(403).json({ error: 'Origin not allowed.' });
+      return;
+    }
+    next();
+  });
+
+  app.use(express.json({ limit: '20mb' }));
+  app.use(express.urlencoded({ extended: true, limit: '20mb' }));
+
+  // Railway & uptime healthcheck endpoint
+  app.get('/health', (_req, res) => {
+    res.status(200).json({
+      ok: true,
+      status: 'ok',
+      service: 'pardais-party',
+      uptime: Math.round(process.uptime()),
+    });
+  });
+
+  // Mount backend API routes
+  mountRouter(app, handler);
+
+  // Return JSON 404 for unknown API endpoints instead of HTML fallback
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API route not found.' });
+  });
+
+  if (isProduction) {
+    const distDir = path.resolve(__dirname, 'dist');
+    app.use(
+      express.static(distDir, {
+        maxAge: '7d',
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('index.html')) {
+            res.setHeader('Cache-Control', 'no-cache');
+          }
+        },
+      })
     );
-    res.setHeader('Access-Control-Max-Age', '86400');
-    res.status(204).end();
-    return;
+    app.get('/{*splat}', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  } else {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true, hmr: false, ws: false },
+      appType: 'spa',
+    });
+    // Keep Vite CSS/module helpers intact while disabling HMR WebSocket connections
+    app.get('/@vite/client', async (_req, res, next) => {
+      try {
+        const result = await vite.transformRequest('/@vite/client');
+        if (!result?.code) {
+          next();
+          return;
+        }
+        const safeCode = result.code
+          .replace(
+            /transport\.connect\s*\(\s*createHMRHandler\s*\(\s*handleMessage\s*\)\s*\)\s*;?/g,
+            '/* HMR WebSocket disabled */'
+          )
+          .replace(
+            /throw\s+new\s+SendBeforeConnectError\s*\([^)]*\)/g,
+            'return'
+          );
+        res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache');
+        res.status(200).send(safeCode);
+      } catch (err) {
+        next(err);
+      }
+    });
+    app.use(vite.middlewares);
   }
-  next();
-});
 
-app.get('/', (_req, res) => {
-  res.status(200).json({ service: 'Pardais Party API', status: 'ok' });
-});
+  // Safe Express error handler (handles malformed JSON without leaking stack traces)
+  app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
+    if (err?.type === 'entity.parse.failed' || err instanceof SyntaxError) {
+      res.status(400).json({ error: 'Invalid JSON request body.' });
+      return;
+    }
+    if (err?.type === 'entity.too.large') {
+      res.status(413).json({ error: 'Request payload is too large.' });
+      return;
+    }
+    console.error('[Server Error]:', err);
+    res.status(500).json({ error: 'Internal server error.' });
+  });
 
-// Register the API routes exported by backend/index.ts.
-mountRouter(app, handler);
+  const server = app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Pardais Party server listening on http://0.0.0.0:${PORT} (${isProduction ? 'production' : 'development'})`);
+  });
 
-const port = Number(process.env.PORT || 8080);
-app.listen(port, '0.0.0.0', () => {
-  console.log(`[Pardais Party API] listening on 0.0.0.0:${port}`);
+  // Graceful shutdown for Railway zero-downtime deploys
+  let shuttingDown = false;
+  const shutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`Received ${signal}, shutting down Pardais Party server gracefully...`);
+    server.close(() => {
+      process.exit(0);
+    });
+    setTimeout(() => {
+      console.error('Forced server exit after shutdown timeout.');
+      process.exit(1);
+    }, 10000).unref();
+  };
+
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
 });

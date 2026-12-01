@@ -4,12 +4,10 @@ const config: CapacitorConfig = {
   appId: 'com.pardaisparty.app',
   appName: 'Pardais Party',
   webDir: 'dist',
-  // Load the hosted Pardais Party frontend when the Android app launches.
-  // The device must have an internet connection to use this hosted frontend.
   server: {
     url: 'https://pardaisparty.soulverseapps.com',
     cleartext: false,
-    allowNavigation: ['pardaisparty.soulverseapps.com'],
+    allowNavigation: ['pardaisparty.soulverseapps.com', 'api.pardaisparty.soulverseapps.com'],
   },
   android: {
     backgroundColor: '#09090d',

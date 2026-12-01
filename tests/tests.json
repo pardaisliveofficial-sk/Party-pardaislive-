@@ -1,0 +1,96 @@
+[
+  {
+    "name": "Send a party gift combo and deduct the exact wallet amount",
+    "sanity": true,
+    "viewport": "mobile",
+    "covers": [
+      "single shared gifting wallet",
+      "automatic single-recipient selection",
+      "multi-recipient selection and select all",
+      "gift combo quantities 1, 2, 10 and 20",
+      "sequential gift animations",
+      "60 percent recipient Diamond credit",
+      "40 percent app gift ledger"
+    ],
+    "description": "Verifies the party gift flow selects eligible recipients, sends the chosen combo quantity, and records the matching wallet debit and recipient earnings.",
+    "steps": [
+      "Sign in as a funded member and open an active party room with one eligible recipient",
+      "Open Gifts and confirm the only recipient is preselected",
+      "Choose a gift and select 2×, then send the combo",
+      "Check the wallet balance and recipient gift animation sequence",
+      "Open a room with multiple recipients, choose one recipient, then use Select all"
+    ],
+    "expected": "The sender is charged gift price × quantity × recipient count exactly once; each gift animation is emitted in sequence, recipient earnings receive 60 percent in Diamonds, and the app ledger records the remaining 40 percent."
+  },
+  {
+    "name": "Browse, sort and preload all party gift assets",
+    "viewport": "mobile",
+    "covers": [
+      "15 gift catalogue entries and PNG thumbnails",
+      "ascending and descending coin-price sorting",
+      "independent vertical gift-list scrolling",
+      "cached WebM gift animation playback",
+      "gift audio after room interaction"
+    ],
+    "description": "Checks the gift drawer can reorder all gifts by price, scroll its own catalogue, and warm WebM media for fast playback.",
+    "steps": [
+      "Open an active party room and tap the room once to enable media audio",
+      "Open the Gifts drawer and confirm the 15 gift thumbnails and prices appear",
+      "Choose Low to High and confirm Rose appears before Butterfly",
+      "Choose High to Low and confirm Snow Tiger appears before Falcon",
+      "Scroll inside the gift list and select a gift to play its cached WebM animation with audio"
+    ],
+    "expected": "The drawer lists all 15 gifts, price sorting reverses correctly, only the gift grid scrolls independently, and selected WebM assets play promptly; audio plays after the user's room interaction."
+  },
+  {
+    "name": "Reject a gift combo when the sender wallet is insufficient",
+    "viewport": "mobile",
+    "covers": [
+      "wallet balance guardrail",
+      "server-side combo quantity validation",
+      "insufficient funds handling"
+    ],
+    "description": "Verifies an unaffordable combo is blocked and does not create gift events or debit the wallet.",
+    "steps": [
+      "Sign in with a wallet balance below the selected gift combo total",
+      "Open a party room and select a gift quantity that exceeds the balance",
+      "Attempt to send the combo"
+    ],
+    "expected": "The send action remains disabled or the server rejects it, the balance remains unchanged, and no gift event is created."
+  },
+  {
+    "name": "Keep wallet balances consistent between profile, wallet and store",
+    "viewport": "desktop",
+    "covers": [
+      "shared Firestore Coin balance",
+      "shared Firestore Diamond balance",
+      "wallet refresh after gift transactions"
+    ],
+    "description": "Verifies the same signed-in account balance is shown in every wallet surface after a transaction.",
+    "steps": [
+      "Sign in and open the Gifting Wallet",
+      "Record the displayed Coins and Diamonds",
+      "Open Store and the Profile Settings wallet preview",
+      "Return to the Wallet after a gift transaction"
+    ],
+    "expected": "The same live Firestore Coin and Diamond balances appear in Wallet, Store and Profile Settings and refresh after a gift is sent."
+  },
+  {
+    "name": "Remove decorative seat frames from Party Controls",
+    "viewport": "mobile",
+    "covers": [
+      "seat layout selection remains available",
+      "seat frame selection removed",
+      "plain circular profile photos in party seats"
+    ],
+    "description": "Verifies Party Controls retains guest seat-count choices but no longer offers attached seat-frame designs, and room seats display member photos without decorative artwork.",
+    "steps": [
+      "Open a live party room as its host",
+      "Open Party Controls and select Seats",
+      "Confirm guest seat layout choices remain visible",
+      "Confirm there is no Seat design section or frame artwork selector",
+      "Close controls and verify host and guest seats show profile photos without attached decorative frame images"
+    ],
+    "expected": "Seat-count controls continue working, all decorative seat-frame choices are absent, and the room displays clean circular profile photos with no attached frame artwork."
+  }
+]
