@@ -1,0 +1,30 @@
+/* Pardais Party native/WebView scroll recovery. Keep horizontal clipping but never trap vertical page scroll. */
+html, body, #root {
+  height: auto !important;
+  min-height: 100dvh !important;
+  overflow-x: clip !important;
+  overflow-y: visible !important;
+}
+body {
+  overflow-y: auto !important;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: auto;
+  touch-action: pan-y;
+}
+#root { display: block !important; }
+.app-shell {
+  height: auto !important;
+  min-height: 100dvh !important;
+  overflow-x: clip !important;
+  overflow-y: visible !important;
+  touch-action: pan-y;
+}
+.app-shell .main-content, .main-content {
+  height: auto !important;
+  min-height: 0 !important;
+  overflow: visible !important;
+  overscroll-behavior-y: auto;
+  touch-action: pan-y;
+  -webkit-overflow-scrolling: touch;
+}
+/* Do not change intentionally scrollable sheets, chat panes, reels or live-room panels. */

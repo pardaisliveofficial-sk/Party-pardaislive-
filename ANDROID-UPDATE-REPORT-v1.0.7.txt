@@ -1,0 +1,24 @@
+PARDAIS PARTY ANDROID UPDATE
+Version: 1.0.7
+Version code: 9
+Package ID: com.pardaisparty.app
+Firebase project preserved: gen-lang-client-0468444352
+
+Changes in this source update
+1. Android Google login now uses native Firebase Authentication Google Credential Manager, then exchanges the Google ID token into the existing Firebase JavaScript Auth session. Website Google popup remains unchanged.
+2. Added a final native-scroll-fix.css stylesheet to remove the app-shell vertical overflow trap while keeping intended inner scroll areas (reels, chat panels, modals and live-room panels).
+3. Added Capacitor Assets source images and CI generation for Android launcher/adaptive icons and splash screen from the existing Pardais Party artwork.
+4. Increased native splash visibility to 2 seconds with fade-out.
+5. Updated Android version target to 1.0.7 / code 9 and added Credential Manager Gradle variables.
+
+Important Firebase Console requirements before APK login can work:
+- Register Android package com.pardaisparty.app in the SAME existing Firebase project.
+- Enable Google provider.
+- Add debug, release/upload and Play App Signing SHA-1 and SHA-256 fingerprints.
+- Download that Android app's google-services.json and place it at android/app/google-services.json after generating the Android project. Do not remove or replace firebase-applet-config.json.
+
+Validation status
+- Source files and configuration were inspected and patched.
+- JSON and Node script syntax checks passed.
+- npm install did not finish within the available execution window; TypeScript/Vite/Gradle builds and physical-device tests were not completed here.
+- Therefore this is a prepared source update, not a verified built APK.

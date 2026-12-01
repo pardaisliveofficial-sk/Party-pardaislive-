@@ -1,3 +1,4 @@
+/// <reference types="@capacitor-firebase/authentication" />
 import type { CapacitorConfig } from '@capacitor/cli';
 
 const config: CapacitorConfig = {
@@ -16,11 +17,16 @@ const config: CapacitorConfig = {
   },
   plugins: {
     SplashScreen: {
-      launchShowDuration: 0,
+      launchShowDuration: 2000,
+      launchFadeOutDuration: 250,
       launchAutoHide: true,
       backgroundColor: '#09090d',
       androidScaleType: 'CENTER_CROP',
       showSpinner: false,
+    },
+    FirebaseAuthentication: {
+      skipNativeAuth: true,
+      providers: ['google.com'],
     },
     StatusBar: {
       style: 'DARK',

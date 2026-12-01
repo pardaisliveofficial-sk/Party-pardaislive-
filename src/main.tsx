@@ -9,6 +9,7 @@ import './screen-normalization.css';
 import './rooms-cards.css';
 import './party-seat-frames.css';
 import './mobile-app-shell.css';
+import './native-scroll-fix.css';
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>

@@ -1019,12 +1019,15 @@ function App() {
       await signInWithGoogle();
     } catch (error) {
       console.error('Pardais Party Google sign-in failed', error);
-      const code = (error as { code?: string })?.code || '';
+      const code = (error as { code?: string; message?: string })?.code || '';
+      const detail = (error as { message?: string })?.message || '';
       setAuthError(code === 'auth/unauthorized-domain'
         ? `This domain (${window.location.hostname}) is not authorized in Firebase Authentication. Add it under Authorized domains in the Firebase Console.`
         : code === 'auth/popup-closed-by-user'
           ? 'Google sign-in was cancelled. Please try again.'
-          : 'Google sign-in could not complete. Check that Google is enabled in Firebase Authentication and try again.');
+          : detail.includes('ID token') || detail.includes('SHA-1')
+            ? 'Google login setup is incomplete. Add the Pardais Party Android app in Firebase, download google-services.json, and add the APK signing SHA-1/SHA-256 fingerprints.'
+            : 'Google sign-in could not complete. Check that Google is enabled in Firebase Authentication and verify the Android OAuth fingerprints.');
     } finally {
       setAuthBusy(false);
     }
