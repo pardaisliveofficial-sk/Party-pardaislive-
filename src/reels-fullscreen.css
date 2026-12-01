@@ -766,6 +766,7 @@ body,
   justify-content: center;
   background: rgba(0, 0, 0, 0.62);
   backdrop-filter: blur(4px);
+  overscroll-behavior: contain;
   animation: ttFadeIn 160ms ease-out both;
 }
 
@@ -777,9 +778,11 @@ body,
 .tt-sheet {
   width: 100%;
   max-width: 460px;
-  max-height: 78dvh;
+  max-height: 82dvh;
   display: flex;
   flex-direction: column;
+  overflow: hidden;
+  box-sizing: border-box;
   border-radius: 18px 18px 0 0;
   background: #16161a;
   color: #fff;
@@ -789,6 +792,7 @@ body,
 }
 
 .tt-sheet-handle {
+  flex-shrink: 0;
   width: 38px;
   height: 4px;
   border-radius: 999px;
@@ -797,6 +801,7 @@ body,
 }
 
 .tt-sheet-head {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1088,13 +1093,50 @@ body,
   flex: 1;
 }
 
-/* Upload Sheet */
+/* Upload Sheet — always positioned above the lower 30% so buttons never collide with bottom navigation */
+.tt-sheet-backdrop.tt-upload-backdrop {
+  z-index: 980;
+  align-items: flex-start;
+  justify-content: center;
+  padding: calc(14px + env(safe-area-inset-top, 0px)) 12px max(30dvh, calc(env(safe-area-inset-bottom, 0px) + 120px));
+  box-sizing: border-box;
+}
+
+.tt-upload-sheet {
+  max-height: calc(70dvh - 24px - env(safe-area-inset-top, 0px));
+  border-radius: 20px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.82);
+  padding-bottom: 0;
+  user-select: text;
+}
+
 .tt-upload-body {
+  flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
-  padding-top: 14px;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
+  touch-action: pan-y;
+  padding: 12px 2px 18px;
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+.tt-upload-body > * {
+  flex-shrink: 0;
+}
+
+.tt-upload-footer {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 0 14px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  background: #16161a;
 }
 
 .tt-selected-sound {
@@ -1374,7 +1416,7 @@ body,
     opacity: 0.6;
   }
   to {
-    transform: translateY(0);
+    transform: none;
     opacity: 1;
   }
 }

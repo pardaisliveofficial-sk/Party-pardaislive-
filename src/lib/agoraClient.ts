@@ -1,6 +1,7 @@
 import AgoraRTC, {
   type IAgoraRTCClient,
   type IMicrophoneAudioTrack,
+  type IBufferSourceAudioTrack,
   type DeviceInfo,
 } from 'agora-rtc-sdk-ng';
 
@@ -40,6 +41,63 @@ export async function createProductionMicTrack(deviceId?: string): Promise<IMicr
     });
   } catch {
     return await sdk.createMicrophoneAudioTrack(deviceId ? { microphoneId: deviceId } : undefined);
+  }
+}
+
+/**
+ * Publishes a shared party-room music track over Agora RTC alongside the speaker's microphone,
+ * so the host, seated guests, and all viewers hear clear balanced music while voice continues.
+ * Supports both local audio Files and CORS-accessible HTTPS audio URLs.
+ */
+export async function startSharedRtcMusicTrack(
+  client: IAgoraRTCClient | null,
+  source: string | File,
+  volume = 45,
+): Promise<IBufferSourceAudioTrack | null> {
+  if (!client || client.connectionState !== 'CONNECTED') return null;
+  const sdk = getConfiguredAgoraRTC();
+  try {
+    const track = await sdk.createBufferSourceAudioTrack({ source });
+    track.setVolume(Math.max(10, Math.min(100, volume)));
+    track.startProcessAudioBuffer({ loop: true });
+    await client.publish([track]);
+    try {
+      track.play();
+    } catch {
+      // Local preview play may be blocked until gesture; remote stream still publishes
+    }
+    return track;
+  } catch {
+    return null;
+  }
+}
+
+export async function stopSharedRtcMusicTrack(
+  client: IAgoraRTCClient | null,
+  track: IBufferSourceAudioTrack | null,
+): Promise<void> {
+  if (!track) return;
+  try {
+    track.stopProcessAudioBuffer();
+  } catch {
+    // Ignore
+  }
+  try {
+    track.stop();
+  } catch {
+    // Ignore
+  }
+  try {
+    if (client && client.connectionState === 'CONNECTED') {
+      await client.unpublish([track]);
+    }
+  } catch {
+    // Ignore unpublish races during teardown or handover
+  }
+  try {
+    track.close();
+  } catch {
+    // Ignore
   }
 }
 

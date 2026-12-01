@@ -1,5 +1,18 @@
 import { randomUUID } from 'node:crypto';
 import { json, error, type RouteContext, type RouteMap } from './httpRouter.ts';
+import {
+  computeLevelProgress,
+  getLevelConfig,
+  validateAndSanitizeLevelRows,
+} from './levelEconomy.ts';
+import {
+  isValidWithdrawStatus,
+  validateWithdrawTransition,
+} from './walletEconomy.ts';
+import {
+  getPkConfig,
+  normalizePkConfig,
+} from './pkEconomy.ts';
 
 export const SUPER_ADMIN_EMAILS = new Set<string>([
   'saifkhokhar657@gmail.com',
@@ -33,8 +46,12 @@ const DEFAULT_APP_SETTINGS = {
   dailyCheckinEnabled: true,
   shareEarnRewardDiamonds: 500,
   minWithdrawDiamonds: 10000,
-  coinRateLabel: 'Rs. 10,000 = 100,000 Coins',
+  withdrawDiamondsPerPkr: 10,
+  withdrawEnabled: true,
+  coinRateLabel: '100,000 Coins = PKR 10,000',
   announcementBanner: '',
+  whatsappChannelUrl: '',
+  whatsappChannelEnabled: false,
 };
 
 const DEFAULT_ABOUT_APP = {
@@ -273,12 +290,16 @@ export function createSuperAdminRoutes({ verifiedUser, services, databaseId }: D
             .set({ uid: user.uid, lastDeviceId: deviceId, lastSeenAt: new Date() }, { merge: true });
         }
 
-        const [userSnap, ctrlSnap, deviceSnap, settingsSnap] = await Promise.all([
+        const [userSnap, ctrlSnap, deviceSnap, settingsSnap, levelConfig] = await Promise.all([
           db.collection('ppUsers').doc(user.uid).get(),
           db.collection('ppUserControls').doc(user.uid).get(),
           deviceId ? db.collection('ppBlockedDevices').doc(deviceId).get() : Promise.resolve(null),
           db.collection('ppAdminConfig').doc('appSettings').get(),
+          getLevelConfig(db),
         ]);
+
+        // Refresh user's real online presence timestamp non-destructively
+        void db.collection('ppUsers').doc(user.uid).set({ lastActiveAt: new Date() }, { merge: true }).catch(() => undefined);
 
         const u = userSnap.exists ? userSnap.data() || {} : {};
         const c = ctrlSnap.exists ? ctrlSnap.data() || {} : {};
@@ -287,11 +308,38 @@ export function createSuperAdminRoutes({ verifiedUser, services, databaseId }: D
 
         const suspendedUntil = toIso(c.suspendedUntil);
         const suspendedActive = Boolean(c.suspended) && (!suspendedUntil || Date.parse(suspendedUntil) > Date.now());
+        const spent = Math.max(0, Number(u.totalQualifyingCoinsSpent ?? u.totalCoinsGifted ?? 0));
+        const levelProgress = computeLevelProgress(spent, levelConfig.levels, Number(u.level || 1));
+
+        const rawPhotoUrl = String(u.photoURL || '').trim();
+        const rawCoverUrl = String(u.coverURL || '').trim();
+        const photoVersion = String(u.photoVersion || '').trim();
+        const coverVersion = String(u.coverVersion || '').trim();
+        const photoStorage = String(u.photoStorage || '').trim();
+        const coverStorage = String(u.coverStorage || '').trim();
+        const resolvedPhotoUrl =
+          photoStorage === 'firestore' ||
+          (u.photoKey && (rawPhotoUrl.includes('r2.cloudflarestorage.com') || rawPhotoUrl.includes('.r2.dev/')))
+            ? `/api/profile/media/${encodeURIComponent(user.uid)}/avatar?v=${encodeURIComponent(photoVersion || '1')}`
+            : rawPhotoUrl;
+        const resolvedCoverUrl =
+          coverStorage === 'firestore' ||
+          (u.coverKey && (rawCoverUrl.includes('r2.cloudflarestorage.com') || rawCoverUrl.includes('.r2.dev/')))
+            ? `/api/profile/media/${encodeURIComponent(user.uid)}/cover?v=${encodeURIComponent(coverVersion || '1')}`
+            : rawCoverUrl;
 
         return json({
           isSuperAdmin: superAdmin,
           deviceId,
-          level: Math.max(1, Number(u.level || 1)),
+          publicId: String(u.publicId || ''),
+          photoURL: resolvedPhotoUrl,
+          photoVersion,
+          photoStorage,
+          coverURL: resolvedCoverUrl,
+          coverVersion,
+          coverStorage,
+          level: levelProgress.level,
+          levelProgress,
           vipLevel: Math.max(0, Number(u.vipLevel || 0)),
           vipLabel: String(u.vipLabel || (Number(u.vipLevel || 0) > 0 ? `VIP ${u.vipLevel}` : 'Member')),
           coinBalance: Number(u.coinBalance ?? 0),
@@ -343,29 +391,50 @@ export function createSuperAdminRoutes({ verifiedUser, services, databaseId }: D
           agenciesList,
           storeList,
           giftsSnap,
+          adsSnap,
           auditSnap,
         ] = await Promise.all([
-          db.collection('ppUsers').limit(500).get(),
-          db.collection('ppUserControls').limit(500).get(),
-          db.collection('ppPartyRooms').where('status', '==', 'active').limit(100).get(),
-          db.collection('ppLiveStreams').where('status', '==', 'live').limit(100).get(),
-          db.collection('ppReels').limit(300).get(),
-          db.collection('ppKycSubmissions').limit(200).get(),
-          db.collection('ppWithdrawRequests').limit(200).get(),
+          db.collection('ppUsers').get(),
+          db.collection('ppUserControls').get(),
+          db.collection('ppPartyRooms').where('status', '==', 'active').limit(200).get(),
+          db.collection('ppLiveStreams').where('status', '==', 'live').limit(200).get(),
+          db.collection('ppReels').limit(500).get(),
+          db.collection('ppKycSubmissions').limit(300).get(),
+          db.collection('ppWithdrawRequests').limit(300).get(),
           ensureSeededAgencies(db),
           ensureSeededStore(db),
           db.collection('ppGiftCatalog').limit(200).get(),
-          db.collection('ppAdminAuditLogs').limit(40).get(),
+          db.collection('ppAds').get(),
+          db.collection('ppAdminAuditLogs').limit(60).get(),
         ]);
+
+        const nowMs = Date.now();
+        const onlineWindowMs = 3 * 60 * 1000;
+        const dayMs = 24 * 60 * 60 * 1000;
 
         let totalCoins = 0;
         let totalDiamonds = 0;
         let verifiedUsers = 0;
+        let onlineUsers = 0;
+        let newRegistrations24h = 0;
+
+        const ctrlMap = new Map<string, any>();
+        controlsSnap.docs.forEach((doc: any) => ctrlMap.set(doc.id, doc.data() || {}));
+
         usersSnap.docs.forEach((doc: any) => {
           const d = doc.data() || {};
+          const c = ctrlMap.get(doc.id) || {};
           totalCoins += Number(d.coinBalance ?? 0);
           totalDiamonds += Math.max(0, Number(d.earningDiamonds ?? 0));
           if (d.verifiedTag) verifiedUsers += 1;
+          const activeIso = toIso(d.lastActiveAt || c.lastSeenAt || d.lastLoginAt);
+          if (activeIso && nowMs - Date.parse(activeIso) <= onlineWindowMs) {
+            onlineUsers += 1;
+          }
+          const createdIso = toIso(d.createdAt);
+          if (createdIso && nowMs - Date.parse(createdIso) <= dayMs) {
+            newRegistrations24h += 1;
+          }
         });
 
         let bannedUsers = 0;
@@ -375,9 +444,20 @@ export function createSuperAdminRoutes({ verifiedUser, services, databaseId }: D
         controlsSnap.docs.forEach((doc: any) => {
           const c = doc.data() || {};
           if (c.banned) bannedUsers += 1;
-          if (c.suspended) suspendedUsers += 1;
+          const suspendedUntil = toIso(c.suspendedUntil);
+          if (c.suspended && (!suspendedUntil || Date.parse(suspendedUntil) > nowMs)) suspendedUsers += 1;
           if (c.walletFrozen) frozenWallets += 1;
           if (c.deviceBlocked) blockedDevices += 1;
+        });
+
+        let activeAds = 0;
+        let totalAdImpressions = 0;
+        let totalAdClicks = 0;
+        adsSnap.docs.forEach((doc: any) => {
+          const a = doc.data() || {};
+          if (a.active !== false) activeAds += 1;
+          totalAdImpressions += Math.max(0, Number(a.impressions || 0));
+          totalAdClicks += Math.max(0, Number(a.clicks || 0));
         });
 
         const pendingKyc = kycSnap.docs.filter((d: any) => String(d.data()?.status || '') === 'pending').length;
@@ -396,11 +476,14 @@ export function createSuperAdminRoutes({ verifiedUser, services, databaseId }: D
             };
           })
           .sort((a: any, b: any) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || ''))
-          .slice(0, 25);
+          .slice(0, 40);
 
         return json({
           stats: {
             totalUsers: usersSnap.size,
+            onlineUsers,
+            offlineUsers: Math.max(0, usersSnap.size - onlineUsers),
+            newRegistrations24h,
             verifiedUsers,
             bannedUsers,
             suspendedUsers,
@@ -416,6 +499,10 @@ export function createSuperAdminRoutes({ verifiedUser, services, databaseId }: D
             totalAgencies: agenciesList.length,
             totalStoreItems: storeList.length,
             totalGifts: giftsSnap.size,
+            totalAds: adsSnap.size,
+            activeAds,
+            totalAdImpressions,
+            totalAdClicks,
           },
           auditLogs,
         });
@@ -427,38 +514,76 @@ export function createSuperAdminRoutes({ verifiedUser, services, databaseId }: D
     'POST /api/super-admin/users/list': [async (ctx) => {
       try {
         await requireSuperAdmin(ctx);
-        const body = (ctx.body || {}) as { query?: string; filter?: string };
+        const body = (ctx.body || {}) as {
+          query?: string;
+          filter?: string;
+          page?: number;
+          pageSize?: number;
+        };
         const q = String(body.query || '').trim().toLowerCase();
         const filter = String(body.filter || 'all').trim().toLowerCase();
+        const page = Math.max(1, Math.floor(Number(body.page || 1)));
+        const pageSize = Math.max(5, Math.min(100, Math.floor(Number(body.pageSize || 25))));
         const { db } = await services();
 
+        // Always load ALL persistent registered users from Firestore (never session-only cache)
         const [usersSnap, controlsSnap] = await Promise.all([
-          db.collection('ppUsers').limit(300).get(),
-          db.collection('ppUserControls').limit(300).get(),
+          db.collection('ppUsers').get(),
+          db.collection('ppUserControls').get(),
         ]);
 
         const ctrlMap = new Map<string, any>();
         controlsSnap.docs.forEach((d: any) => ctrlMap.set(d.id, d.data() || {}));
 
-        let users = usersSnap.docs.map((d: any) => {
+        const nowMs = Date.now();
+        const onlineWindowMs = 3 * 60 * 1000;
+        const dayMs = 24 * 60 * 60 * 1000;
+
+        let onlineCount = 0;
+        let suspendedCount = 0;
+        let bannedCount = 0;
+        let newRegistrations24h = 0;
+        let totalCoinsInCirculation = 0;
+
+        const allUsers = usersSnap.docs.map((d: any) => {
           const u = d.data() || {};
           const c = ctrlMap.get(d.id) || {};
           const suspendedUntil = toIso(c.suspendedUntil);
-          const suspendedActive = Boolean(c.suspended) && (!suspendedUntil || Date.parse(suspendedUntil) > Date.now());
+          const suspendedActive = Boolean(c.suspended) && (!suspendedUntil || Date.parse(suspendedUntil) > nowMs);
+          const lastActiveAt = toIso(u.lastActiveAt || c.lastSeenAt || u.lastLoginAt);
+          const lastLoginAt = toIso(u.lastLoginAt || u.updatedAt || u.createdAt);
+          const createdAt = toIso(u.createdAt);
+          const online = Boolean(lastActiveAt && nowMs - Date.parse(lastActiveAt) <= onlineWindowMs);
+
+          if (online) onlineCount += 1;
+          if (c.banned) bannedCount += 1;
+          if (suspendedActive) suspendedCount += 1;
+          if (createdAt && nowMs - Date.parse(createdAt) <= dayMs) newRegistrations24h += 1;
+          totalCoinsInCirculation += Number(u.coinBalance ?? 0);
+
           return {
             uid: d.id,
-            publicId: String(u.publicId || d.id.slice(0, 8).toUpperCase()),
+            publicId: String(u.publicId || u.uniqueId || d.id.slice(0, 8).toUpperCase()),
             displayName: String(u.displayName || 'Pardais Member'),
             username: String(u.username || ''),
             email: String(u.email || ''),
             photoURL: String(u.photoURL || ''),
+            bio: String(u.bio || ''),
+            agencyName: String(u.agencyName || u.agencyBadge || ''),
             coinBalance: Number(u.coinBalance ?? 0),
             earningDiamonds: Math.max(0, Number(u.earningDiamonds ?? 0)),
+            totalQualifyingCoinsSpent: Math.max(0, Number(u.totalQualifyingCoinsSpent ?? u.totalCoinsGifted ?? 0)),
+            totalGiftsSent: Math.max(0, Number(u.totalGiftsSent || 0)),
+            totalGiftsReceived: Math.max(0, Number(u.totalGiftsReceived || 0)),
             level: Math.max(1, Number(u.level || 1)),
             vipLevel: Math.max(0, Number(u.vipLevel || 0)),
             vipLabel: String(u.vipLabel || (Number(u.vipLevel || 0) > 0 ? `VIP ${u.vipLevel}` : 'Member')),
             verifiedTag: Boolean(u.verifiedTag),
             kycStatus: String(u.kycStatus || 'none'),
+            accountStatus: String(u.accountStatus || 'active'),
+            online,
+            lastActiveAt,
+            lastLoginAt,
             banned: Boolean(c.banned),
             banReason: String(c.banReason || ''),
             suspended: suspendedActive,
@@ -469,26 +594,198 @@ export function createSuperAdminRoutes({ verifiedUser, services, databaseId }: D
             partyDisabled: Boolean(c.partyDisabled),
             walletFrozen: Boolean(c.walletFrozen),
             isSuperAdmin: isSuperAdminEmail(u.email),
-            createdAt: toIso(u.createdAt),
+            createdAt,
           };
         });
 
+        let filtered = allUsers;
         if (q) {
-          users = users.filter((u: any) =>
-            [u.displayName, u.username, u.email, u.uid, u.publicId, u.lastDeviceId].some((v) =>
+          filtered = filtered.filter((u: any) =>
+            [u.displayName, u.username, u.email, u.uid, u.publicId, u.lastDeviceId, u.agencyName].some((v) =>
               String(v || '').toLowerCase().includes(q),
             ),
           );
         }
 
-        if (filter === 'banned') users = users.filter((u: any) => u.banned);
-        else if (filter === 'suspended') users = users.filter((u: any) => u.suspended);
-        else if (filter === 'frozen') users = users.filter((u: any) => u.walletFrozen);
-        else if (filter === 'device_blocked') users = users.filter((u: any) => u.deviceBlocked);
-        else if (filter === 'verified') users = users.filter((u: any) => u.verifiedTag);
+        if (filter === 'online') filtered = filtered.filter((u: any) => u.online);
+        else if (filter === 'offline') filtered = filtered.filter((u: any) => !u.online);
+        else if (filter === 'banned') filtered = filtered.filter((u: any) => u.banned);
+        else if (filter === 'suspended') filtered = filtered.filter((u: any) => u.suspended);
+        else if (filter === 'frozen') filtered = filtered.filter((u: any) => u.walletFrozen);
+        else if (filter === 'device_blocked') filtered = filtered.filter((u: any) => u.deviceBlocked);
+        else if (filter === 'verified') filtered = filtered.filter((u: any) => u.verifiedTag);
 
-        users.sort((a: any, b: any) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || ''));
-        return json({ users });
+        filtered.sort((a: any, b: any) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || ''));
+
+        const totalFiltered = filtered.length;
+        const totalPages = Math.max(1, Math.ceil(totalFiltered / pageSize));
+        const safePage = Math.min(page, totalPages);
+        const startIdx = (safePage - 1) * pageSize;
+        const pagedUsers = filtered.slice(startIdx, startIdx + pageSize);
+
+        return json({
+          users: pagedUsers,
+          pagination: {
+            page: safePage,
+            pageSize,
+            totalFiltered,
+            totalPages,
+          },
+          summary: {
+            totalRegistered: allUsers.length,
+            onlineCount,
+            offlineCount: Math.max(0, allUsers.length - onlineCount),
+            suspendedCount,
+            bannedCount,
+            newRegistrations24h,
+            totalCoinsInCirculation,
+          },
+        });
+      } catch (e) {
+        return handleAdminError(e);
+      }
+    }],
+
+    'POST /api/super-admin/users/detail': [async (ctx) => {
+      try {
+        await requireSuperAdmin(ctx);
+        const targetUid = String((ctx.body || {}).targetUid || '').trim();
+        if (!targetUid) return error('Target user UID is required.', 400);
+        const { db } = await services();
+
+        const [
+          userSnap,
+          ctrlSnap,
+          txSnap,
+          reelsSnap,
+          followersSnap,
+          followingSnap,
+          sentGiftsSnap,
+          receivedGiftsSnap,
+          levelHistorySnap,
+          levelConfig,
+        ] = await Promise.all([
+          db.collection('ppUsers').doc(targetUid).get(),
+          db.collection('ppUserControls').doc(targetUid).get(),
+          db.collection('ppWalletTransactions').where('uid', '==', targetUid).limit(80).get(),
+          db.collection('ppReels').where('ownerUid', '==', targetUid).limit(50).get(),
+          db.collection('ppReelFollows').where('followingUid', '==', targetUid).limit(500).get(),
+          db.collection('ppReelFollows').where('followerUid', '==', targetUid).limit(500).get(),
+          db.collection('ppAppGiftLedger').where('senderUid', '==', targetUid).limit(60).get(),
+          db.collection('ppAppGiftLedger').where('recipientUid', '==', targetUid).limit(60).get(),
+          db.collection('ppUsers').doc(targetUid).collection('levelHistory').limit(50).get(),
+          getLevelConfig(db),
+        ]);
+
+        if (!userSnap.exists) return error('User not found.', 404);
+        const u = userSnap.data() || {};
+        const c = ctrlSnap.exists ? ctrlSnap.data() || {} : {};
+        const spent = Math.max(0, Number(u.totalQualifyingCoinsSpent ?? u.totalCoinsGifted ?? 0));
+        const levelProgress = computeLevelProgress(spent, levelConfig.levels, Number(u.level || 1));
+
+        const walletHistory = txSnap.docs
+          .map((d: any) => {
+            const x = d.data() || {};
+            return {
+              id: d.id,
+              type: String(x.type || 'tx'),
+              coinDelta: Number(x.coinDelta || 0),
+              diamondDelta: Number(x.diamondDelta || 0),
+              previousBalance: typeof x.previousBalance === 'number' ? x.previousBalance : null,
+              newBalance: typeof x.newBalance === 'number' ? x.newBalance : null,
+              reason: String(x.reason || x.note || ''),
+              adminEmail: String(x.adminEmail || ''),
+              status: String(x.status || 'completed'),
+              createdAt: toIso(x.createdAt),
+            };
+          })
+          .sort((a: any, b: any) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || ''))
+          .slice(0, 50);
+
+        const uploadedVideos = reelsSnap.docs
+          .map((d: any) => {
+            const r = d.data() || {};
+            return {
+              id: d.id,
+              caption: String(r.caption || 'Untitled Reel'),
+              privacy: String(r.privacy || 'Public'),
+              status: String(r.status || 'published'),
+              likesCount: Number(r.likesCount || 0),
+              commentsCount: Number(r.commentsCount || 0),
+              createdAt: toIso(r.createdAt),
+            };
+          })
+          .sort((a: any, b: any) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || ''));
+
+        const giftHistory = [
+          ...sentGiftsSnap.docs.map((d: any) => ({
+            id: d.id,
+            direction: 'sent',
+            giftName: String(d.data()?.giftName || d.data()?.giftId || 'Gift'),
+            coins: Number(d.data()?.coins || 0),
+            hostDiamonds: Number(d.data()?.hostDiamonds || 0),
+            peerUid: String(d.data()?.recipientUid || ''),
+            createdAt: toIso(d.data()?.createdAt),
+          })),
+          ...receivedGiftsSnap.docs.map((d: any) => ({
+            id: d.id,
+            direction: 'received',
+            giftName: String(d.data()?.giftName || d.data()?.giftId || 'Gift'),
+            coins: Number(d.data()?.coins || 0),
+            hostDiamonds: Number(d.data()?.hostDiamonds || 0),
+            peerUid: String(d.data()?.senderUid || ''),
+            createdAt: toIso(d.data()?.createdAt),
+          })),
+        ]
+          .sort((a: any, b: any) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || ''))
+          .slice(0, 50);
+
+        const levelHistory = levelHistorySnap.docs
+          .map((d: any) => ({
+            id: d.id,
+            previousLevel: Number(d.data()?.previousLevel || 1),
+            newLevel: Number(d.data()?.newLevel || 1),
+            totalQualifyingCoinsSpent: Number(d.data()?.totalQualifyingCoinsSpent || 0),
+            roomType: String(d.data()?.roomType || ''),
+            createdAt: toIso(d.data()?.createdAt),
+          }))
+          .sort((a: any, b: any) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || ''));
+
+        return json({
+          profile: {
+            uid: targetUid,
+            publicId: String(u.publicId || targetUid.slice(0, 8).toUpperCase()),
+            displayName: String(u.displayName || 'Pardais Member'),
+            username: String(u.username || ''),
+            email: String(u.email || ''),
+            photoURL: String(u.photoURL || ''),
+            bio: String(u.bio || ''),
+            agencyName: String(u.agencyName || u.agencyBadge || ''),
+            coinBalance: Number(u.coinBalance ?? 0),
+            earningDiamonds: Math.max(0, Number(u.earningDiamonds ?? 0)),
+            level: levelProgress.level,
+            levelProgress,
+            vipLevel: Math.max(0, Number(u.vipLevel || 0)),
+            vipLabel: String(u.vipLabel || 'Member'),
+            verifiedTag: Boolean(u.verifiedTag),
+            accountStatus: String(u.accountStatus || 'active'),
+            createdAt: toIso(u.createdAt),
+            lastLoginAt: toIso(u.lastLoginAt),
+            lastActiveAt: toIso(u.lastActiveAt || c.lastSeenAt),
+            lastDeviceId: String(c.lastDeviceId || ''),
+          },
+          counts: {
+            uploadedVideos: uploadedVideos.length,
+            followers: followersSnap.size,
+            following: followingSnap.size,
+            giftsSentCount: sentGiftsSnap.size,
+            giftsReceivedCount: receivedGiftsSnap.size,
+          },
+          walletHistory,
+          giftHistory,
+          uploadedVideos,
+          levelHistory,
+        });
       } catch (e) {
         return handleAdminError(e);
       }
@@ -607,12 +904,53 @@ export function createSuperAdminRoutes({ verifiedUser, services, databaseId }: D
           await ctrlRef.set({ uid: targetUid, walletFrozen: frozen, updatedAt: now }, { merge: true });
           await logAudit(db, admin, action, targetUid, `${frozen ? 'Frozen' : 'Unfrozen'} wallet for ${targetData.displayName || targetUid}`);
           message = frozen ? 'User wallet frozen.' : 'User wallet unfrozen.';
+        } else if (action === 'edit_profile') {
+          const nextName = String((body as any).displayName ?? targetData.displayName ?? '').trim().slice(0, 120);
+          const rawUsername = String((body as any).username ?? targetData.username ?? '')
+            .trim()
+            .replace(/^@+/, '')
+            .replace(/[^a-zA-Z0-9_.-]/g, '')
+            .slice(0, 60);
+          const nextAgency = String((body as any).agencyName ?? targetData.agencyName ?? '').trim().slice(0, 80);
+          const nextBio = String((body as any).bio ?? targetData.bio ?? '').trim().slice(0, 500);
+          if (!nextName) return error('Display name cannot be empty.', 400);
+          const patch: Record<string, any> = {
+            displayName: nextName,
+            ...(rawUsername ? { username: rawUsername } : {}),
+            agencyName: nextAgency,
+            bio: nextBio,
+            updatedAt: now,
+          };
+          await userRef.set(patch, { merge: true });
+          await logAudit(db, admin, 'edit_profile', targetUid, `Edited profile for ${nextName} (@${rawUsername || targetData.username || ''})`);
+          message = 'User profile updated.';
         } else if (action === 'adjust_coins' || action === 'free_wallet') {
           const rawAmount = Math.trunc(Number(body.amount || 0));
           const mode = body.walletMode || 'grant';
           const allowNegative = Boolean(body.allowNegative);
+          const reasonText = String(body.reason || '').trim().slice(0, 200);
+          const idempotencyKey = String((body as any).idempotencyKey || '')
+            .trim()
+            .replace(/[^a-zA-Z0-9_-]/g, '')
+            .slice(0, 96);
 
           const txResult = await db.runTransaction(async (tx: any) => {
+            if (idempotencyKey) {
+              const idemRef = db.collection('ppWalletIdempotency').doc(idempotencyKey);
+              const idemSnap = await tx.get(idemRef);
+              if (idemSnap.exists) {
+                const prev = idemSnap.data() || {};
+                return {
+                  nextBalance: Number(prev.newBalance ?? 0),
+                  previousBalance: Number(prev.previousBalance ?? 0),
+                  delta: Number(prev.delta ?? 0),
+                  note: `${String(prev.note || 'Duplicate request ignored')} (Already processed)`,
+                  transactionId: String(prev.transactionId || ''),
+                  duplicate: true,
+                };
+              }
+            }
+
             const snap = await tx.get(userRef);
             const cur = snap.exists ? Number(snap.data()?.coinBalance ?? 0) : 0;
             let nextBalance = cur;
@@ -622,7 +960,7 @@ export function createSuperAdminRoutes({ verifiedUser, services, databaseId }: D
             if (action === 'free_wallet' && mode === 'zero') {
               delta = -cur;
               nextBalance = 0;
-              note = 'Super Admin Free/Reset Wallet (balance set to 0 Coins)';
+              note = reasonText || 'Super Admin Free/Reset Wallet (balance set to 0 Coins)';
             } else {
               if (!Number.isFinite(rawAmount) || rawAmount === 0) {
                 throw new Error('Enter a non-zero coin amount.');
@@ -632,31 +970,62 @@ export function createSuperAdminRoutes({ verifiedUser, services, databaseId }: D
               }
               nextBalance = allowNegative ? cur + rawAmount : Math.max(0, cur + rawAmount);
               delta = nextBalance - cur;
-              note =
+              const baseLabel =
                 action === 'free_wallet'
                   ? `Super Admin Free Wallet Credit (+${Math.abs(delta).toLocaleString()} Coins)`
                   : delta > 0
                     ? `Super Admin added +${delta.toLocaleString()} Coins`
                     : `Super Admin deducted ${delta.toLocaleString()} Coins${nextBalance < 0 ? ' (Negative balance)' : ''}`;
+              note = reasonText ? `${baseLabel} · ${reasonText}` : baseLabel;
             }
 
+            // CRITICAL: Admin coin credits/deductions NEVER modify totalQualifyingCoinsSpent or user level!
+            const txDocRef = db.collection('ppWalletTransactions').doc();
             tx.set(userRef, { coinBalance: nextBalance, updatedAt: now }, { merge: true });
-            tx.set(db.collection('ppWalletTransactions').doc(), {
+            tx.set(txDocRef, {
+              transactionId: txDocRef.id,
               uid: targetUid,
               type: action === 'free_wallet' ? 'admin_free_wallet' : delta >= 0 ? 'admin_coin_add' : 'admin_coin_deduct',
               coinDelta: delta,
               diamondDelta: 0,
+              previousBalance: cur,
+              newBalance: nextBalance,
+              adminId: String(admin.uid || ''),
               adminEmail: String(admin.email || ''),
+              reason: reasonText || note,
               note,
+              status: 'completed',
               createdAt: now,
             });
-            return { nextBalance, delta, note };
+            if (idempotencyKey) {
+              tx.set(db.collection('ppWalletIdempotency').doc(idempotencyKey), {
+                key: idempotencyKey,
+                uid: targetUid,
+                transactionId: txDocRef.id,
+                previousBalance: cur,
+                newBalance: nextBalance,
+                delta,
+                note,
+                adminEmail: String(admin.email || ''),
+                createdAt: now,
+              });
+            }
+            return { nextBalance, previousBalance: cur, delta, note, transactionId: txDocRef.id, duplicate: false };
           });
 
-          await logAudit(db, admin, action, targetUid, `${txResult.note} -> New Balance: ${txResult.nextBalance.toLocaleString()} Coins`);
+          if (!txResult.duplicate) {
+            await logAudit(
+              db,
+              admin,
+              action,
+              targetUid,
+              `${txResult.note} (${txResult.previousBalance.toLocaleString()} -> ${txResult.nextBalance.toLocaleString()} Coins)`,
+            );
+          }
           message = `${txResult.note} (Balance: ${txResult.nextBalance.toLocaleString()} Coins).`;
         } else if (action === 'adjust_diamonds') {
           const rawAmount = Math.trunc(Number(body.amount || 0));
+          const reasonText = String(body.reason || '').trim().slice(0, 200);
           if (!Number.isFinite(rawAmount) || rawAmount === 0) {
             return error('Enter a non-zero Diamond amount.', 400);
           }
@@ -665,18 +1034,26 @@ export function createSuperAdminRoutes({ verifiedUser, services, databaseId }: D
             const cur = snap.exists ? Math.max(0, Number(snap.data()?.earningDiamonds ?? 0)) : 0;
             const nextDiamonds = Math.max(0, cur + rawAmount);
             const delta = nextDiamonds - cur;
-            const note =
+            const baseLabel =
               delta >= 0
                 ? `Super Admin added +${delta.toLocaleString()} Earning Diamonds`
                 : `Super Admin deducted ${delta.toLocaleString()} Earning Diamonds`;
+            const note = reasonText ? `${baseLabel} · ${reasonText}` : baseLabel;
+            const txDocRef = db.collection('ppWalletTransactions').doc();
             tx.set(userRef, { earningDiamonds: nextDiamonds, updatedAt: now }, { merge: true });
-            tx.set(db.collection('ppWalletTransactions').doc(), {
+            tx.set(txDocRef, {
+              transactionId: txDocRef.id,
               uid: targetUid,
               type: delta >= 0 ? 'admin_diamond_add' : 'admin_diamond_deduct',
               coinDelta: 0,
               diamondDelta: delta,
+              previousBalance: cur,
+              newBalance: nextDiamonds,
+              adminId: String(admin.uid || ''),
               adminEmail: String(admin.email || ''),
+              reason: reasonText || note,
               note,
+              status: 'completed',
               createdAt: now,
             });
             return { nextDiamonds, note };
@@ -1036,26 +1413,58 @@ export function createSuperAdminRoutes({ verifiedUser, services, databaseId }: D
     'POST /api/super-admin/withdrawals/list': [async (ctx) => {
       try {
         await requireSuperAdmin(ctx);
+        const body = (ctx.body || {}) as { query?: string; status?: string; method?: string };
+        const q = String(body.query || '').trim().toLowerCase();
+        const statusFilter = String(body.status || 'all').trim().toLowerCase();
+        const methodFilter = String(body.method || 'all').trim().toLowerCase();
         const { db } = await services();
-        const snap = await db.collection('ppWithdrawRequests').limit(150).get();
+        const snap = await db.collection('ppWithdrawRequests').limit(300).get();
         const requests = snap.docs
           .map((d: any) => {
             const x = d.data() || {};
             return {
               id: d.id,
               uid: String(x.uid || ''),
+              publicId: String(x.publicId || String(x.uid || '').slice(0, 8).toUpperCase()),
+              username: String(x.username || ''),
               displayName: String(x.displayName || 'Member'),
               email: String(x.email || ''),
-              diamonds: Number(x.diamonds || 0),
-              pkrAmount: Number(x.pkrAmount || 0),
+              diamonds: Math.max(0, Math.floor(Number(x.diamonds || 0))),
+              pkrAmount: Math.max(0, Math.floor(Number(x.pkrAmount || 0))),
+              withdrawDiamondsPerPkr: Math.max(1, Math.floor(Number(x.withdrawDiamondsPerPkr || 10))),
               method: String(x.method || ''),
               accountTitle: String(x.accountTitle || ''),
               accountNumber: String(x.accountNumber || ''),
               bankName: String(x.bankName || ''),
               kycStatus: String(x.kycStatus || 'none'),
               status: String(x.status || 'pending'),
+              refunded: Boolean(x.refunded),
+              reason: String(x.reason || x.rejectionReason || ''),
+              paymentReference: String(x.paymentReference || ''),
+              reviewedBy: String(x.reviewedBy || ''),
+              reviewedAt: toIso(x.reviewedAt),
+              statusHistory: Array.isArray(x.statusHistory)
+                ? x.statusHistory.map((h: any) => ({
+                    status: String(h?.status || ''),
+                    previousStatus: h?.previousStatus ? String(h.previousStatus) : null,
+                    actorEmail: String(h?.actorEmail || h?.adminEmail || ''),
+                    note: String(h?.note || h?.reason || ''),
+                    paymentReference: String(h?.paymentReference || ''),
+                    at: toIso(h?.at || h?.timestamp),
+                  }))
+                : [],
               createdAt: toIso(x.createdAt),
+              updatedAt: toIso(x.updatedAt),
             };
+          })
+          .filter((r: any) => {
+            if (statusFilter && statusFilter !== 'all' && r.status.toLowerCase() !== statusFilter) return false;
+            if (methodFilter && methodFilter !== 'all' && r.method.toLowerCase() !== methodFilter) return false;
+            if (q) {
+              const hay = `${r.id} ${r.uid} ${r.publicId} ${r.username} ${r.displayName} ${r.email} ${r.accountTitle} ${r.accountNumber} ${r.paymentReference}`.toLowerCase();
+              if (!hay.includes(q)) return false;
+            }
+            return true;
           })
           .sort((a: any, b: any) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || ''));
         return json({ requests });
@@ -1067,43 +1476,338 @@ export function createSuperAdminRoutes({ verifiedUser, services, databaseId }: D
     'POST /api/super-admin/withdrawals/review': [async (ctx) => {
       try {
         const admin = await requireSuperAdmin(ctx);
-        const body = (ctx.body || {}) as { requestId?: string; status?: 'approved' | 'paid' | 'rejected' };
+        const body = (ctx.body || {}) as {
+          requestId?: string;
+          status?: string;
+          reason?: string;
+          paymentReference?: string;
+        };
         const requestId = String(body.requestId || '').trim();
-        const nextStatus = String(body.status || '').trim().toLowerCase();
-        if (!requestId || !['approved', 'paid', 'rejected'].includes(nextStatus)) {
-          return error('Valid requestId and status (approved/paid/rejected) are required.', 400);
+        const nextStatusRaw = String(body.status || '').trim().toLowerCase();
+        const reason = String(body.reason || '').trim().slice(0, 240);
+        const paymentReference = String(body.paymentReference || '').trim().slice(0, 120);
+        if (!requestId || !isValidWithdrawStatus(nextStatusRaw) || nextStatusRaw === 'pending') {
+          return error('Valid requestId and target status (under_review, approved, processing, paid, rejected, cancelled) are required.', 400);
+        }
+        if ((nextStatusRaw === 'rejected' || nextStatusRaw === 'cancelled') && !reason) {
+          return error(`A reason is required when marking a withdrawal as "${nextStatusRaw}".`, 400);
         }
         const { db } = await services();
         const reqRef = db.collection('ppWithdrawRequests').doc(requestId);
         const now = new Date();
-        await db.runTransaction(async (tx: any) => {
+        const outcome = await db.runTransaction(async (tx: any) => {
           const snap = await tx.get(reqRef);
           if (!snap.exists) throw new Error('Withdrawal request not found.');
           const r = snap.data() || {};
-          const prevStatus = String(r.status || 'pending');
-          tx.set(
-            reqRef,
-            { status: nextStatus, reviewedBy: String(admin.email || ''), reviewedAt: now, updatedAt: now },
-            { merge: true },
-          );
-          // Refund diamonds back to Earning Wallet if rejecting a non-rejected request
-          if (nextStatus === 'rejected' && prevStatus !== 'rejected' && r.uid && Number(r.diamonds || 0) > 0) {
+          const transition = validateWithdrawTransition(r.status, nextStatusRaw);
+          const diamonds = Math.max(0, Math.floor(Number(r.diamonds || 0)));
+          const pkrAmount = Math.max(0, Math.floor(Number(r.pkrAmount || 0)));
+          const alreadyRefunded = Boolean(r.refunded);
+          let refundedNow = false;
+
+          if (transition.shouldRefund && !alreadyRefunded && r.uid && diamonds > 0) {
             const uRef = db.collection('ppUsers').doc(String(r.uid));
             const uSnap = await tx.get(uRef);
-            const curD = uSnap.exists ? Math.max(0, Number(uSnap.data()?.earningDiamonds ?? 0)) : 0;
-            tx.set(uRef, { earningDiamonds: curD + Number(r.diamonds), updatedAt: now }, { merge: true });
-            tx.set(db.collection('ppWalletTransactions').doc(), {
+            const curD = uSnap.exists ? Math.max(0, Math.floor(Number(uSnap.data()?.earningDiamonds ?? 0))) : 0;
+            const nextD = curD + diamonds;
+            tx.set(uRef, { earningDiamonds: nextD, updatedAt: now }, { merge: true });
+            const txRef = db.collection('ppWalletTransactions').doc();
+            tx.set(txRef, {
+              transactionId: txRef.id,
               uid: String(r.uid),
-              type: 'withdraw_refund',
+              walletType: 'earning',
+              type: 'withdraw_reversal',
+              amount: diamonds,
               coinDelta: 0,
-              diamondDelta: Number(r.diamonds),
-              note: `Withdrawal rejected — refunded +${Number(r.diamonds).toLocaleString()} Diamonds`,
+              diamondDelta: diamonds,
+              previousBalance: curD,
+              newBalance: nextD,
+              relatedId: requestId,
+              status: 'completed',
+              description: `Withdrawal ${transition.nextStatus} — restored +${diamonds.toLocaleString()} Diamonds (${reason})`,
+              note: `Withdrawal ${transition.nextStatus} — refunded +${diamonds.toLocaleString()} Diamonds`,
+              createdAt: now,
+            });
+            refundedNow = true;
+          }
+
+          if (transition.nextStatus === 'paid' && r.uid) {
+            const paidLogRef = db.collection('ppWalletTransactions').doc();
+            const uSnap = await tx.get(db.collection('ppUsers').doc(String(r.uid)));
+            const curD = uSnap.exists ? Math.max(0, Math.floor(Number(uSnap.data()?.earningDiamonds ?? 0))) : 0;
+            tx.set(paidLogRef, {
+              transactionId: paidLogRef.id,
+              uid: String(r.uid),
+              walletType: 'earning',
+              type: 'withdraw_paid',
+              amount: diamonds,
+              coinDelta: 0,
+              diamondDelta: 0,
+              previousBalance: curD,
+              newBalance: curD,
+              pkrAmount,
+              method: String(r.method || ''),
+              paymentReference,
+              relatedId: requestId,
+              status: 'paid',
+              description: `Withdrawal marked PAID: Rs. ${pkrAmount.toLocaleString()} via ${String(r.method || 'Payout')}${paymentReference ? ` (Ref: ${paymentReference})` : ''}`,
+              note: `Withdrawal PAID: Rs. ${pkrAmount.toLocaleString()}`,
               createdAt: now,
             });
           }
+
+          const history = Array.isArray(r.statusHistory) ? [...r.statusHistory] : [];
+          history.push({
+            status: transition.nextStatus,
+            previousStatus: transition.prevStatus,
+            adminId: String(admin.uid || ''),
+            actorEmail: String(admin.email || ''),
+            withdrawalId: requestId,
+            reason,
+            paymentReference,
+            note: reason || (paymentReference ? `Payment Ref: ${paymentReference}` : `Status updated to ${transition.nextStatus}`),
+            at: now,
+          });
+
+          tx.set(
+            reqRef,
+            {
+              status: transition.nextStatus,
+              refunded: alreadyRefunded || refundedNow,
+              reason: reason || String(r.reason || ''),
+              paymentReference: paymentReference || String(r.paymentReference || ''),
+              reviewedBy: String(admin.email || ''),
+              reviewedAt: now,
+              statusHistory: history,
+              updatedAt: now,
+            },
+            { merge: true },
+          );
+
+          if (r.uid) {
+            const notifMessages: Record<string, string> = {
+              under_review: `Your withdrawal request (${diamonds.toLocaleString()} Diamonds / Rs. ${pkrAmount.toLocaleString()}) is now under review.`,
+              approved: `Your withdrawal request (${diamonds.toLocaleString()} Diamonds / Rs. ${pkrAmount.toLocaleString()}) has been approved.`,
+              processing: `Your withdrawal request (Rs. ${pkrAmount.toLocaleString()} via ${String(r.method || '')}) is currently processing.`,
+              paid: `Your withdrawal of Rs. ${pkrAmount.toLocaleString()} via ${String(r.method || '')} has been marked PAID${paymentReference ? ` (Ref: ${paymentReference})` : ''}.`,
+              rejected: `Your withdrawal request was rejected (${reason}). ${diamonds.toLocaleString()} Diamonds have been restored to your Earning Wallet.`,
+              cancelled: `Your withdrawal request was cancelled (${reason}). ${diamonds.toLocaleString()} Diamonds have been restored to your Earning Wallet.`,
+            };
+            tx.set(db.collection('ppUserNotifications').doc(), {
+              uid: String(r.uid),
+              type: `withdrawal_${transition.nextStatus}`,
+              title: `Withdrawal ${transition.nextStatus.replace(/_/g, ' ').toUpperCase()}`,
+              message: notifMessages[transition.nextStatus] || `Withdrawal status updated to ${transition.nextStatus}.`,
+              relatedId: requestId,
+              read: false,
+              createdAt: now,
+            });
+          }
+
+          return { prevStatus: transition.prevStatus, nextStatus: transition.nextStatus, refundedNow };
         });
-        await logAudit(db, admin, `withdraw_${nextStatus}`, requestId, `Withdrawal ${requestId} marked ${nextStatus}`);
-        return json({ ok: true, requestId, status: nextStatus });
+
+        await logAudit(
+          db,
+          admin,
+          `withdraw_${outcome.nextStatus}`,
+          requestId,
+          `Withdrawal ${requestId}: ${outcome.prevStatus} → ${outcome.nextStatus}${reason ? ` | reason: ${reason}` : ''}${paymentReference ? ` | ref: ${paymentReference}` : ''}`,
+        );
+        return json({ ok: true, requestId, ...outcome, status: outcome.nextStatus });
+      } catch (e) {
+        return handleAdminError(e);
+      }
+    }],
+
+    'POST /api/super-admin/finance/report': [async (ctx) => {
+      try {
+        await requireSuperAdmin(ctx);
+        const body = (ctx.body || {}) as {
+          period?: 'today' | 'yesterday' | '7d' | '30d' | 'all' | 'custom';
+          startDate?: string;
+          endDate?: string;
+          userId?: string;
+          transactionId?: string;
+        };
+        const period = String(body.period || '30d').trim().toLowerCase();
+        const userFilter = String(body.userId || '').trim().toLowerCase();
+        const txFilter = String(body.transactionId || '').trim().toLowerCase();
+
+        const now = new Date();
+        let startMs = 0;
+        let endMs = Number.MAX_SAFE_INTEGER;
+
+        const startOfUtcDay = (d: Date) => Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+        if (period === 'today') {
+          startMs = startOfUtcDay(now);
+        } else if (period === 'yesterday') {
+          const todayStart = startOfUtcDay(now);
+          startMs = todayStart - 86_400_000;
+          endMs = todayStart - 1;
+        } else if (period === '7d') {
+          startMs = Date.now() - 7 * 86_400_000;
+        } else if (period === '30d') {
+          startMs = Date.now() - 30 * 86_400_000;
+        } else if (period === 'custom') {
+          if (body.startDate) {
+            const parsedStart = Date.parse(body.startDate);
+            if (Number.isFinite(parsedStart)) startMs = parsedStart;
+          }
+          if (body.endDate) {
+            const parsedEnd = Date.parse(body.endDate);
+            if (Number.isFinite(parsedEnd)) {
+              // Include full end day if YYYY-MM-DD provided
+              endMs = body.endDate.length <= 10 ? parsedEnd + 86_400_000 - 1 : parsedEnd;
+            }
+          }
+        }
+
+        const { db } = await services();
+        const [giftLedgerSnap, walletTxSnap, withdrawSnap] = await Promise.all([
+          db.collection('ppAppGiftLedger').limit(2000).get(),
+          db.collection('ppWalletTransactions').limit(2000).get(),
+          db.collection('ppWithdrawRequests').limit(1000).get(),
+        ]);
+
+        const inRange = (iso: string | null) => {
+          if (!iso) return period === 'all';
+          const ms = Date.parse(iso);
+          if (!Number.isFinite(ms)) return false;
+          return ms >= startMs && ms <= endMs;
+        };
+
+        let totalCoinsSpentOnGifts = 0;
+        let totalDiamondsCredited = 0;
+        let totalPlatformCommissionCoins = 0;
+        let totalGiftTransactions = 0;
+        let comboGiftTransactions = 0;
+        let multiRecipientTransactions = 0;
+
+        const giftRecords: any[] = [];
+        for (const d of giftLedgerSnap.docs) {
+          const x = d.data() || {};
+          const createdAt = toIso(x.createdAt);
+          if (!inRange(createdAt)) continue;
+          const txId = String(x.transactionId || d.id);
+          const senderUid = String(x.senderUid || '');
+          const recipientUids: string[] = Array.isArray(x.recipientUids)
+            ? x.recipientUids.map(String)
+            : x.recipientUid
+            ? [String(x.recipientUid)]
+            : [];
+
+          if (txFilter && !txId.toLowerCase().includes(txFilter) && !d.id.toLowerCase().includes(txFilter)) continue;
+          if (userFilter) {
+            const matchesUser =
+              senderUid.toLowerCase().includes(userFilter) ||
+              String(x.senderName || '').toLowerCase().includes(userFilter) ||
+              recipientUids.some((u) => u.toLowerCase().includes(userFilter));
+            if (!matchesUser) continue;
+          }
+
+          // Sum exact recorded values from DB — never recalculate historical commission!
+          const coins = Math.max(0, Math.floor(Number(x.totalCoins ?? x.coins ?? 0)));
+          const recipientDiamonds = Math.max(0, Math.floor(Number(x.recipientDiamonds ?? x.hostDiamonds ?? 0)));
+          const platformCommission = Math.max(0, Math.floor(Number(x.platformCommission ?? x.appCoins ?? 0)));
+          const comboQuantity = Math.max(1, Math.floor(Number(x.comboQuantity || 1)));
+          const recipientCount = Math.max(1, Math.floor(Number(x.recipientCount || recipientUids.length || 1)));
+
+          totalCoinsSpentOnGifts += coins;
+          totalDiamondsCredited += recipientDiamonds;
+          totalPlatformCommissionCoins += platformCommission;
+          totalGiftTransactions += 1;
+          if (x.isCombo || comboQuantity > 1) comboGiftTransactions += 1;
+          if (x.isMultiRecipient || recipientCount > 1) multiRecipientTransactions += 1;
+
+          giftRecords.push({
+            id: d.id,
+            transactionId: txId,
+            roomType: String(x.roomType || (x.liveId ? 'live' : 'party')),
+            senderUid,
+            senderName: String(x.senderName || senderUid.slice(0, 8)),
+            recipientCount,
+            comboQuantity,
+            giftName: String(x.giftName || x.giftId || 'Gift'),
+            totalCoins: coins,
+            recipientDiamonds,
+            platformCommission,
+            createdAt,
+          });
+        }
+        giftRecords.sort((a, b) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || ''));
+
+        let totalDiamondsExchangedToCoins = 0;
+        let totalExchangeTransactions = 0;
+        for (const d of walletTxSnap.docs) {
+          const x = d.data() || {};
+          const type = String(x.type || '');
+          if (type !== 'diamond_exchange_out' && type !== 'diamond_to_coin') continue;
+          const createdAt = toIso(x.createdAt);
+          if (!inRange(createdAt)) continue;
+          const uid = String(x.uid || '');
+          const txId = String(x.transactionId || x.relatedId || d.id);
+          if (txFilter && !txId.toLowerCase().includes(txFilter) && !d.id.toLowerCase().includes(txFilter)) continue;
+          if (userFilter && !uid.toLowerCase().includes(userFilter)) continue;
+          const exchanged = Math.max(0, Math.floor(Math.abs(Number(x.diamondDelta ?? x.amount ?? 0))));
+          totalDiamondsExchangedToCoins += exchanged;
+          totalExchangeTransactions += 1;
+        }
+
+        let totalDiamondsWithdrawnPending = 0;
+        let totalDiamondsWithdrawnPaid = 0;
+        let totalDiamondsWithdrawnRejected = 0;
+        let totalWithdrawPkrPaid = 0;
+        let totalWithdrawPkrPending = 0;
+        let totalWithdrawRequests = 0;
+
+        for (const d of withdrawSnap.docs) {
+          const x = d.data() || {};
+          const createdAt = toIso(x.createdAt);
+          if (!inRange(createdAt)) continue;
+          const uid = String(x.uid || '');
+          const publicId = String(x.publicId || '');
+          if (txFilter && !d.id.toLowerCase().includes(txFilter)) continue;
+          if (userFilter) {
+            const hay = `${uid} ${publicId} ${String(x.displayName || '')} ${String(x.email || '')}`.toLowerCase();
+            if (!hay.includes(userFilter)) continue;
+          }
+          const diamonds = Math.max(0, Math.floor(Number(x.diamonds || 0)));
+          const pkr = Math.max(0, Math.floor(Number(x.pkrAmount || 0)));
+          const status = String(x.status || 'pending').toLowerCase();
+          totalWithdrawRequests += 1;
+          if (status === 'paid') {
+            totalDiamondsWithdrawnPaid += diamonds;
+            totalWithdrawPkrPaid += pkr;
+          } else if (status === 'rejected' || status === 'cancelled') {
+            totalDiamondsWithdrawnRejected += diamonds;
+          } else {
+            totalDiamondsWithdrawnPending += diamonds;
+            totalWithdrawPkrPending += pkr;
+          }
+        }
+
+        return json({
+          period,
+          filters: { userId: userFilter, transactionId: txFilter, startDate: body.startDate || null, endDate: body.endDate || null },
+          summary: {
+            totalCoinsSpentOnGifts,
+            totalDiamondsCredited,
+            totalPlatformCommissionCoins,
+            totalGiftTransactions,
+            comboGiftTransactions,
+            multiRecipientTransactions,
+            totalDiamondsExchangedToCoins,
+            totalExchangeTransactions,
+            totalDiamondsWithdrawnPending,
+            totalDiamondsWithdrawnPaid,
+            totalDiamondsWithdrawnRejected,
+            totalWithdrawPkrPaid,
+            totalWithdrawPkrPending,
+            totalWithdrawRequests,
+          },
+          recentGiftTransactions: giftRecords.slice(0, 60),
+        });
       } catch (e) {
         return handleAdminError(e);
       }
@@ -1162,6 +1866,10 @@ export function createSuperAdminRoutes({ verifiedUser, services, databaseId }: D
         let sanitized: Record<string, any> = {};
 
         if (section === 'appSettings') {
+          const rawWhatsapp = String(raw.whatsappChannelUrl || '').trim().slice(0, 320);
+          if (rawWhatsapp && !/^https:\/\//i.test(rawWhatsapp)) {
+            return error('Official WhatsApp Channel URL must start with https://', 400);
+          }
           sanitized = {
             appName: String(raw.appName || 'Pardais Party').trim().slice(0, 60),
             maintenanceMode: Boolean(raw.maintenanceMode),
@@ -1171,9 +1879,13 @@ export function createSuperAdminRoutes({ verifiedUser, services, databaseId }: D
             reelsEnabled: raw.reelsEnabled !== false,
             dailyCheckinEnabled: raw.dailyCheckinEnabled !== false,
             shareEarnRewardDiamonds: Math.max(0, Math.min(100000, Math.floor(Number(raw.shareEarnRewardDiamonds ?? 500)))),
-            minWithdrawDiamonds: Math.max(1000, Math.min(1000000, Math.floor(Number(raw.minWithdrawDiamonds ?? 10000)))),
-            coinRateLabel: String(raw.coinRateLabel || 'Rs. 10,000 = 100,000 Coins').trim().slice(0, 80),
+            minWithdrawDiamonds: Math.max(100, Math.min(100000000, Math.floor(Number(raw.minWithdrawDiamonds ?? 10000)))),
+            withdrawDiamondsPerPkr: Math.max(1, Math.min(1000000, Math.floor(Number(raw.withdrawDiamondsPerPkr ?? 10)))),
+            withdrawEnabled: raw.withdrawEnabled !== false,
+            coinRateLabel: String(raw.coinRateLabel || '100,000 Coins = PKR 10,000').trim().slice(0, 80),
             announcementBanner: String(raw.announcementBanner || '').trim().slice(0, 200),
+            whatsappChannelUrl: rawWhatsapp,
+            whatsappChannelEnabled: Boolean(raw.whatsappChannelEnabled) && Boolean(rawWhatsapp),
           };
         } else if (section === 'apisConfig') {
           const safeUrl = (v: any) => {
@@ -1212,6 +1924,373 @@ export function createSuperAdminRoutes({ verifiedUser, services, databaseId }: D
         );
         await logAudit(db, admin, `config_save_${section}`, section, `Updated ${section}`);
         return json({ ok: true, section, data: sanitized });
+      } catch (e) {
+        return handleAdminError(e);
+      }
+    }],
+
+    // ==================== LEVEL PROGRESSION CONFIG ====================
+    'POST /api/super-admin/levels/get': [async (ctx) => {
+      try {
+        await requireSuperAdmin(ctx);
+        const { db } = await services();
+        const config = await getLevelConfig(db);
+        return json(config);
+      } catch (e) {
+        return handleAdminError(e);
+      }
+    }],
+
+    'POST /api/super-admin/levels/save': [async (ctx) => {
+      try {
+        const admin = await requireSuperAdmin(ctx);
+        const body = (ctx.body || {}) as { levels?: any[] };
+        const validated = validateAndSanitizeLevelRows(body.levels || []);
+        if (!validated.ok) return error(validated.error, 400);
+        const { db } = await services();
+        const ref = db.collection('ppAdminConfig').doc('levelConfig');
+        const snap = await ref.get();
+        const prevVersion = snap.exists ? Number(snap.data()?.version || 1) : 1;
+        const now = new Date();
+        const payload = {
+          key: 'levelConfig',
+          coinsPerPkr: 10,
+          pkrPer100kCoins: 10000,
+          version: prevVersion + 1,
+          levels: validated.rows,
+          updatedBy: String(admin.email || ''),
+          updatedAt: now,
+        };
+        await ref.set(payload, { merge: true });
+        await logAudit(db, admin, 'levels_config_save', 'levelConfig', `Updated 100-level progression table (v${prevVersion + 1})`);
+        return json({ ok: true, ...payload, updatedAt: now.toISOString() });
+      } catch (e) {
+        return handleAdminError(e);
+      }
+    }],
+
+    // ==================== PERSISTENT ADS MANAGEMENT (NON-DESTRUCTIVE) ====================
+    'POST /api/super-admin/ads/list': [async (ctx) => {
+      try {
+        await requireSuperAdmin(ctx);
+        const { db } = await services();
+        const snap = await db.collection('ppAds').get();
+        const ads = snap.docs
+          .map((d: any) => {
+            const a = d.data() || {};
+            const impressions = Math.max(0, Number(a.impressions || 0));
+            const clicks = Math.max(0, Number(a.clicks || 0));
+            return {
+              id: d.id,
+              title: String(a.title || 'Sponsored Campaign'),
+              subtitle: String(a.subtitle || ''),
+              mediaUrl: String(a.mediaUrl || ''),
+              targetUrl: String(a.targetUrl || ''),
+              placement: String(a.placement || 'home_banner'),
+              active: a.active !== false,
+              priority: Number(a.priority || 10),
+              startAt: toIso(a.startAt),
+              expiresAt: toIso(a.expiresAt),
+              impressions,
+              clicks,
+              ctr: impressions > 0 ? Math.round((clicks / impressions) * 10000) / 100 : 0,
+              createdAt: toIso(a.createdAt),
+              updatedAt: toIso(a.updatedAt),
+            };
+          })
+          .sort((a: any, b: any) => a.priority - b.priority || Date.parse(b.createdAt || '') - Date.parse(a.createdAt || ''));
+        return json({ ads });
+      } catch (e) {
+        return handleAdminError(e);
+      }
+    }],
+
+    'POST /api/super-admin/ads/save': [async (ctx) => {
+      try {
+        const admin = await requireSuperAdmin(ctx);
+        const body = (ctx.body || {}) as {
+          id?: string;
+          title?: string;
+          subtitle?: string;
+          mediaUrl?: string;
+          targetUrl?: string;
+          placement?: string;
+          active?: boolean;
+          priority?: number;
+          startAt?: string | null;
+          expiresAt?: string | null;
+        };
+        const title = String(body.title || '').trim().slice(0, 100);
+        if (!title) return error('Ad title is required.', 400);
+        const targetUrl = String(body.targetUrl || '').trim().slice(0, 400);
+        if (targetUrl && !/^https:\/\//i.test(targetUrl)) {
+          return error('Ad target link must start with https://', 400);
+        }
+        const mediaUrl = String(body.mediaUrl || '').trim().slice(0, 500);
+        if (mediaUrl && !/^https:\/\//i.test(mediaUrl) && !mediaUrl.startsWith('/')) {
+          return error('Ad media URL must be an https:// URL or local asset path.', 400);
+        }
+        const allowedPlacements = new Set(['home_banner', 'rooms_top', 'reels_card', 'wallet_banner', 'popup']);
+        const placement = allowedPlacements.has(String(body.placement || '')) ? String(body.placement) : 'home_banner';
+
+        const { db } = await services();
+        const id = String(body.id || '').trim() || `ad-${randomUUID().slice(0, 8)}`;
+        const ref = db.collection('ppAds').doc(id);
+        const existingSnap = await ref.get();
+        const existing = existingSnap.exists ? existingSnap.data() || {} : null;
+        const now = new Date();
+
+        // Non-destructive merge: NEVER reset existing impressions, clicks, or createdAt!
+        const payload: Record<string, any> = {
+          id,
+          title,
+          subtitle: String(body.subtitle || '').trim().slice(0, 200),
+          mediaUrl,
+          targetUrl,
+          placement,
+          active: body.active !== false,
+          priority: Math.max(1, Math.min(999, Math.floor(Number(body.priority || 10)))),
+          startAt: body.startAt ? new Date(body.startAt) : null,
+          expiresAt: body.expiresAt ? new Date(body.expiresAt) : null,
+          impressions: existing ? Math.max(0, Number(existing.impressions || 0)) : 0,
+          clicks: existing ? Math.max(0, Number(existing.clicks || 0)) : 0,
+          createdAt: existing?.createdAt || now,
+          updatedBy: String(admin.email || ''),
+          updatedAt: now,
+        };
+
+        await ref.set(payload, { merge: true });
+        await logAudit(db, admin, existing ? 'ad_update' : 'ad_create', id, `${existing ? 'Updated' : 'Created'} ad "${title}" (${placement})`);
+        return json({ ok: true, ad: { ...payload, startAt: toIso(payload.startAt), expiresAt: toIso(payload.expiresAt) } });
+      } catch (e) {
+        return handleAdminError(e);
+      }
+    }],
+
+    'POST /api/super-admin/ads/delete': [async (ctx) => {
+      try {
+        const admin = await requireSuperAdmin(ctx);
+        const id = String((ctx.body || {}).id || '').trim();
+        if (!id) return error('Ad ID is required.', 400);
+        const { db } = await services();
+        await db.collection('ppAds').doc(id).delete();
+        await logAudit(db, admin, 'ad_delete', id, `Deleted ad ${id}`);
+        return json({ ok: true, id });
+      } catch (e) {
+        return handleAdminError(e);
+      }
+    }],
+
+    'GET /api/ads/active': [async (ctx) => {
+      try {
+        const placement = String(ctx.query?.placement || '').trim();
+        const { db } = await services();
+        const snap = await db.collection('ppAds').where('active', '==', true).limit(50).get();
+        const nowMs = Date.now();
+        const ads = snap.docs
+          .map((d: any) => {
+            const a = d.data() || {};
+            return {
+              id: d.id,
+              title: String(a.title || ''),
+              subtitle: String(a.subtitle || ''),
+              mediaUrl: String(a.mediaUrl || ''),
+              targetUrl: String(a.targetUrl || ''),
+              placement: String(a.placement || 'home_banner'),
+              priority: Number(a.priority || 10),
+              startAt: toIso(a.startAt),
+              expiresAt: toIso(a.expiresAt),
+            };
+          })
+          .filter((a: any) => {
+            if (placement && a.placement !== placement) return false;
+            if (a.startAt && Date.parse(a.startAt) > nowMs) return false;
+            if (a.expiresAt && Date.parse(a.expiresAt) < nowMs) return false;
+            return true;
+          })
+          .sort((a: any, b: any) => a.priority - b.priority);
+        return json({ ads });
+      } catch (e) {
+        return error(e instanceof Error ? e.message : 'Could not load active ads.', 500);
+      }
+    }],
+
+    'POST /api/ads/track': [async (ctx) => {
+      try {
+        const body = (ctx.body || {}) as { adId?: string; event?: 'impression' | 'click' };
+        const adId = String(body.adId || '').trim();
+        const event = body.event === 'click' ? 'click' : 'impression';
+        if (!adId || !/^[a-zA-Z0-9_-]{2,80}$/.test(adId)) return error('Valid adId is required.', 400);
+        const { db } = await services();
+        const ref = db.collection('ppAds').doc(adId);
+        await db.runTransaction(async (tx: any) => {
+          const snap = await tx.get(ref);
+          if (!snap.exists) return;
+          const cur = snap.data() || {};
+          if (event === 'click') {
+            tx.set(ref, { clicks: Math.max(0, Number(cur.clicks || 0)) + 1 }, { merge: true });
+          } else {
+            tx.set(ref, { impressions: Math.max(0, Number(cur.impressions || 0)) + 1 }, { merge: true });
+          }
+        });
+        return json({ tracked: true, adId, event });
+      } catch (e) {
+        return error(e instanceof Error ? e.message : 'Could not track ad event.', 400);
+      }
+    }],
+
+    'POST /api/super-admin/pk/overview': [async (ctx) => {
+      try {
+        await requireSuperAdmin(ctx);
+        const { db } = await services();
+        const [matchesSnap, boosterEventsSnap, statsSnap, pkConfig] = await Promise.all([
+          db.collection('ppPkMatches').limit(120).get().catch(() => ({ docs: [] as any[] })),
+          db.collection('ppPkBoosterEvents').limit(150).get().catch(() => ({ docs: [] as any[] })),
+          db.collection('ppPkStats').limit(80).get().catch(() => ({ docs: [] as any[] })),
+          getPkConfig(db),
+        ]);
+
+        const matches = (matchesSnap.docs || [])
+          .map((d: any) => {
+            const m = d.data() || {};
+            const createdAtMs = Number(m.createdAtMs || m.createdAt?.toMillis?.() || 0);
+            return {
+              id: d.id,
+              matchId: String(m.matchId || d.id),
+              sessionId: String(m.sessionId || ''),
+              status: String(m.status || 'pk_active'),
+              leftUid: String(m.leftUid || ''),
+              rightUid: String(m.rightUid || ''),
+              leftHostName: String(m.leftHost?.displayName || 'Host A'),
+              rightHostName: String(m.rightHost?.displayName || 'Host B'),
+              leftScore: Number(m.leftScore || 0),
+              rightScore: Number(m.rightScore || 0),
+              leftGiftCoins: Number(m.leftGiftCoins || 0),
+              rightGiftCoins: Number(m.rightGiftCoins || 0),
+              leftDoubleTapEvents: Number(m.leftDoubleTapEvents || 0),
+              rightDoubleTapEvents: Number(m.rightDoubleTapEvents || 0),
+              leftDoubleTapScore: Number(m.leftDoubleTapScore || 0),
+              rightDoubleTapScore: Number(m.rightDoubleTapScore || 0),
+              leftFloatingHearts: Number(m.leftFloatingHearts || 0),
+              rightFloatingHearts: Number(m.rightFloatingHearts || 0),
+              leftBonus3xScore: Number(m.leftBonus3xScore || 0),
+              rightBonus3xScore: Number(m.rightBonus3xScore || 0),
+              winnerSide: m.winnerSide || null,
+              hostWinBoosterAwarded: Boolean(m.hostWinBoosterAwarded),
+              cancelReason: String(m.cancelReason || ''),
+              createdAt: toIso(m.createdAt),
+              createdAtMs,
+            };
+          })
+          .sort((a: any, b: any) => b.createdAtMs - a.createdAtMs);
+
+        const boosterEvents = (boosterEventsSnap.docs || [])
+          .map((d: any) => {
+            const e = d.data() || {};
+            return {
+              id: d.id,
+              uid: String(e.uid || ''),
+              displayName: String(e.displayName || 'Member'),
+              boosterType: String(e.boosterType || ''),
+              action: String(e.action || ''),
+              matchId: String(e.matchId || ''),
+              targetSide: String(e.targetSide || ''),
+              targetHostName: String(e.targetHostName || ''),
+              winningBaseGiftCoins: Number(e.winningBaseGiftCoins || 0),
+              cumulativeActualCoins: Number(e.cumulativeActualCoins || 0),
+              durationSec: Number(e.durationSec || 30),
+              createdAt: toIso(e.createdAt),
+              createdAtMs: Number(e.createdAtMs || e.createdAt?.toMillis?.() || 0),
+            };
+          })
+          .sort((a: any, b: any) => b.createdAtMs - a.createdAtMs);
+
+        const winningStreaks = (statsSnap.docs || [])
+          .map((d: any) => {
+            const s = d.data() || {};
+            return {
+              uid: String(s.uid || d.id),
+              displayName: String(s.displayName || 'Host'),
+              photoURL: String(s.photoURL || ''),
+              currentStreak: Number(s.currentStreak || 0),
+              highestStreak: Number(s.highestStreak || 0),
+              totalWins: Number(s.totalWins || 0),
+              totalLosses: Number(s.totalLosses || 0),
+              totalDraws: Number(s.totalDraws || 0),
+              totalMatches: Number(s.totalMatches || 0),
+              lastOutcome: String(s.lastOutcome || ''),
+              updatedAt: toIso(s.updatedAt),
+            };
+          })
+          .sort((a: any, b: any) => (b.currentStreak - a.currentStreak) || (b.highestStreak - a.highestStreak) || (b.totalWins - a.totalWins));
+
+        let activeMatchesCount = 0;
+        let completedMatchesCount = 0;
+        let cancelledMatchesCount = 0;
+        let totalPkGiftCoins = 0;
+        let totalDoubleTapScore = 0;
+        let totalDoubleTapEvents = 0;
+        let total3xBonusScore = 0;
+
+        for (const m of matches) {
+          if (m.status === 'pk_active') activeMatchesCount += 1;
+          else if (m.status === 'pk_ended') completedMatchesCount += 1;
+          else if (m.status === 'cancelled') cancelledMatchesCount += 1;
+          totalPkGiftCoins += m.leftGiftCoins + m.rightGiftCoins;
+          totalDoubleTapScore += m.leftDoubleTapScore + m.rightDoubleTapScore;
+          totalDoubleTapEvents += m.leftDoubleTapEvents + m.rightDoubleTapEvents;
+          total3xBonusScore += m.leftBonus3xScore + m.rightBonus3xScore;
+        }
+
+        const hostWinBoosterRecords = boosterEvents.filter((e: any) => e.boosterType === 'host_win' && e.action === 'earned');
+        const gifterMilestoneRecords = boosterEvents.filter((e: any) => e.boosterType === 'gifter_milestone' && e.action === 'earned');
+        const boosterActivations = boosterEvents.filter((e: any) => e.action === 'activated');
+
+        return json({
+          kpis: {
+            activeMatchesCount,
+            completedMatchesCount,
+            cancelledMatchesCount,
+            totalPkGiftCoins,
+            totalDoubleTapScore,
+            totalDoubleTapEvents,
+            total3xBonusScore,
+            boostersIssued: hostWinBoosterRecords.length + gifterMilestoneRecords.length,
+            boostersActivated: boosterActivations.length,
+          },
+          matches: matches.slice(0, 60),
+          hostWinBoosterRecords: hostWinBoosterRecords.slice(0, 40),
+          gifterMilestoneRecords: gifterMilestoneRecords.slice(0, 40),
+          boosterActivations: boosterActivations.slice(0, 40),
+          winningStreaks: winningStreaks.slice(0, 40),
+          pkConfig,
+        });
+      } catch (e) {
+        return handleAdminError(e);
+      }
+    }],
+
+    'POST /api/super-admin/pk/config/save': [async (ctx) => {
+      try {
+        const admin = await requireSuperAdmin(ctx);
+        const body = (ctx.body || {}) as Record<string, unknown>;
+        const sanitized = normalizePkConfig(body);
+        const { db } = await services();
+        const now = new Date();
+        await db.collection('ppAdminConfig').doc('pkConfig').set({
+          ...sanitized,
+          key: 'pkConfig',
+          updatedBy: admin.email,
+          updatedAt: now,
+        }, { merge: true });
+        await logAudit(
+          db,
+          admin,
+          'pk_config_save',
+          'pkConfig',
+          `Updated PK rules: duration=${sanitized.matchDurationSec}s, auto3xStart=${sanitized.auto3xStartElapsedSec}s, auto3xDur=${sanitized.auto3xDurationSec}s, boosterDur=${sanitized.boosterDurationSec}s, hostWin>${sanitized.hostWinBoosterThresholdCoins}, gifterMilestone>=${sanitized.gifterMilestoneCoins}`
+        );
+        return json({ ok: true, pkConfig: sanitized });
       } catch (e) {
         return handleAdminError(e);
       }

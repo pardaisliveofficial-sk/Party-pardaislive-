@@ -20,6 +20,7 @@ import {
   updateDoc,
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
+import { api } from './lib/apiClient';
 
 const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
 
@@ -125,51 +126,240 @@ function sanitizeUsername(raw: string, fallbackUid: string): string {
   return cleaned || 'pardais' + fallbackUid.slice(-6).toLowerCase();
 }
 
-export async function ensureUserProfile(user: User) {
+export interface LoadedProfileMedia {
+  avatarDataUrl: string;
+  avatarVersion: string;
+  coverDataUrl: string;
+  coverVersion: string;
+}
+
+export async function loadProfileMediaFromFirestore(uid: string): Promise<LoadedProfileMedia> {
+  const result: LoadedProfileMedia = {
+    avatarDataUrl: '',
+    avatarVersion: '',
+    coverDataUrl: '',
+    coverVersion: '',
+  };
+  if (!uid) return result;
+  try {
+    const [avatarSnap, coverSnap] = await Promise.all([
+      getDoc(doc(db, 'ppUserMedia', `${uid}_avatar`)).catch(() => null),
+      getDoc(doc(db, 'ppUserMedia', `${uid}_cover`)).catch(() => null),
+    ]);
+    if (avatarSnap?.exists()) {
+      const d = avatarSnap.data() || {};
+      const dataUrl = String(d.dataUrl || '').trim();
+      if (dataUrl.startsWith('data:image/')) {
+        result.avatarDataUrl = dataUrl;
+        result.avatarVersion = String(d.version || '').trim();
+      }
+    }
+    if (coverSnap?.exists()) {
+      const d = coverSnap.data() || {};
+      const dataUrl = String(d.dataUrl || '').trim();
+      if (dataUrl.startsWith('data:image/')) {
+        result.coverDataUrl = dataUrl;
+        result.coverVersion = String(d.version || '').trim();
+      }
+    }
+  } catch (err) {
+    console.warn('Could not read Firestore profile media:', err);
+  }
+  return result;
+}
+
+export async function saveProfileMediaToFirestore(
+  user: User,
+  kind: 'avatar' | 'cover',
+  contentType: 'image/jpeg' | 'image/png' | 'image/webp',
+  dataBase64: string,
+  version: string,
+  byteLength: number,
+  mediaUrl: string,
+): Promise<{ saved: boolean; dataUrl: string; version: string; mediaUrl: string }> {
+  const cleanBase64 = String(dataBase64 || '').replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, '').trim();
+  const dataUrl = `data:${contentType};base64,${cleanBase64}`;
+  const mediaId = `${user.uid}_${kind}`;
+  const mediaPath = `ppUserMedia/${mediaId}`;
+  const mediaRef = doc(db, 'ppUserMedia', mediaId);
+
+  try {
+    await setDoc(mediaRef, {
+      uid: user.uid,
+      kind,
+      contentType,
+      dataUrl,
+      version,
+      byteLength,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, mediaPath);
+  }
+
+  // Also ensure ppUsers/{uid} metadata points permanently to the new Firestore-backed media URL
+  const userRef = doc(db, 'ppUsers', user.uid);
+  try {
+    const existing = await getDoc(userRef);
+    const metaPatch =
+      kind === 'avatar'
+        ? {
+            photoURL: String(mediaUrl).slice(0, 2048),
+            photoKey: '',
+            photoVersion: version,
+            photoStorage: 'firestore',
+            updatedAt: serverTimestamp(),
+          }
+        : {
+            coverURL: String(mediaUrl).slice(0, 2048),
+            coverKey: '',
+            coverVersion: version,
+            coverStorage: 'firestore',
+            updatedAt: serverTimestamp(),
+          };
+    if (existing.exists()) {
+      await updateDoc(userRef, metaPatch);
+    } else {
+      await setDoc(userRef, {
+        uid: user.uid,
+        email: String(user.email ?? '').slice(0, 256),
+        displayName: String(user.displayName ?? 'Pardais Member').trim().slice(0, 120) || 'Pardais Member',
+        username: sanitizeUsername('', user.uid),
+        photoURL: kind === 'avatar' ? String(mediaUrl).slice(0, 2048) : String(user.photoURL ?? '').slice(0, 2048),
+        accountStatus: 'active',
+        createdAt: serverTimestamp(),
+        ...metaPatch,
+      });
+    }
+  } catch (err) {
+    console.warn('Direct ppUsers metadata sync warning (ppUserMedia already saved):', err);
+  }
+
+  return { saved: true, dataUrl, version, mediaUrl };
+}
+
+function isBrokenLegacyR2Url(url: string): boolean {
+  const clean = String(url || '').trim();
+  return Boolean(clean && (clean.includes('r2.cloudflarestorage.com') || clean.includes('.r2.dev/')));
+}
+
+export async function ensureUserProfile(user: User): Promise<Record<string, any>> {
+  // Always load permanent Firestore-stored avatar & cover alongside server bootstrap + ppUsers
+  // so user-chosen photos NEVER disappear or revert across logouts, device changes, or updates.
+  const [bootstrapResult, firestoreProfileSnap, firestoreMedia] = await Promise.all([
+    (async () => {
+      try {
+        const token = await user.getIdToken();
+        const res = await api.post('/api/auth/bootstrap', { firebaseToken: token });
+        if (res.data?.profile) {
+          return {
+            ...res.data.profile,
+            levelProgress: res.data.levelProgress || null,
+            isSuperAdmin: Boolean(res.data.isSuperAdmin),
+          };
+        }
+      } catch (err) {
+        console.warn('Bootstrap API fallback to direct Firestore profile read:', err);
+      }
+      return null;
+    })(),
+    getDoc(doc(db, 'ppUsers', user.uid)).catch(() => null),
+    loadProfileMediaFromFirestore(user.uid),
+  ]);
+
   const path = `ppUsers/${user.uid}`;
   const profileRef = doc(db, 'ppUsers', user.uid);
-  let existing;
-  try {
-    existing = await getDoc(profileRef);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.GET, path);
-  }
+  let directData: Record<string, any> | null = firestoreProfileSnap?.exists()
+    ? (firestoreProfileSnap.data() as Record<string, any>)
+    : null;
 
   const suggestedUsername = sanitizeUsername('', user.uid);
 
-  if (!existing.exists()) {
+  if (!directData) {
+    // Only create ppUsers doc when it genuinely does not exist in Firestore yet.
+    const initialPhoto =
+      firestoreMedia.avatarDataUrl
+        ? `/api/profile/media/${encodeURIComponent(user.uid)}/avatar?v=${encodeURIComponent(firestoreMedia.avatarVersion || '1')}`
+        : String(bootstrapResult?.photoURL || user.photoURL || '').slice(0, 2048);
     try {
       await setDoc(profileRef, {
         uid: user.uid,
         email: String(user.email ?? '').slice(0, 256),
-        displayName: String(user.displayName ?? 'Pardais Member').trim().slice(0, 120) || 'Pardais Member',
-        photoURL: String(user.photoURL ?? '').slice(0, 2048),
-        username: suggestedUsername,
+        displayName: String(bootstrapResult?.displayName || user.displayName || 'Pardais Member').trim().slice(0, 120) || 'Pardais Member',
+        photoURL: initialPhoto,
+        ...(firestoreMedia.avatarDataUrl ? { photoVersion: firestoreMedia.avatarVersion || '1', photoStorage: 'firestore' } : {}),
+        ...(firestoreMedia.coverDataUrl
+          ? {
+              coverURL: `/api/profile/media/${encodeURIComponent(user.uid)}/cover?v=${encodeURIComponent(firestoreMedia.coverVersion || '1')}`,
+              coverVersion: firestoreMedia.coverVersion || '1',
+              coverStorage: 'firestore',
+            }
+          : {}),
+        username: sanitizeUsername(String(bootstrapResult?.username || ''), user.uid),
         accountStatus: 'active',
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
       const created = await getDoc(profileRef);
-      return created.data() ?? {};
+      directData = (created.data() as Record<string, any>) ?? {};
     } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, path);
+      if (!bootstrapResult) {
+        handleFirestoreError(error, OperationType.CREATE, path);
+      }
     }
-  }
-
-  const data = existing.data();
-  if (!String(data.username ?? '').trim()) {
+  } else if (!String(directData.username ?? '').trim()) {
     try {
       await updateDoc(profileRef, {
         username: suggestedUsername,
         updatedAt: serverTimestamp(),
       });
-      return { ...data, username: suggestedUsername };
+      directData = { ...directData, username: suggestedUsername };
     } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, path);
+      console.warn('Could not backfill username via client Firestore:', error);
     }
   }
 
-  return data;
+  const merged: Record<string, any> = {
+    ...(directData || {}),
+    ...(bootstrapResult || {}),
+  };
+
+  // Preserve custom profile text fields from real Firestore if bootstrap came from an empty local fallback
+  if (directData) {
+    if (!merged.bio && directData.bio) merged.bio = directData.bio;
+    if (!merged.dateOfBirth && directData.dateOfBirth) merged.dateOfBirth = directData.dateOfBirth;
+    if (directData.displayName && (!bootstrapResult || bootstrapResult.isNewUser)) {
+      merged.displayName = directData.displayName;
+    }
+    if (directData.username && (!bootstrapResult || bootstrapResult.isNewUser)) {
+      merged.username = directData.username;
+    }
+  }
+
+  // Permanent photo priority:
+  // 1) Firestore ppUserMedia/{uid}_avatar (user-uploaded permanent image — NEVER overwritten!)
+  // 2) Saved non-broken ppUsers photoURL
+  // 3) Google default photo ONLY if the user has never uploaded a custom photo
+  const candidatePhoto = String(merged.photoURL || directData?.photoURL || '').trim();
+  const safeCandidatePhoto = isBrokenLegacyR2Url(candidatePhoto) ? '' : candidatePhoto;
+  const resolvedPhoto =
+    firestoreMedia.avatarDataUrl ||
+    safeCandidatePhoto ||
+    String(user.photoURL || '');
+
+  const candidateCover = String(merged.coverURL || directData?.coverURL || '').trim();
+  const safeCandidateCover = isBrokenLegacyR2Url(candidateCover) ? '' : candidateCover;
+  const resolvedCover = firestoreMedia.coverDataUrl || safeCandidateCover || '';
+
+  return {
+    ...merged,
+    photoURL: resolvedPhoto,
+    photoVersion: firestoreMedia.avatarVersion || String(merged.photoVersion || directData?.photoVersion || ''),
+    photoStorage: firestoreMedia.avatarDataUrl ? 'firestore' : String(merged.photoStorage || directData?.photoStorage || ''),
+    coverURL: resolvedCover,
+    coverVersion: firestoreMedia.coverVersion || String(merged.coverVersion || directData?.coverVersion || ''),
+    coverStorage: firestoreMedia.coverDataUrl ? 'firestore' : String(merged.coverStorage || directData?.coverStorage || ''),
+  };
 }
 
 export async function updateUserProfile(
@@ -179,27 +369,58 @@ export async function updateUserProfile(
     username: string;
     photoURL?: string;
     photoKey?: string;
+    photoVersion?: string;
+    photoStorage?: string;
     coverURL?: string;
     coverKey?: string;
+    coverVersion?: string;
+    coverStorage?: string;
     bio?: string;
     dateOfBirth?: string;
   }
 ) {
-  const path = `ppUsers/${user.uid}`;
-  const profileRef = doc(db, 'ppUsers', user.uid);
   const safeDisplayName = String(changes.displayName || '').trim().slice(0, 120) || 'Pardais Member';
   const safeUsername = sanitizeUsername(changes.username, user.uid);
+  const payload = {
+    displayName: safeDisplayName,
+    username: safeUsername,
+    ...(changes.photoURL !== undefined ? { photoURL: String(changes.photoURL).slice(0, 2048) } : {}),
+    ...(changes.photoKey !== undefined ? { photoKey: String(changes.photoKey).slice(0, 512) } : {}),
+    ...(changes.photoVersion !== undefined ? { photoVersion: String(changes.photoVersion).slice(0, 64) } : {}),
+    ...(changes.photoStorage !== undefined ? { photoStorage: String(changes.photoStorage).slice(0, 32) } : {}),
+    ...(changes.coverURL !== undefined ? { coverURL: String(changes.coverURL).slice(0, 2048) } : {}),
+    ...(changes.coverKey !== undefined ? { coverKey: String(changes.coverKey).slice(0, 512) } : {}),
+    ...(changes.coverVersion !== undefined ? { coverVersion: String(changes.coverVersion).slice(0, 64) } : {}),
+    ...(changes.coverStorage !== undefined ? { coverStorage: String(changes.coverStorage).slice(0, 32) } : {}),
+    ...(changes.bio !== undefined ? { bio: String(changes.bio).slice(0, 500) } : {}),
+    ...(changes.dateOfBirth !== undefined ? { dateOfBirth: String(changes.dateOfBirth).slice(0, 32) } : {}),
+  };
+
+  // Always write editable fields to Firestore directly AND via backend API so changes stay permanent everywhere
+  const path = `ppUsers/${user.uid}`;
+  const profileRef = doc(db, 'ppUsers', user.uid);
+  const clientWritePromise = updateDoc(profileRef, {
+    ...payload,
+    updatedAt: serverTimestamp(),
+  }).catch(() => undefined);
+
+  try {
+    const token = await user.getIdToken();
+    const res = await api.post('/api/profile/update', {
+      firebaseToken: token,
+      ...payload,
+    });
+    await clientWritePromise;
+    if (res.data?.updated) {
+      return res.data.profile;
+    }
+  } catch (serverErr) {
+    console.warn('Server profile update failed, using direct Firestore update:', serverErr);
+  }
 
   try {
     await updateDoc(profileRef, {
-      displayName: safeDisplayName,
-      username: safeUsername,
-      ...(changes.photoURL !== undefined ? { photoURL: String(changes.photoURL).slice(0, 2048) } : {}),
-      ...(changes.photoKey !== undefined ? { photoKey: String(changes.photoKey).slice(0, 512) } : {}),
-      ...(changes.coverURL !== undefined ? { coverURL: String(changes.coverURL).slice(0, 2048) } : {}),
-      ...(changes.coverKey !== undefined ? { coverKey: String(changes.coverKey).slice(0, 512) } : {}),
-      ...(changes.bio !== undefined ? { bio: String(changes.bio).slice(0, 500) } : {}),
-      ...(changes.dateOfBirth !== undefined ? { dateOfBirth: String(changes.dateOfBirth).slice(0, 32) } : {}),
+      ...payload,
       updatedAt: serverTimestamp(),
     });
   } catch (error) {

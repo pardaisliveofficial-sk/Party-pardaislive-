@@ -1,15 +1,31 @@
 /// <reference types="vite/client" />
+import { Capacitor } from '@capacitor/core';
 
 export interface ApiResponse<T = any> {
   data: T;
   status: number;
 }
 
-const API_BASE_URL = String(
-  import.meta.env?.VITE_API_BASE_URL || 'https://api.pardaisparty.soulverseapps.com'
-)
-  .trim()
-  .replace(/\/$/, '');
+function detectApiBaseUrl(): string {
+  const explicit = String(import.meta.env?.VITE_API_BASE_URL || '').trim();
+  if (explicit) return explicit.replace(/\/$/, '');
+  try {
+    if (Capacitor.isNativePlatform()) {
+      return 'https://api.pardaisparty.soulverseapps.com';
+    }
+    if (typeof window !== 'undefined') {
+      const host = String(window.location.hostname || '').toLowerCase();
+      if (host.endsWith('pardaisparty.soulverseapps.com')) {
+        return 'https://api.pardaisparty.soulverseapps.com';
+      }
+    }
+  } catch {
+    // Fallback to same-origin
+  }
+  return '';
+}
+
+const API_BASE_URL = detectApiBaseUrl();
 
 function resolveApiUrl(url: string): string {
   if (!API_BASE_URL || /^https?:\/\//i.test(url)) {
@@ -17,6 +33,22 @@ function resolveApiUrl(url: string): string {
   }
   const normalizedPath = url.startsWith('/') ? url : `/${url}`;
   return `${API_BASE_URL}${normalizedPath}`;
+}
+
+export function resolveMediaUrl(url: string | null | undefined): string {
+  const clean = String(url || '').trim();
+  if (!clean) return '';
+  if (
+    clean.startsWith('data:') ||
+    clean.startsWith('blob:') ||
+    /^https?:\/\//i.test(clean)
+  ) {
+    return clean;
+  }
+  if (clean.startsWith('/api/')) {
+    return resolveApiUrl(clean);
+  }
+  return clean;
 }
 
 function getClientDeviceId(): string {

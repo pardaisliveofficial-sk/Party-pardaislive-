@@ -776,7 +776,20 @@ button{font-family:inherit}
   inset: 0;
   background: linear-gradient(180deg, rgba(8, 5, 14, 0.18) 0%, rgba(8, 5, 14, 0.04) 48%, rgba(16, 11, 24, 0.88) 100%);
   pointer-events: none;
-  z-index: 1;
+  z-index: 2;
+}
+.profile-cover.has-cover-photo::after {
+  background: linear-gradient(180deg, rgba(8, 5, 14, 0.08) 0%, rgba(8, 5, 14, 0.02) 55%, rgba(16, 11, 24, 0.58) 100%);
+}
+.profile-cover-img {
+  position: absolute !important;
+  inset: 0 !important;
+  width: 100% !important;
+  height: 100% !important;
+  object-fit: cover !important;
+  object-position: center !important;
+  display: block !important;
+  z-index: 1 !important;
 }
 .profile-cover .cover-art-glow {
   position: absolute;
@@ -788,7 +801,7 @@ button{font-family:inherit}
 }
 .cover-label {
   position: absolute !important;
-  z-index: 2 !important;
+  z-index: 3 !important;
   top: 12px !important;
   left: 12px !important;
   padding: 4px 9px !important;
@@ -833,8 +846,23 @@ button{font-family:inherit}
 .profile-avatar-large {
   width: 68px !important;
   height: 68px !important;
+  overflow: hidden !important;
+  position: relative !important;
   font-size: 24px !important;
   box-shadow: 0 10px 26px rgba(0, 0, 0, 0.65), 0 0 18px rgba(240, 201, 111, 0.36) !important;
+}
+.profile-avatar-img {
+  width: 100% !important;
+  height: 100% !important;
+  object-fit: cover !important;
+  object-position: center !important;
+  border-radius: 50% !important;
+  display: block !important;
+}
+.profile-photo-preview {
+  overflow: hidden !important;
+  display: grid !important;
+  place-items: center !important;
 }
 .avatar-level-frame {
   right: -2px !important;

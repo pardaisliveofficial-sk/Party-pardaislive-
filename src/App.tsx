@@ -1,19 +1,22 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import ChatScreenComponent from './ChatScreen';
+import ChatScreenComponent, { type ChatPerson } from './ChatScreen';
 import ReelsScreen from './ReelsScreen';
 import LiveBroadcast from './LiveBroadcast';
 import LiveViewerConnected from './LiveViewerConnected';
 import PartyRoomConnected from './PartyRoomConnected';
 import HostModerationManager from './HostModerationManager';
 import { DailyCheckinCard } from './components/DailyCheckinCard';
+import { GlobalSearchModal } from './components/GlobalSearchModal';
 import { KycVerificationPanel } from './components/KycVerificationPanel';
+import { PublicProfileModal } from './components/PublicProfileModal';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { ShareEarnModal, type ReferralSummary } from './components/ShareEarnModal';
 import { SuperAdminPanel } from './components/SuperAdminPanel';
 import { VerifiedBadge } from './components/VerifiedBadge';
 import { isSuperAdminEmail } from './lib/superAdmin';
+import { useTheme } from './lib/ThemeContext';
 import { useScreenWakeLock } from './lib/wakeLock';
-import { api } from './lib/apiClient';
+import { api, resolveMediaUrl } from './lib/apiClient';
 import {
   Home,
   Radio,
@@ -62,10 +65,18 @@ import {
   ArrowDownToLine,
   ArrowLeftRight,
   Sun, Moon, Mail, ExternalLink, UserPlus, UserCheck, MessageSquare, Ban, Eye, CheckCheck,
+  Swords, Zap,
 } from 'lucide-react';
 import { Globe } from 'lucide-react';
 import { onAuthStateChanged, signOut, type User } from 'firebase/auth';
-import { auth, ensureUserProfile, signInWithGoogle, updateUserProfile } from './firebase';
+import {
+  auth,
+  ensureUserProfile,
+  loadProfileMediaFromFirestore,
+  saveProfileMediaToFirestore,
+  signInWithGoogle,
+  updateUserProfile,
+} from './firebase';
 
 type Tab = 'Home' | 'Live' | 'Rooms' | 'Store' | 'Wallet' | 'Reels' | 'Chat' | 'Profile';
 
@@ -154,35 +165,29 @@ const LEVEL_TIERS = [
 ];
 
 const LEVEL_COIN_ROWS = (() => {
-  const makeSegment = (count: number, total: number, first: number, last: number) => {
-    const values = Array.from({ length: count }, (_, index) =>
-      Math.round(first + ((last - first) * index) / (count - 1))
-    );
-    values[count - 1] += total - values.reduce((sum, value) => sum + value, 0);
-    return values;
+  const stepForLevel = (level: number) => {
+    if (level <= 1) return 0;
+    if (level <= 10) return Math.round(10000 + (level - 2) * 10000);
+    if (level <= 20) return Math.round(100000 + (level - 11) * 15000);
+    if (level <= 35) return Math.round(250000 + (level - 21) * 25000);
+    if (level <= 50) return Math.round(650000 + (level - 36) * 45000);
+    if (level <= 70) return Math.round(1400000 + (level - 51) * 80000);
+    if (level <= 85) return Math.round(3100000 + (level - 71) * 140000);
+    return Math.round(5200000 + (level - 86) * 240000);
   };
-  const requirements = [
-    50000, 80000, 100000,
-    ...makeSegment(7, 770000, 100000, 120000),
-    ...makeSegment(10, 2333333, 150000, 316667),
-    1000000, 1666667,
-    ...makeSegment(28, 60666667, 1800000, 2533333),
-    ...makeSegment(10, 33333333, 3100000, 3566667),
-    ...makeSegment(10, 50000000, 4800000, 5200000),
-    ...makeSegment(10, 56666667, 5500000, 5833333),
-    ...makeSegment(10, 60000000, 5900000, 6100000),
-    ...makeSegment(10, 66666667, 6500000, 6833333),
-  ];
   let runningTotal = 0;
-  return requirements.map((coins, index) => {
+  return Array.from({ length: 100 }, (_, index) => {
     const level = index + 1;
+    const coins = stepForLevel(level);
     runningTotal += coins;
     const badge = LEVEL_TIERS.find(item => item.level === level);
     return {
       level,
+      stepCoins: coins,
       coins,
       totalCoins: runningTotal,
-      value: Math.round(runningTotal * 0.03 * 100) / 100,
+      pkrValue: Math.round(runningTotal / 10),
+      value: Math.round(runningTotal / 10),
       badge,
     };
   });
@@ -466,20 +471,19 @@ function App() {
   const [deleteAccountOpen,setDeleteAccountOpen]=useState(false);
   const [deleteAccountBusy,setDeleteAccountBusy]=useState(false);
   const [deleteAccountConfirm,setDeleteAccountConfirm]=useState('');
-  const [lightTheme,setLightTheme]=useState(false);
+  const { lightTheme, setLightTheme } = useTheme();
   const [notificationOpen,setNotificationOpen]=useState(false);
   const [searchOpen,setSearchOpen]=useState(false);
-  const [userSearch,setUserSearch]=useState('');
-  const [peopleResults,setPeopleResults]=useState<any[]>([]);
-  const [peopleLoading,setPeopleLoading]=useState(false);
+  const [directoryRefreshSignal,setDirectoryRefreshSignal]=useState(0);
+  const [chatInitialTarget,setChatInitialTarget]=useState<ChatPerson | null>(null);
   const [selectedPublicUser,setSelectedPublicUser]=useState<any>(null);
   const [followingUsers,setFollowingUsers]=useState<string[]>(['ayesha.khan','zain.shah']);
   const [blockedUsers,setBlockedUsers]=useState<string[]>([]);
   const [reportedUsers,setReportedUsers]=useState<string[]>([]);
   const [notifications,setNotifications]=useState(()=>{try{const saved=JSON.parse(localStorage.getItem('pardaisNotifications')||'[]');return saved.filter((n:any)=>Date.now()-n.createdAt<86400000);}catch{return [{id:1,type:'Official',title:'Welcome to Pardais Party',body:'Stay connected with the official Pardais Party community.',createdAt:Date.now(),read:false},{id:2,type:'Coin Load',title:'Coins wallet update',body:'Your wallet activity will appear here.',createdAt:Date.now(),read:false},{id:3,type:'Gift Received',title:'Gift activity',body:'Gifts received during live sessions will appear here.',createdAt:Date.now(),read:false}];}});
   const [levelBadgesOpen, setLevelBadgesOpen] = useState(false);
-  const [selectedLevel, setSelectedLevel] = useState(26);
-  const [selectedVipFrame, setSelectedVipFrame] = useState(4);
+  const [selectedLevel, setSelectedLevel] = useState(1);
+  const [selectedVipFrame, setSelectedVipFrame] = useState(1);
   const [vipGalleryOpen, setVipGalleryOpen] = useState(false);
   const [profileCover, setProfileCover] = useState('');
   const [profilePhoto, setProfilePhoto] = useState('');
@@ -509,6 +513,20 @@ function App() {
   const [checkinModalOpen, setCheckinModalOpen] = useState(false);
   const [agenciesModalOpen, setAgenciesModalOpen] = useState(false);
   const [shareEarnOpen, setShareEarnOpen] = useState(false);
+  const [pkBoostersOpen, setPkBoostersOpen] = useState(false);
+  const [pkProfileData, setPkProfileData] = useState<{
+    hostWinBoosters: number;
+    gifterMilestoneBoosters: number;
+    history: any[];
+    stats: { currentStreak: number; highestStreak: number; totalWins: number; totalLosses: number; totalDraws: number; totalMatches: number };
+    matchHistory: any[];
+  }>({
+    hostWinBoosters: 0,
+    gifterMilestoneBoosters: 0,
+    history: [],
+    stats: { currentStreak: 0, highestStreak: 0, totalWins: 0, totalLosses: 0, totalDraws: 0, totalMatches: 0 },
+    matchHistory: [],
+  });
   const [homeAgencyQuery, setHomeAgencyQuery] = useState('');
   const [pendingReferralCode, setPendingReferralCode] = useState<string>(() => {
     try {
@@ -568,16 +586,24 @@ function App() {
   const [sharedCoinBalance, setSharedCoinBalance] = useState(0);
   const [sharedDiamondBalance, setSharedDiamondBalance] = useState(0);
   const [walletTransactions, setWalletTransactions] = useState<any[]>([]);
+  const [giftingTransactions, setGiftingTransactions] = useState<any[]>([]);
+  const [earningTransactions, setEarningTransactions] = useState<any[]>([]);
+  const [walletNotifications, setWalletNotifications] = useState<any[]>([]);
   const [withdrawRequests, setWithdrawRequests] = useState<any[]>([]);
+  const [minWithdrawDiamonds, setMinWithdrawDiamonds] = useState<number>(10000);
+  const [withdrawDiamondsPerPkr, setWithdrawDiamondsPerPkr] = useState<number>(10);
+  const [withdrawEnabled, setWithdrawEnabled] = useState<boolean>(true);
   const [kycStatus, setKycStatus] = useState<string>('none');
   const [isVerifiedTag, setIsVerifiedTag] = useState(false);
   const [convertDiamondsInput, setConvertDiamondsInput] = useState('1000');
+  const [convertConfirmOpen, setConvertConfirmOpen] = useState(false);
   const [convertBusy, setConvertBusy] = useState(false);
   const [withdrawDiamondsInput, setWithdrawDiamondsInput] = useState('10000');
   const [withdrawAccountTitle, setWithdrawAccountTitle] = useState('');
   const [withdrawAccountNumber, setWithdrawAccountNumber] = useState('');
   const [withdrawBankName, setWithdrawBankName] = useState('');
   const [withdrawBusy, setWithdrawBusy] = useState(false);
+  const [cancelWithdrawBusyId, setCancelWithdrawBusyId] = useState<string | null>(null);
   const [walletHistoryOpen, setWalletHistoryOpen] = useState(false);
   const [myProfileReels, setMyProfileReels] = useState<any[]>([]);
   const [profileReelsLoading, setProfileReelsLoading] = useState(false);
@@ -586,11 +612,29 @@ function App() {
   const [homeCardType, setHomeCardType] = useState('Room');
   const [superAdminOpen, setSuperAdminOpen] = useState(false);
   const [sessionRestrictions, setSessionRestrictions] = useState<any>(null);
-  const [myLevel, setMyLevel] = useState<number>(26);
-  const [myVipLabel, setMyVipLabel] = useState<string>('VIP 8');
+  const [myPublicId, setMyPublicId] = useState<string>('');
+  const [myLevel, setMyLevel] = useState<number>(1);
+  const [myLevelProgress, setMyLevelProgress] = useState<any>({
+    level: 1,
+    nextLevel: 2,
+    totalQualifyingCoinsSpent: 0,
+    currentLevelMinCoins: 0,
+    nextLevelMinCoins: 10000,
+    coinsRemainingForNext: 10000,
+    progressPct: 0,
+    isMaxLevel: false,
+  });
+  const [levelTable, setLevelTable] = useState<any[]>(LEVEL_COIN_ROWS);
+  const [myVipLabel, setMyVipLabel] = useState<string>('Member');
   const [dynamicAgencies, setDynamicAgencies] = useState<any[]>(OFFICIAL_AGENCIES);
   const [publicAboutApp, setPublicAboutApp] = useState<any>(null);
+  const [publicAppSettings, setPublicAppSettings] = useState<any>({
+    whatsappChannelUrl: '',
+    whatsappChannelEnabled: false,
+  });
   const [publicAnnouncement, setPublicAnnouncement] = useState<string>('');
+  const [homeAds, setHomeAds] = useState<any[]>([]);
+  const trackedAdIdsRef = useRef<Set<string>>(new Set());
   const isSuperAdmin = isSuperAdminEmail(firebaseUser?.email);
 
   // Keep device screen awake across the entire app (Home, Rooms, Party, Live, Reels, Chat)
@@ -702,7 +746,17 @@ function App() {
       setSharedDiamondBalance(prev => (prev === nextDiamonds ? prev : nextDiamonds));
       if (typeof data.kycStatus === 'string') setKycStatus(data.kycStatus);
       if (typeof data.verifiedTag === 'boolean') setIsVerifiedTag(data.verifiedTag);
+      if (typeof data.minWithdrawDiamonds === 'number' && data.minWithdrawDiamonds >= 100) {
+        setMinWithdrawDiamonds(data.minWithdrawDiamonds);
+      }
+      if (typeof data.withdrawDiamondsPerPkr === 'number' && data.withdrawDiamondsPerPkr >= 1) {
+        setWithdrawDiamondsPerPkr(data.withdrawDiamondsPerPkr);
+      }
+      if (typeof data.withdrawEnabled === 'boolean') setWithdrawEnabled(data.withdrawEnabled);
       if (Array.isArray(data.transactions)) setWalletTransactions(data.transactions);
+      if (Array.isArray(data.giftingTransactions)) setGiftingTransactions(data.giftingTransactions);
+      if (Array.isArray(data.earningTransactions)) setEarningTransactions(data.earningTransactions);
+      if (Array.isArray(data.notifications)) setWalletNotifications(data.notifications);
       if (Array.isArray(data.withdrawRequests)) setWithdrawRequests(data.withdrawRequests);
     } catch (error) {
       console.warn('Shared wallet load unavailable', error);
@@ -714,6 +768,9 @@ function App() {
       setSharedCoinBalance(0);
       setSharedDiamondBalance(0);
       setWalletTransactions([]);
+      setGiftingTransactions([]);
+      setEarningTransactions([]);
+      setWalletNotifications([]);
       setWithdrawRequests([]);
       setKycStatus('none');
       setIsVerifiedTag(false);
@@ -734,6 +791,39 @@ function App() {
     const timer = window.setInterval(loadWallet, 15000);
     return () => { alive = false; window.clearInterval(timer); };
   }, [firebaseUser, refreshWallet]);
+
+  const refreshPkProfileData = useCallback(async () => {
+    const user = auth.currentUser;
+    if (!user) return;
+    try {
+      const firebaseToken = await user.getIdToken();
+      const res = await api.post('/api/live/pk/boosters/inventory', { firebaseToken });
+      const d = res.data || {};
+      setPkProfileData({
+        hostWinBoosters: Math.max(0, Number(d.hostWinBoosters || 0)),
+        gifterMilestoneBoosters: Math.max(0, Number(d.gifterMilestoneBoosters || 0)),
+        history: Array.isArray(d.history) ? d.history : [],
+        stats: {
+          currentStreak: Number(d.stats?.currentStreak || 0),
+          highestStreak: Number(d.stats?.highestStreak || 0),
+          totalWins: Number(d.stats?.totalWins || 0),
+          totalLosses: Number(d.stats?.totalLosses || 0),
+          totalDraws: Number(d.stats?.totalDraws || 0),
+          totalMatches: Number(d.stats?.totalMatches || 0),
+        },
+        matchHistory: Array.isArray(d.matchHistory) ? d.matchHistory : [],
+      });
+    } catch {
+      // ignore transient PK inventory load error
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!firebaseUser) return;
+    if (active === 'Profile' || pkBoostersOpen) {
+      void refreshPkProfileData();
+    }
+  }, [firebaseUser, active, pkBoostersOpen, refreshPkProfileData]);
 
   // Load Share & Earn referral status for authenticated user
   const refreshReferralSummary = useCallback(async () => {
@@ -788,19 +878,47 @@ function App() {
     }
   }, [shareEarnOpen, firebaseUser?.uid, refreshReferralSummary]);
 
-  // Load Super Admin managed public config (agencies, announcement, about)
+  // Load Super Admin managed public config (agencies, announcement, about, WhatsApp channel, levels, ads)
   const loadPublicConfig = useCallback(async () => {
     try {
-      const res = await api.get('/api/app/public-config');
-      const data = res.data || {};
-      if (Array.isArray(data.agencies) && data.agencies.length > 0) {
-        setDynamicAgencies(data.agencies);
+      const [cfgRes, lvRes, adsRes] = await Promise.allSettled([
+        api.get('/api/app/public-config'),
+        api.get('/api/levels/config'),
+        api.get('/api/ads/active?placement=home_banner'),
+      ]);
+      if (cfgRes.status === 'fulfilled') {
+        const data = cfgRes.value.data || {};
+        if (Array.isArray(data.agencies) && data.agencies.length > 0) {
+          setDynamicAgencies(data.agencies);
+        }
+        if (data.aboutApp && typeof data.aboutApp === 'object') {
+          setPublicAboutApp(data.aboutApp);
+        }
+        if (data.appSettings && typeof data.appSettings === 'object') {
+          setPublicAppSettings(data.appSettings);
+        }
+        const banner = String(data.appSettings?.announcementBanner || '').trim();
+        setPublicAnnouncement(banner);
       }
-      if (data.aboutApp && typeof data.aboutApp === 'object') {
-        setPublicAboutApp(data.aboutApp);
+      if (lvRes.status === 'fulfilled' && Array.isArray(lvRes.value.data?.levels) && lvRes.value.data.levels.length >= 100) {
+        setLevelTable(
+          lvRes.value.data.levels.map((r: any) => ({
+            ...r,
+            coins: Number(r.stepCoins ?? r.coins ?? 0),
+            value: Number(r.pkrValue ?? Math.round(Number(r.totalCoins || 0) / 10)),
+          })),
+        );
       }
-      const banner = String(data.appSettings?.announcementBanner || '').trim();
-      setPublicAnnouncement(banner);
+      if (adsRes.status === 'fulfilled' && Array.isArray(adsRes.value.data?.ads)) {
+        const nextAds = adsRes.value.data.ads;
+        setHomeAds(nextAds);
+        nextAds.forEach((ad: any) => {
+          if (ad?.id && !trackedAdIdsRef.current.has(ad.id)) {
+            trackedAdIdsRef.current.add(ad.id);
+            api.post('/api/ads/track', { adId: ad.id, event: 'impression' }).catch(() => undefined);
+          }
+        });
+      }
     } catch {
       // Fallback safely to defaults
     }
@@ -814,7 +932,7 @@ function App() {
     return () => window.clearInterval(t);
   }, [loadPublicConfig]);
 
-  // Live session check for bans, suspensions, device blocks, maintenance, and level/VIP updates
+  // Live session check for bans, suspensions, device blocks, maintenance, and level/VIP/profile updates
   const checkUserSession = useCallback(async () => {
     const user = auth.currentUser;
     if (!user) {
@@ -826,11 +944,50 @@ function App() {
       const res = await api.post('/api/app/session-check', { firebaseToken });
       const data = res.data || {};
       setSessionRestrictions(data.restrictions || null);
+      if (typeof data.publicId === 'string' && data.publicId.trim()) {
+        setMyPublicId(data.publicId.trim());
+      }
       if (Number.isFinite(Number(data.level)) && Number(data.level) >= 1) {
         setMyLevel(Number(data.level));
       }
+      if (data.levelProgress && typeof data.levelProgress === 'object') {
+        setMyLevelProgress(data.levelProgress);
+      }
       if (typeof data.vipLabel === 'string' && data.vipLabel.trim()) {
         setMyVipLabel(data.vipLabel.trim());
+      }
+      const serverPhotoVersion = String(data.photoVersion || '').trim();
+      const serverCoverVersion = String(data.coverVersion || '').trim();
+      const serverPhotoUrl = String(data.photoURL || '').trim();
+      const serverCoverUrl = String(data.coverURL || '').trim();
+      const isBrokenR2 = (u: string) => u.includes('r2.cloudflarestorage.com') || u.includes('.r2.dev/');
+
+      if (
+        (serverPhotoVersion && serverPhotoVersion !== profilePhotoVersionRef.current) ||
+        (serverCoverVersion && serverCoverVersion !== profileCoverVersionRef.current)
+      ) {
+        const freshMedia = await loadProfileMediaFromFirestore(user.uid);
+        if (freshMedia.avatarDataUrl) {
+          profilePhotoVersionRef.current = freshMedia.avatarVersion || serverPhotoVersion;
+          setProfilePhoto(freshMedia.avatarDataUrl);
+        } else if (serverPhotoUrl && !isBrokenR2(serverPhotoUrl) && serverPhotoVersion && serverPhotoVersion !== profilePhotoVersionRef.current) {
+          profilePhotoVersionRef.current = serverPhotoVersion;
+          setProfilePhoto(serverPhotoUrl);
+        }
+        if (freshMedia.coverDataUrl) {
+          profileCoverVersionRef.current = freshMedia.coverVersion || serverCoverVersion;
+          setProfileCover(freshMedia.coverDataUrl);
+        } else if (serverCoverUrl && !isBrokenR2(serverCoverUrl) && serverCoverVersion && serverCoverVersion !== profileCoverVersionRef.current) {
+          profileCoverVersionRef.current = serverCoverVersion;
+          setProfileCover(serverCoverUrl);
+        }
+      } else {
+        if (serverPhotoUrl && !isBrokenR2(serverPhotoUrl)) {
+          setProfilePhoto((prev) => (prev ? prev : serverPhotoUrl));
+        }
+        if (serverCoverUrl && !isBrokenR2(serverCoverUrl)) {
+          setProfileCover((prev) => (prev ? prev : serverCoverUrl));
+        }
       }
       if (Number.isFinite(Number(data.coinBalance))) {
         setSharedCoinBalance((prev) => (prev === Number(data.coinBalance) ? prev : Number(data.coinBalance)));
@@ -856,7 +1013,19 @@ function App() {
     const timer = window.setInterval(() => {
       if (!document.hidden) void checkUserSession();
     }, 30000);
-    return () => window.clearInterval(timer);
+    const heartbeatTimer = window.setInterval(async () => {
+      if (document.hidden || !auth.currentUser) return;
+      try {
+        const firebaseToken = await auth.currentUser.getIdToken();
+        await api.post('/api/user/heartbeat', { firebaseToken });
+      } catch {
+        // Non-fatal
+      }
+    }, 90000);
+    return () => {
+      window.clearInterval(timer);
+      window.clearInterval(heartbeatTimer);
+    };
   }, [firebaseUser?.uid, checkUserSession]);
 
   // Mobile hardware / browser back button navigation stack
@@ -940,7 +1109,12 @@ function App() {
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async user => {
       setFirebaseUser(user);
-      if (!user) { setEntryStage('welcome'); return; }
+      if (!user) {
+        profilePhotoVersionRef.current = '';
+        profileCoverVersionRef.current = '';
+        setEntryStage('welcome');
+        return;
+      }
       if(user.email){setSavedGoogleAccounts(current=>{const next=[user.email!,...current.filter(email=>email!==user.email)].slice(0,5);try{localStorage.setItem('pardaisPartyGoogleAccounts',JSON.stringify(next));}catch{}return next;});}
       try {
         const profile = await ensureUserProfile(user);
@@ -951,10 +1125,30 @@ function App() {
         setProfileUsername(savedUsername);
         setSavedProfileUsername(savedUsername);
         setProfileEmail(user.email || '');
+        profilePhotoVersionRef.current = String(profile.photoVersion || '');
+        profileCoverVersionRef.current = String(profile.coverVersion || '');
         setProfilePhoto(String(profile.photoURL || user.photoURL || ''));
         setProfileCover(String(profile.coverURL || ''));
         setProfileBio(String(profile.bio || ''));
         setProfileDob(String(profile.dateOfBirth || ''));
+        if (typeof profile.publicId === 'string' && profile.publicId.trim()) {
+          setMyPublicId(profile.publicId.trim());
+        }
+        if (Number.isFinite(Number(profile.level)) && Number(profile.level) >= 1) {
+          setMyLevel(Number(profile.level));
+        }
+        if (profile.levelProgress && typeof profile.levelProgress === 'object') {
+          setMyLevelProgress(profile.levelProgress);
+        }
+        if (typeof profile.vipLabel === 'string' && profile.vipLabel.trim()) {
+          setMyVipLabel(profile.vipLabel.trim());
+        }
+        if (Number.isFinite(Number(profile.coinBalance))) {
+          setSharedCoinBalance(Number(profile.coinBalance));
+        }
+        if (Number.isFinite(Number(profile.earningDiamonds))) {
+          setSharedDiamondBalance(Number(profile.earningDiamonds));
+        }
         setEntryStage('app');
         setAuthError('');
 
@@ -1044,7 +1238,6 @@ function App() {
 
   useEffect(()=>{try{localStorage.setItem('pardaisNotifications',JSON.stringify(notifications));}catch{}},[notifications]);
   useEffect(()=>{const timer=window.setInterval(()=>setNotifications(v=>{const next=v.filter(n=>Date.now()-n.createdAt<86400000);return next.length===v.length?v:next;}),60000);return()=>window.clearInterval(timer);},[]);
-  useEffect(()=>{if(!searchOpen||!firebaseUser)return;let alive=true;const timer=window.setTimeout(async()=>{setPeopleLoading(true);try{const token=await firebaseUser.getIdToken();const response=await api.post('/api/people/search',{firebaseToken:token,query:userSearch});if(alive)setPeopleResults(Array.isArray(response.data?.users)?response.data.users:[]);}catch(e){if(alive){setPeopleResults([]);console.error('People search failed',e);}}finally{if(alive)setPeopleLoading(false);}},250);return()=>{alive=false;window.clearTimeout(timer);};},[searchOpen,userSearch,firebaseUser?.uid]);
   const addNotification=(type:string,title:string,body:string)=>setNotifications(v=>[{id:Date.now()+Math.random(),type,title,body,createdAt:Date.now(),read:false},...v]);
   const markAllRead=()=>setNotifications(v=>v.map(n=>({...n,read:true})));
   const notify = useCallback((message: string) => {
@@ -1062,17 +1255,21 @@ function App() {
   const [profileImageError,setProfileImageError]=useState('');
   const avatarFileRef=useRef<HTMLInputElement>(null);
   const coverFileRef=useRef<HTMLInputElement>(null);
+  const profilePhotoVersionRef=useRef<string>('');
+  const profileCoverVersionRef=useRef<string>('');
   const uploadProfileImage = async (event: React.ChangeEvent<HTMLInputElement>, kind:'avatar'|'cover') => {
     const file=event.target.files?.[0];
     event.target.value='';
     if(!file)return;
     if(!firebaseUser){notify('Please sign in first');return;}
     if(!file.type.startsWith('image/')){notify('Choose an image file');return;}
+    const previousPhoto=profilePhoto;
+    const previousCover=profileCover;
     setProfileImageBusy(true);
     setProfileImageError('');
     setProfileImageStatus('Preparing image…');
     try{
-      const imageData=await new Promise<{dataBase64:string;contentType:string}>((resolve,reject)=>{
+      const imageData=await new Promise<{dataBase64:string;dataUrl:string;contentType:'image/jpeg';byteLength:number}>((resolve,reject)=>{
         const reader=new FileReader();
         reader.onerror=()=>reject(new Error('Could not read the selected image.'));
         reader.onload=()=>{
@@ -1080,39 +1277,103 @@ function App() {
           const img=new Image();
           img.onerror=()=>reject(new Error('This image could not be opened.'));
           img.onload=()=>{
-            const scale=Math.min(1,1600/Math.max(img.width,img.height));
+            const maxDim=kind==='avatar'?512:1200;
+            const maxDataUrlLen=kind==='avatar'?360_000:540_000;
+            let scale=Math.min(1,maxDim/Math.max(img.width||1,img.height||1));
             const canvas=document.createElement('canvas');
-            canvas.width=Math.max(1,Math.round(img.width*scale));
-            canvas.height=Math.max(1,Math.round(img.height*scale));
             const context=canvas.getContext('2d');
             if(!context)return reject(new Error('Image processing is not supported on this device.'));
-            context.drawImage(img,0,0,canvas.width,canvas.height);
-            const jpeg=canvas.toDataURL('image/jpeg',0.82);
-            resolve({dataBase64:jpeg.split(',')[1],contentType:'image/jpeg'});
+
+            let jpeg='';
+            const qualities=[0.84,0.74,0.64,0.54,0.44];
+            for(let pass=0;pass<3;pass++){
+              canvas.width=Math.max(1,Math.round((img.width||1)*scale));
+              canvas.height=Math.max(1,Math.round((img.height||1)*scale));
+              context.clearRect(0,0,canvas.width,canvas.height);
+              context.drawImage(img,0,0,canvas.width,canvas.height);
+              for(const q of qualities){
+                jpeg=canvas.toDataURL('image/jpeg',q);
+                if(jpeg.length<=maxDataUrlLen)break;
+              }
+              if(jpeg.length<=maxDataUrlLen)break;
+              scale*=0.78;
+            }
+            if(!jpeg||!jpeg.includes(','))return reject(new Error('Could not compress image.'));
+            const base64=jpeg.split(',')[1]||'';
+            const byteLength=Math.floor((base64.length*3)/4);
+            if(!base64||jpeg.length>720_000||byteLength>540_000){
+              return reject(new Error('Image is still too large after compression. Please choose a smaller photo.'));
+            }
+            resolve({dataBase64:base64,dataUrl:jpeg,contentType:'image/jpeg',byteLength});
           };
           img.src=source;
         };
         reader.readAsDataURL(file);
       });
-      setProfileImageStatus('Uploading to Cloudflare R2…');
-      const firebaseToken=await firebaseUser.getIdToken();
-      const response=await api.post('/api/profile/upload',{
-        firebaseToken,kind,contentType:imageData.contentType,dataBase64:imageData.dataBase64
-      });
-      const publicUrl=String(response.data?.publicUrl||'');
-      const key=String(response.data?.key||'');
-      if(!response.data?.uploaded||!publicUrl||!key)throw new Error('R2 did not confirm the image upload.');
-      setProfileImageStatus('Saving to your account…');
-      await updateUserProfile(firebaseUser,{
-        displayName:profileName.trim(),
-        username:profileUsername.trim().replace(/^@+/,'').toLowerCase(),
-        ...(kind==='avatar'?{photoURL:publicUrl,photoKey:key}:{coverURL:publicUrl,coverKey:key})
-      });
-      if(kind==='avatar')setProfilePhoto(publicUrl);else setProfileCover(publicUrl);
+
+      const version=`v${Date.now().toString(36)}${Math.random().toString(36).slice(2,8)}`;
+      const canonicalMediaUrl=`/api/profile/media/${encodeURIComponent(firebaseUser.uid)}/${kind}?v=${encodeURIComponent(version)}`;
+
+      // Show immediately so user gets instant visual confirmation
+      if(kind==='avatar')setProfilePhoto(imageData.dataUrl);else setProfileCover(imageData.dataUrl);
+
+      setProfileImageStatus('Saving permanently to Firestore…');
+
+      let firestoreDirectSaved=false;
+      let serverSaved=false;
+      let firstError: unknown=null;
+
+      // 1) Save directly to Firestore ppUserMedia/{uid}_{kind} + ppUsers/{uid}
+      try{
+        await saveProfileMediaToFirestore(
+          firebaseUser,
+          kind,
+          imageData.contentType,
+          imageData.dataBase64,
+          version,
+          imageData.byteLength,
+          canonicalMediaUrl
+        );
+        firestoreDirectSaved=true;
+      }catch(err){
+        firstError=err;
+        console.warn('Direct Firestore media save error:',err);
+      }
+
+      // 2) Also persist & broadcast via backend Admin SDK (updates active Live/Party/PK rooms)
+      try{
+        const firebaseToken=await firebaseUser.getIdToken();
+        const response=await api.post('/api/profile/upload',{
+          firebaseToken,
+          kind,
+          contentType:imageData.contentType,
+          dataBase64:imageData.dataBase64,
+          version
+        });
+        if(response.data?.uploaded){
+          serverSaved=true;
+        }
+      }catch(err){
+        if(!firstError)firstError=err;
+        console.warn('Backend profile media sync warning:',err);
+      }
+
+      if(!firestoreDirectSaved&&!serverSaved){
+        if(kind==='avatar')setProfilePhoto(previousPhoto);else setProfileCover(previousCover);
+        throw firstError instanceof Error?firstError:new Error('Could not save image to Firestore.');
+      }
+
+      if(kind==='avatar'){
+        profilePhotoVersionRef.current=version;
+        setProfilePhoto(imageData.dataUrl);
+      }else{
+        profileCoverVersionRef.current=version;
+        setProfileCover(imageData.dataUrl);
+      }
       setProfileImageStatus('');
-      notify(kind==='avatar'?'Profile picture uploaded and saved':'Cover picture uploaded and saved');
+      notify(kind==='avatar'?'Profile picture saved permanently':'Cover picture saved permanently');
     }catch(e){
-      const message=e instanceof Error?e.message:'Could not upload image.';
+      const message=e instanceof Error?e.message:'Could not save image.';
       setProfileImageStatus('');
       setProfileImageError(message);
       notify(message);
@@ -1165,8 +1426,8 @@ function App() {
       <div className="header-actions">
         <button
           className="icon-btn"
-          aria-label="Search"
-          onClick={() => {setSearchOpen(true);setUserSearch('');}}
+          aria-label="Global Search"
+          onClick={() => setSearchOpen(true)}
         >
           <Search />
         </button>
@@ -1182,8 +1443,13 @@ function App() {
           className="avatar"
           onClick={() => setActive('Profile')}
           aria-label="Open profile"
+          style={profilePhoto ? { padding: 0, overflow: 'hidden' } : undefined}
         >
-          P
+          {profilePhoto ? (
+            <img src={profilePhoto} alt={profileName} referrerPolicy="no-referrer" style={{ width: '100%', height: '100%', objectFit: 'cover', borderRadius: '50%' }} />
+          ) : (
+            (profileName || 'P').slice(0, 1).toUpperCase()
+          )}
         </button>
       </div>
     </header>
@@ -1195,13 +1461,43 @@ function App() {
       return !q || [card.hostName, card.title, card.description].some(value => String(value || '').toLowerCase().includes(q));
     });
     return <div className="alpha-home">
-      <div className="alpha-home-top"><div className="alpha-brand"><img src="/resources/pardais-party-app-icon.png" alt="Pardais Party"/><strong>PARDAIS <em>PARTY</em></strong></div><div className="alpha-home-actions"><PWAInstallButton compact onInstalledNotice={notify}/><button aria-label="Settings & Theme" onClick={()=>{setSettingsSection('Appearance');setSettingsOpen(true);}}><Sun/></button><button aria-label="Search" onClick={()=>{setSearchOpen(true);setUserSearch('');}}><Search/></button><button aria-label="Notifications" onClick={()=>setNotificationOpen(true)}><Bell/>{notifications.some(n=>!n.read)&&<i/>}</button></div></div>
+      <div className="alpha-home-top"><div className="alpha-brand"><img src="/resources/pardais-party-app-icon.png" alt="Pardais Party"/><strong>PARDAIS <em>PARTY</em></strong></div><div className="alpha-home-actions"><PWAInstallButton compact onInstalledNotice={notify}/><button aria-label="Settings & Theme" onClick={()=>{setSettingsSection('Appearance');setSettingsOpen(true);}}><Sun/></button><button aria-label="Global Search" onClick={()=>setSearchOpen(true)}><Search/></button><button aria-label="Notifications" onClick={()=>setNotificationOpen(true)}><Bell/>{notifications.some(n=>!n.read)&&<i/>}</button></div></div>
       {publicAnnouncement && (
         <div className="pp-global-announcement" role="status">
           <Sparkles size={14} />
           <span>{publicAnnouncement}</span>
         </div>
       )}
+      {homeAds.length > 0 && (() => {
+        const ad = homeAds[0];
+        const safeHref = typeof ad.targetUrl === 'string' && /^https:\/\//i.test(ad.targetUrl) ? ad.targetUrl : '';
+        const content = (
+          <>
+            {ad.mediaUrl && <img src={ad.mediaUrl} alt={ad.title} className="pp-home-ad-thumb" referrerPolicy="no-referrer" />}
+            <div className="pp-home-ad-copy">
+              <span className="pp-home-ad-badge">FEATURED</span>
+              <strong>{ad.title}</strong>
+              {ad.subtitle && <small>{ad.subtitle}</small>}
+            </div>
+            {safeHref && <ExternalLink size={15} className="pp-home-ad-ext" />}
+          </>
+        );
+        return safeHref ? (
+          <a
+            href={safeHref}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="pp-home-ad-banner"
+            onClick={() => {
+              api.post('/api/ads/track', { adId: ad.id, event: 'click' }).catch(() => undefined);
+            }}
+          >
+            {content}
+          </a>
+        ) : (
+          <div className="pp-home-ad-banner">{content}</div>
+        );
+      })()}
       <div className="alpha-feed-tabs">{['Live','Following','For You'].map(tab=><button key={tab} className={homeTab===tab?'active':''} onClick={()=>setHomeTab(tab)}>{tab}</button>)}</div>
       <div className="alpha-shortcuts"><button className="alpha-leaderboard" onClick={()=>{setGlobalRankType('Top Hosts');setGlobalRankingOpen(true);}}><Trophy/> Global Leaderboard</button><button className="alpha-arena" onClick={()=>{setActive('Rooms');}}><Heart/> Party Rooms</button></div>
 
@@ -1611,24 +1907,30 @@ function App() {
     const user = auth.currentUser;
     if (!user) { notify('Please sign in first.'); return; }
     const amount = Math.floor(Number(convertDiamondsInput || 0));
-    if (!Number.isFinite(amount) || amount < 100) {
-      notify('Enter at least 100 Diamonds to convert.');
+    if (!Number.isSafeInteger(amount) || amount < 100) {
+      notify('Enter at least 100 whole Diamonds to exchange.');
       return;
     }
     if (amount > sharedDiamondBalance) {
       notify('You do not have enough Earning Diamonds.');
       return;
     }
+    if (!convertConfirmOpen) {
+      setConvertConfirmOpen(true);
+      return;
+    }
     setConvertBusy(true);
     try {
       const firebaseToken = await user.getIdToken();
-      const res = await api.post('/api/wallet/convert', { firebaseToken, diamonds: amount });
+      const idempotencyKey = `ex_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+      const res = await api.post('/api/wallet/convert', { firebaseToken, diamonds: amount, idempotencyKey });
       setSharedCoinBalance(Number(res.data?.coinBalance ?? sharedCoinBalance + amount));
       setSharedDiamondBalance(Number(res.data?.earningDiamonds ?? sharedDiamondBalance - amount));
-      notify(`Converted ${amount.toLocaleString()} Diamonds into Gifting Coins!`);
+      setConvertConfirmOpen(false);
+      notify(`Exchanged ${amount.toLocaleString()} Diamonds into ${amount.toLocaleString()} Gifting Coins (1:1)!`);
       void refreshWallet();
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Could not convert Diamonds.');
+      notify(err instanceof Error ? err.message : 'Could not exchange Diamonds.');
     } finally {
       setConvertBusy(false);
     }
@@ -1638,9 +1940,14 @@ function App() {
     e.preventDefault();
     const user = auth.currentUser;
     if (!user) { notify('Please sign in first.'); return; }
+    if (!withdrawEnabled) {
+      notify('Withdrawals are currently paused by Super Admin.');
+      return;
+    }
     const diamonds = Math.floor(Number(withdrawDiamondsInput || 0));
-    if (!Number.isFinite(diamonds) || diamonds < 10000) {
-      notify('Minimum withdrawal is 10,000 Diamonds (Rs. 1,000).');
+    const minPkr = Math.floor(minWithdrawDiamonds / Math.max(1, withdrawDiamondsPerPkr));
+    if (!Number.isSafeInteger(diamonds) || diamonds < minWithdrawDiamonds) {
+      notify(`Minimum withdrawal is ${minWithdrawDiamonds.toLocaleString()} Diamonds (Rs. ${minPkr.toLocaleString()}).`);
       return;
     }
     if (diamonds > sharedDiamondBalance) {
@@ -1658,6 +1965,7 @@ function App() {
     setWithdrawBusy(true);
     try {
       const firebaseToken = await user.getIdToken();
+      const idempotencyKey = `wd_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
       const res = await api.post('/api/wallet/withdraw', {
         firebaseToken,
         diamonds,
@@ -1665,9 +1973,11 @@ function App() {
         accountTitle: withdrawAccountTitle.trim(),
         accountNumber: withdrawAccountNumber.trim(),
         bankName: withdrawMethod === 'Bank Transfer' ? withdrawBankName.trim() : '',
+        idempotencyKey,
       });
       setSharedDiamondBalance(Number(res.data?.earningDiamonds ?? Math.max(0, sharedDiamondBalance - diamonds)));
-      notify(`Withdrawal request submitted for Rs. ${Math.floor(diamonds / 10).toLocaleString()} via ${withdrawMethod}!`);
+      const pkrOut = Number(res.data?.pkrAmount ?? Math.floor(diamonds / Math.max(1, withdrawDiamondsPerPkr)));
+      notify(`Withdrawal request submitted for Rs. ${pkrOut.toLocaleString()} via ${withdrawMethod} (pending Admin review)!`);
       setWithdrawAccountNumber('');
       void refreshWallet();
     } catch (err) {
@@ -1677,19 +1987,43 @@ function App() {
     }
   };
 
+  const handleCancelWithdrawal = async (requestId: string) => {
+    const user = auth.currentUser;
+    if (!user || cancelWithdrawBusyId) return;
+    setCancelWithdrawBusyId(requestId);
+    try {
+      const firebaseToken = await user.getIdToken();
+      const res = await api.post('/api/wallet/withdraw/cancel', { firebaseToken, requestId });
+      if (typeof res.data?.earningDiamonds === 'number') {
+        setSharedDiamondBalance(res.data.earningDiamonds);
+      }
+      notify('Withdrawal request cancelled and Diamonds restored to your Earning Wallet.');
+      void refreshWallet();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Could not cancel withdrawal request.');
+    } finally {
+      setCancelWithdrawBusyId(null);
+    }
+  };
+
   const renderWalletScreen = () => {
-    const canWithdraw = sharedDiamondBalance >= 10000;
-    const withdrawProgressPct = Math.min(100, Math.floor((sharedDiamondBalance / 10000) * 100));
-    const estimatedPkr = Math.floor(sharedDiamondBalance / 10);
+    const safeRate = Math.max(1, withdrawDiamondsPerPkr);
+    const minPkr = Math.floor(minWithdrawDiamonds / safeRate);
+    const canWithdraw = withdrawEnabled && sharedDiamondBalance >= minWithdrawDiamonds;
+    const withdrawProgressPct = Math.min(100, Math.floor((sharedDiamondBalance / Math.max(1, minWithdrawDiamonds)) * 100));
+    const estimatedPkr = Math.floor(sharedDiamondBalance / safeRate);
     const requestedWithdrawDiamonds = Math.max(0, Math.floor(Number(withdrawDiamondsInput || 0)));
-    const requestedWithdrawPkr = Math.floor(requestedWithdrawDiamonds / 10);
+    const requestedWithdrawPkr = Math.floor(requestedWithdrawDiamonds / safeRate);
+    const convertAmountPreview = Math.max(0, Math.floor(Number(convertDiamondsInput || 0)));
+    const giftingHistoryList = giftingTransactions.length ? giftingTransactions : walletTransactions.filter((t) => Number(t.coinDelta || 0) !== 0);
+    const earningHistoryList = earningTransactions.length ? earningTransactions : walletTransactions.filter((t) => Number(t.diamondDelta || 0) !== 0);
     return (
       <div className="wallet-screen">
         <div className="wallet-heading">
           <div>
             <span className="eyebrow">PARDAIS PARTY ACCOUNT</span>
             <h1><Wallet/> My Wallet</h1>
-            <p>Gifting Coins · Host Diamonds (60/40) · PKR Withdrawals</p>
+            <p>Gifting Coins · Earning Diamonds (60/40) · PKR Withdrawals</p>
           </div>
           <button
             type="button"
@@ -1709,38 +2043,42 @@ function App() {
           <>
             <section className="wallet-balance-card gift-wallet-card">
               <div className="wallet-brand-emblem"><PardaisPMark/></div>
-              <span>AVAILABLE GIFT COINS</span>
+              <span>GIFTING WALLET · AVAILABLE COINS</span>
               <strong><Coins/> {sharedCoinBalance.toLocaleString()}</strong>
-              <small>Use Coins to send animated gifts in Party Rooms & Live · Rate: 100,000 Coins = Rs. 10,000</small>
+              <small>Spend Coins on animated gifts in Party Rooms & Live · Strictly separate from Earning Diamonds</small>
               <div className="wallet-balance-actions">
                 <button onClick={()=>document.getElementById('wallet-packages')?.scrollIntoView({behavior:'smooth'})}><Plus/> Buy Coins</button>
-                <button onClick={()=>setWalletHistoryOpen(v=>!v)}><Clock/> {walletHistoryOpen ? 'Hide History' : `History (${walletTransactions.length})`}</button>
+                <button onClick={()=>setWalletHistoryOpen(v=>!v)}><Clock/> {walletHistoryOpen ? 'Hide History' : `Gifting History (${giftingHistoryList.length})`}</button>
               </div>
             </section>
 
             {walletHistoryOpen && (
               <section className="wallet-section pp-wallet-ledger">
                 <div className="wallet-section-title">
-                  <div><h2>Recent Wallet Activity</h2><p>Live server ledger synced with Firestore</p></div>
+                  <div><h2>Gifting Wallet History</h2><p>Coin recharges, Diamond exchanges, and gifts sent</p></div>
                   <Clock/>
                 </div>
-                {walletTransactions.length ? (
+                {giftingHistoryList.length ? (
                   <div className="pp-ledger-list">
-                    {walletTransactions.slice(0, 15).map((tx: any) => (
+                    {giftingHistoryList.slice(0, 25).map((tx: any) => (
                       <article key={tx.id} className="pp-ledger-row">
                         <div>
-                          <b>{tx.note || tx.type || 'Wallet transaction'}</b>
-                          <small>{tx.createdAt ? new Date(tx.createdAt).toLocaleString() : 'Recent'}</small>
+                          <b>{tx.description || tx.note || tx.type || 'Gifting transaction'}</b>
+                          <small>
+                            {tx.createdAt ? new Date(tx.createdAt).toLocaleString() : 'Recent'}
+                            {typeof tx.previousBalance === 'number' && typeof tx.newBalance === 'number'
+                              ? ` · Bal: ${tx.previousBalance.toLocaleString()} → ${tx.newBalance.toLocaleString()}`
+                              : ''}
+                          </small>
                         </div>
-                        <strong className={Number(tx.coinDelta || 0) >= 0 && Number(tx.diamondDelta || 0) >= 0 ? 'is-plus' : 'is-minus'}>
-                          {tx.coinDelta ? `${tx.coinDelta > 0 ? '+' : ''}${Number(tx.coinDelta).toLocaleString()} Coins` : ''}
-                          {tx.diamondDelta ? `${tx.coinDelta ? ' · ' : ''}${tx.diamondDelta > 0 ? '+' : ''}${Number(tx.diamondDelta).toLocaleString()} 💎` : ''}
+                        <strong className={Number(tx.coinDelta || 0) >= 0 ? 'is-plus' : 'is-minus'}>
+                          {Number(tx.coinDelta || 0) > 0 ? '+' : ''}{Number(tx.coinDelta || 0).toLocaleString()} Coins
                         </strong>
                       </article>
                     ))}
                   </div>
                 ) : (
-                  <p className="pp-ledger-empty">No wallet transactions yet. Claim your Daily Check-in Coins or send a gift!</p>
+                  <p className="pp-ledger-empty">No Gifting Wallet transactions yet.</p>
                 )}
               </section>
             )}
@@ -1807,82 +2145,152 @@ function App() {
           <>
             <section className="wallet-balance-card earning-wallet-card">
               <div className="wallet-brand-emblem"><PardaisPMark/></div>
-              <span>AVAILABLE EARNING DIAMONDS</span>
+              <span>EARNING WALLET · AVAILABLE DIAMONDS</span>
               <strong><Diamond/> {sharedDiamondBalance.toLocaleString()}</strong>
-              <small>Cash Value: Rs. {estimatedPkr.toLocaleString()} · Rate: 10,000 Diamonds = Rs. 1,000 (100,000 = Rs. 10,000)</small>
+              <small>Cash Value: Rs. {estimatedPkr.toLocaleString()} · Withdrawal Rate: {safeRate.toLocaleString()} Diamonds = Rs. 1</small>
               <div className="wallet-balance-actions">
                 <button onClick={()=>document.getElementById('wallet-withdraw-box')?.scrollIntoView({behavior:'smooth'})}><ArrowDownToLine/> Withdraw</button>
-                <button onClick={()=>setWalletHistoryOpen(v=>!v)}><Clock/> {walletHistoryOpen ? 'Hide History' : 'Earnings History'}</button>
+                <button onClick={()=>setWalletHistoryOpen(v=>!v)}><Clock/> {walletHistoryOpen ? 'Hide History' : `Earning History (${earningHistoryList.length})`}</button>
               </div>
             </section>
 
+            {walletHistoryOpen && (
+              <section className="wallet-section pp-wallet-ledger">
+                <div className="wallet-section-title">
+                  <div><h2>Earning Wallet History</h2><p>60% gift earnings, Diamond exchanges, withdrawals & refunds</p></div>
+                  <Clock/>
+                </div>
+                {earningHistoryList.length ? (
+                  <div className="pp-ledger-list">
+                    {earningHistoryList.slice(0, 25).map((tx: any) => (
+                      <article key={tx.id} className="pp-ledger-row">
+                        <div>
+                          <b>{tx.description || tx.note || tx.type || 'Earning transaction'}</b>
+                          <small>
+                            {tx.createdAt ? new Date(tx.createdAt).toLocaleString() : 'Recent'}
+                            {typeof tx.previousBalance === 'number' && typeof tx.newBalance === 'number'
+                              ? ` · Bal: ${tx.previousBalance.toLocaleString()} → ${tx.newBalance.toLocaleString()}`
+                              : ''}
+                          </small>
+                        </div>
+                        <strong className={Number(tx.diamondDelta || 0) >= 0 ? 'is-plus' : 'is-minus'}>
+                          {Number(tx.diamondDelta || 0) > 0 ? '+' : ''}{Number(tx.diamondDelta || 0).toLocaleString()} 💎
+                        </strong>
+                      </article>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="pp-ledger-empty">No Earning Wallet transactions yet.</p>
+                )}
+              </section>
+            )}
+
+            {walletNotifications.length > 0 && (
+              <section className="wallet-section pp-wallet-notifs">
+                <div className="wallet-section-title">
+                  <div><h2>Wallet Notifications</h2><p>Latest payout & withdrawal status updates</p></div>
+                  <ShieldCheck/>
+                </div>
+                <div className="pp-ledger-list">
+                  {walletNotifications.slice(0, 4).map((n: any) => (
+                    <article key={n.id} className="pp-ledger-row">
+                      <div>
+                        <b>{n.title}</b>
+                        <small>{n.message}</small>
+                      </div>
+                    </article>
+                  ))}
+                </div>
+              </section>
+            )}
+
             <section className="wallet-section">
               <div className="wallet-section-title">
-                <div><h2>Host Earning Split</h2><p>Automatic real-time split on every gift</p></div>
+                <div><h2>Host Earning Split</h2><p>Automatic server-side split on every gift</p></div>
                 <Crown/>
               </div>
               <div className="wallet-split-bars">
-                <div><span>Host Earning Share <b>60%</b></span><i><em style={{width:'60%'}}/></i></div>
-                <div><span>App Platform Share <b>40%</b></span><i><em style={{width:'40%'}}/></i></div>
+                <div><span>Recipient Earning Share <b>60%</b></span><i><em style={{width:'60%'}}/></i></div>
+                <div><span>App Platform Commission <b>40%</b></span><i><em style={{width:'40%'}}/></i></div>
               </div>
               <div className="wallet-conversion">
                 <div><small>Viewer sends</small><b>100,000 Coins</b></div>
                 <span>→</span>
-                <div><small>Host receives (60%)</small><b>60,000 Diamonds</b></div>
+                <div><small>Recipient earns (60%)</small><b>60,000 Diamonds</b></div>
               </div>
               <div className="wallet-rate-note">
-                Payout Rate: <b>10,000 Diamonds = Rs. 1,000</b> · <b>100,000 Diamonds = Rs. 10,000</b>
+                Exchange Rate: <b>1 Diamond = 1 Coin</b> · Withdrawal Rate: <b>{safeRate.toLocaleString()} Diamonds = Rs. 1</b> (Min {minWithdrawDiamonds.toLocaleString()} 💎 = Rs. {minPkr.toLocaleString()})
               </div>
             </section>
 
             <section className="wallet-section pp-convert-section">
               <div className="wallet-section-title">
-                <div><h2>Convert Diamonds → Gifting Coins</h2><p>Move earnings into your Gifting Wallet instantly</p></div>
+                <div><h2>Exchange Diamonds → Gifting Coins</h2><p>Fixed 1 Diamond = 1 Coin · Does not increase user Level</p></div>
                 <ArrowLeftRight/>
               </div>
               <form className="pp-wallet-inline-form" onSubmit={handleConvertDiamonds}>
                 <label>
-                  <span>Diamonds to convert (Min 100 · 1 Diamond = 1 Coin)</span>
+                  <span>Diamonds to exchange (Min 100 · Fixed 1:1 Rate)</span>
                   <input
                     type="number"
                     min={100}
                     max={Math.max(100, sharedDiamondBalance)}
                     step={100}
                     value={convertDiamondsInput}
-                    onChange={(e)=>setConvertDiamondsInput(e.target.value)}
+                    onChange={(e)=>{ setConvertDiamondsInput(e.target.value); setConvertConfirmOpen(false); }}
                     placeholder="1000"
                   />
                 </label>
                 <div className="pp-quick-chips">
                   {[500, 1000, 5000, 10000].map(v=>(
-                    <button type="button" key={v} onClick={()=>setConvertDiamondsInput(String(v))}>{v.toLocaleString()}</button>
+                    <button type="button" key={v} onClick={()=>{ setConvertDiamondsInput(String(v)); setConvertConfirmOpen(false); }}>{v.toLocaleString()}</button>
                   ))}
                 </div>
-                <button
-                  type="submit"
-                  className="wallet-primary-action"
-                  disabled={convertBusy || sharedDiamondBalance < 100}
-                >
-                  <ArrowLeftRight/> {convertBusy ? 'Converting…' : `Convert to ${Math.max(0, Math.floor(Number(convertDiamondsInput || 0))).toLocaleString()} Coins`}
-                </button>
+                {convertConfirmOpen && convertAmountPreview >= 100 && convertAmountPreview <= sharedDiamondBalance && (
+                  <div className="pp-exchange-confirm-box">
+                    <b>Confirm Diamond-to-Coin Exchange</b>
+                    <div><span>Exchange Amount</span><strong>{convertAmountPreview.toLocaleString()} 💎 → {convertAmountPreview.toLocaleString()} Coins</strong></div>
+                    <div><span>Earning Wallet (After)</span><b>{sharedDiamondBalance.toLocaleString()} → {(sharedDiamondBalance - convertAmountPreview).toLocaleString()} 💎</b></div>
+                    <div><span>Gifting Wallet (After)</span><b>{sharedCoinBalance.toLocaleString()} → {(sharedCoinBalance + convertAmountPreview).toLocaleString()} Coins</b></div>
+                    <small>Exchanging Diamonds into Coins is instant and does not affect your Level progression.</small>
+                    <div className="pp-exchange-confirm-actions">
+                      <button type="button" className="pp-cancel-chip" onClick={()=>setConvertConfirmOpen(false)} disabled={convertBusy}>Cancel</button>
+                      <button type="submit" className="wallet-primary-action" disabled={convertBusy}>
+                        <ArrowLeftRight/> {convertBusy ? 'Exchanging…' : 'Confirm Exchange'}
+                      </button>
+                    </div>
+                  </div>
+                )}
+                {!convertConfirmOpen && (
+                  <button
+                    type="submit"
+                    className="wallet-primary-action"
+                    disabled={convertBusy || sharedDiamondBalance < 100 || convertAmountPreview < 100 || convertAmountPreview > sharedDiamondBalance}
+                  >
+                    <ArrowLeftRight/> Review Exchange ({convertAmountPreview.toLocaleString()} 💎 → {convertAmountPreview.toLocaleString()} Coins)
+                  </button>
+                )}
               </form>
             </section>
 
             <section className="wallet-section wallet-withdraw-section" id="wallet-withdraw-box">
               <div className="wallet-section-title">
-                <div><h2>Withdraw Earnings</h2><p>Minimum withdrawal: 10,000 Diamonds (Rs. 1,000)</p></div>
+                <div><h2>Withdraw Earnings</h2><p>Min: {minWithdrawDiamonds.toLocaleString()} Diamonds (Rs. {minPkr.toLocaleString()}) · Admin-reviewed payouts</p></div>
                 <ArrowDownToLine/>
               </div>
+              {!withdrawEnabled && (
+                <div className="wallet-rate-note">Withdrawals are temporarily paused by Super Admin. Please check back soon.</div>
+              )}
               <div className="wallet-withdraw-progress">
                 <div>
-                  <span>{sharedDiamondBalance.toLocaleString()} / 10,000 Diamonds</span>
+                  <span>{sharedDiamondBalance.toLocaleString()} / {minWithdrawDiamonds.toLocaleString()} Diamonds</span>
                   <b>{withdrawProgressPct}%</b>
                 </div>
                 <i><em style={{width: withdrawProgressPct + '%'}}/></i>
                 <small>
                   {canWithdraw
-                    ? `Withdrawal unlocked! Available cash value: Rs. ${estimatedPkr.toLocaleString()}`
-                    : `${Math.max(0, 10000 - sharedDiamondBalance).toLocaleString()} more Diamonds needed to unlock Rs. 1,000 withdrawal`}
+                    ? `Withdrawal unlocked! Available cash value: Rs. ${estimatedPkr.toLocaleString()} (${safeRate} Diamonds = Rs. 1)`
+                    : `${Math.max(0, minWithdrawDiamonds - sharedDiamondBalance).toLocaleString()} more Diamonds needed to unlock Rs. ${minPkr.toLocaleString()} withdrawal`}
                 </small>
               </div>
 
@@ -1896,16 +2304,16 @@ function App() {
 
               <form className="pp-withdraw-form" onSubmit={handleWithdrawSubmit}>
                 <label>
-                  <span>Diamonds to withdraw (Min 10,000 = Rs. 1,000)</span>
+                  <span>Diamonds to withdraw (Min {minWithdrawDiamonds.toLocaleString()} = Rs. {minPkr.toLocaleString()})</span>
                   <input
                     type="number"
-                    min={10000}
-                    step={1000}
+                    min={minWithdrawDiamonds}
+                    step={100}
                     value={withdrawDiamondsInput}
                     onChange={(e)=>setWithdrawDiamondsInput(e.target.value)}
-                    placeholder="10000"
+                    placeholder={String(minWithdrawDiamonds)}
                   />
-                  <small>You will receive: <b>Rs. {requestedWithdrawPkr.toLocaleString()}</b></small>
+                  <small>Estimated payout: <b>Rs. {requestedWithdrawPkr.toLocaleString()}</b> (Rate: {safeRate} Diamonds = Rs. 1 · Verified by Admin)</small>
                 </label>
                 <label>
                   <span>Account Holder Full Name</span>
@@ -1944,7 +2352,7 @@ function App() {
                   {canWithdraw ? (
                     <><ArrowDownToLine/> {withdrawBusy ? 'Submitting…' : `Request Rs. ${requestedWithdrawPkr.toLocaleString()} via ${withdrawMethod}`}</>
                   ) : (
-                    <><Lock/> Unlock at 10,000 Diamonds (Rs. 1,000)</>
+                    <><Lock/> {!withdrawEnabled ? 'Withdrawals Paused' : `Unlock at ${minWithdrawDiamonds.toLocaleString()} Diamonds (Rs. ${minPkr.toLocaleString()})`}</>
                   )}
                 </button>
               </form>
@@ -1965,14 +2373,28 @@ function App() {
                 <div className="pp-withdraw-history">
                   <h3>Your Withdrawal Requests</h3>
                   {withdrawRequests.map((req: any) => (
-                    <article key={req.id} className="pp-ledger-row">
+                    <article key={req.id} className="pp-ledger-row pp-wd-item">
                       <div>
                         <b>Rs. {Number(req.pkrAmount || 0).toLocaleString()} · {req.method}</b>
                         <small>{req.accountNumber} · {Number(req.diamonds || 0).toLocaleString()} Diamonds</small>
+                        {req.reason && <small className="pp-wd-note">Note: {req.reason}</small>}
+                        {req.paymentReference && <small className="pp-wd-ref">Payment Ref: {req.paymentReference}</small>}
                       </div>
-                      <span className={`pp-kyc-status-pill is-${req.status || 'pending'}`}>
-                        {String(req.status || 'pending').toUpperCase()}
-                      </span>
+                      <div className="pp-wd-status-col">
+                        <span className={`pp-kyc-status-pill is-${req.status || 'pending'}`}>
+                          {String(req.status || 'pending').replace(/_/g, ' ').toUpperCase()}
+                        </span>
+                        {req.status === 'pending' && (
+                          <button
+                            type="button"
+                            className="pp-wd-cancel-btn"
+                            disabled={cancelWithdrawBusyId === req.id}
+                            onClick={() => void handleCancelWithdrawal(req.id)}
+                          >
+                            {cancelWithdrawBusyId === req.id ? 'Cancelling…' : 'Cancel'}
+                          </button>
+                        )}
+                      </div>
                     </article>
                   ))}
                 </div>
@@ -2033,32 +2455,47 @@ function App() {
   );
 
   const renderVipFrameGallery = () => <div className="level-badge-overlay vip-gallery-overlay" onClick={()=>setVipGalleryOpen(false)}><section className="level-badge-modal vip-gallery-modal" onClick={e=>e.stopPropagation()}>    <header><div><span className="eyebrow">PARDAIS PARTY EXCLUSIVE</span><h2><Crown/> VIP & Super VIP Frames</h2><p>Animated breathing profile frames · Select any unlocked design</p></div><button onClick={()=>setVipGalleryOpen(false)} aria-label="Close VIP frames"><X/></button></header>
-    <div className="vip-gallery-preview"><div className="vip-avatar-stage"><VipFrameArt tone={(VIP_FRAMES.find(f=>f.id===selectedVipFrame)||VIP_FRAMES[0]).tone} large/><span className="vip-avatar-photo">P</span></div><div><b>{VIP_FRAMES.find(f=>f.id===selectedVipFrame)?.name}</b><small>VIP {selectedVipFrame} · Unlock at Level {selectedVipFrame*6}</small><strong>{selectedVipFrame*6<=26?'UNLOCKED':'LOCKED'}</strong></div></div>
-    <h3 className="level-gallery-subtitle">16 VIP Frames · Every 6 Levels</h3><div className="vip-frame-grid">{VIP_FRAMES.map(frame=>{const unlocked=frame.unlock<=26;return <button key={frame.id} className={'vip-frame-card '+frame.tone+(selectedVipFrame===frame.id?' selected':'')+(unlocked?' unlocked':' locked')} onClick={()=>{if(unlocked)setSelectedVipFrame(frame.id);}}><VipFrameArt tone={frame.tone}/><b>VIP {String(frame.id).padStart(2,'0')}</b><strong>{frame.name}</strong><small>Level {frame.unlock}</small><em>{unlocked?'UNLOCKED':'LOCKED'}</em></button>;})}</div>
-    <h3 className="level-gallery-subtitle super-vip-heading">8 Super VIP · Extraordinary Collection</h3><div className="vip-frame-grid super-vip-grid">{SUPER_VIP_FRAMES.map(frame=><div key={frame.id} className={'vip-frame-card '+frame.tone+' locked'}><VipFrameArt tone={frame.tone}/><b>SUPER VIP {String(frame.id).padStart(2,'0')}</b><strong>{frame.name}</strong><small>Unlock criteria to be configured</small><em>LOCKED</em></div>)}</div>
-    <p className="level-badge-note">Preview Level 26: VIP 1–4 unlocked. Super VIP unlock rules are not set yet. Entrance animations remain separate.</p>
+    <div className="vip-gallery-preview"><div className="vip-avatar-stage"><VipFrameArt tone={(VIP_FRAMES.find(f=>f.id===selectedVipFrame)||VIP_FRAMES[0]).tone} large/><span className="vip-avatar-photo" style={profilePhoto?{backgroundImage:'url('+profilePhoto+')',backgroundSize:'cover',backgroundPosition:'center',fontSize:0}:undefined}>{profilePhoto?'':(profileName||'P').slice(0,1).toUpperCase()}</span></div><div><b>{VIP_FRAMES.find(f=>f.id===selectedVipFrame)?.name}</b><small>VIP {selectedVipFrame} · Unlock at Level {selectedVipFrame*6}</small><strong>{selectedVipFrame*6<=myLevel?'UNLOCKED':'LOCKED'}</strong></div></div>
+    <h3 className="level-gallery-subtitle">16 VIP Frames · Every 6 Levels</h3><div className="vip-frame-grid">{VIP_FRAMES.map(frame=>{const unlocked=frame.unlock<=myLevel;return <button key={frame.id} className={'vip-frame-card '+frame.tone+(selectedVipFrame===frame.id?' selected':'')+(unlocked?' unlocked':' locked')} onClick={()=>{if(unlocked)setSelectedVipFrame(frame.id);}}><VipFrameArt tone={frame.tone}/><b>VIP {String(frame.id).padStart(2,'0')}</b><strong>{frame.name}</strong><small>Level {frame.unlock}</small><em>{unlocked?'UNLOCKED':'LOCKED'}</em></button>;})}</div>
+    <h3 className="level-gallery-subtitle super-vip-heading">8 Super VIP · Extraordinary Collection</h3><div className="vip-frame-grid super-vip-grid">{SUPER_VIP_FRAMES.map(frame=><div key={frame.id} className={'vip-frame-card '+frame.tone+' locked'}><VipFrameArt tone={frame.tone}/><b>SUPER VIP {String(frame.id).padStart(2,'0')}</b><strong>{frame.name}</strong><small>Managed by Super Admin</small><em>LOCKED</em></div>)}</div>
+    <p className="level-badge-note">Your current Level is {myLevel}. Advance levels by sending qualifying gifts in Live Streams and Party Rooms.</p>
   </section></div>;
 
-  const renderLevelBadgeGallery = () => <div className="level-badge-overlay" onClick={()=>setLevelBadgesOpen(false)}>
-    <section className="level-badge-modal" onClick={e=>e.stopPropagation()}>
-      <header><div><span className="eyebrow">PARDAIS PARTY LEVEL SYSTEM</span><h2><Medal/> Level Badges & Coin Chart</h2><p>Har 10 levels par exclusive badge · Pehle 50 levels affordable, phir har level progressively mehnga</p></div><button onClick={()=>setLevelBadgesOpen(false)} aria-label="Close level badges"><X/></button></header>
-      <div className="level-economy-summary"><span><small>Coin selling rate</small><b>100,000 Coins = Rs. 3,000</b></span><span><small>100-level target</small><b>333,333,333 Coins</b></span><span><small>Total value</small><b>Rs. 1 Crore</b></span></div>
-      <h3 className="level-gallery-subtitle">All 100 Individual Level Badges</h3>
-      <div className="level-badge-grid">{Array.from({length:101},(_,level)=><button type="button" className={"level-badge-card "+getLevelTier(level).tone+(selectedLevel===level?" selected-level-badge":"")} key={level} onClick={()=>setSelectedLevel(level)}><LevelBadge level={level}/><strong>{getLevelTier(level).tier}</strong><small>{getLevelTier(level).label}</small><em>Level {level}</em></button>)}</div>
-      <div className="selected-level-detail"><div className="selected-level-art"><LevelBadge level={selectedLevel} large/></div><div className="selected-level-copy"><span className="eyebrow">SELECTED LEVEL BADGE</span><h3>Level {selectedLevel} · {getLevelTier(selectedLevel).tier}</h3>{selectedLevel<100?<><p>Next level: Level {selectedLevel+1}</p><strong>{LEVEL_COIN_ROWS[selectedLevel].coins.toLocaleString("en-PK")} Coins required</strong><small>Rs. {(LEVEL_COIN_ROWS[selectedLevel].coins*0.03).toLocaleString("en-PK",{maximumFractionDigits:2})} at current coin rate</small></>:<><p>Maximum level reached</p><strong>Level 100 badge unlocked</strong></>}</div></div>
-      <h3 className="level-gallery-subtitle">Complete Level & Coin Progress Chart</h3>
-      <div className="level-coin-table"><div className="level-coin-row level-coin-head"><b>Badge / Level</b><b>Coins needed</b><b>Cumulative</b><b>PKR total</b></div>{LEVEL_COIN_ROWS.map(row=><button type="button" className={"level-coin-row "+(row.level===selectedLevel?"selected-coin-level":"")} key={row.level} onClick={()=>setSelectedLevel(row.level)}><span className="level-table-badge"><LevelBadge level={row.level}/><b>{row.level}</b></span><span>{row.coins.toLocaleString("en-PK")}</span><span>{row.totalCoins.toLocaleString("en-PK")}</span><strong>Rs. {row.value.toLocaleString("en-PK")}</strong></button>)}</div>
-      <p className="level-badge-note">Coin rate: 100,000 Coins = Rs. 3,000. Levels 1–20 total Rs. 1 lakh; Levels 21–50 add Rs. 19 lakh (cumulative Rs. 20 lakh); Levels 51–60 add Rs. 10 lakh; Levels 61–70 add Rs. 15 lakh; Levels 71–80 add Rs. 17 lakh; Levels 81–90 add Rs. 18 lakh; Levels 91–100 add Rs. 20 lakh. Total target is approximately Rs. 1 crore across 100 levels. Each level has its own increasing coin requirement.</p>
-    </section>
-  </div>;
+  const renderLevelBadgeGallery = () => {
+    const activeRows = levelTable.length >= 100 ? levelTable : LEVEL_COIN_ROWS;
+    const maxRow = activeRows[activeRows.length - 1] || LEVEL_COIN_ROWS[99];
+    const safeSelected = Math.max(1, Math.min(100, selectedLevel || 1));
+    const nextRow = safeSelected < 100 ? activeRows[safeSelected] : null;
+    const spent = Number(myLevelProgress?.totalQualifyingCoinsSpent || 0);
+    return <div className="level-badge-overlay" onClick={()=>setLevelBadgesOpen(false)}>
+      <section className="level-badge-modal" onClick={e=>e.stopPropagation()}>
+        <header><div><span className="eyebrow">PARDAIS PARTY 100-LEVEL SYSTEM</span><h2><Medal/> Level Badges &amp; Coin Chart</h2><p>Official Economy: 100,000 Coins = PKR 10,000 · Only qualifying Live &amp; Party gift spending increases your level</p></div><button onClick={()=>setLevelBadgesOpen(false)} aria-label="Close level badges"><X/></button></header>
+        <div className="level-economy-summary"><span><small>Official Rate</small><b>100,000 Coins = Rs. 10,000</b></span><span><small>Your Qualifying Spend</small><b>{spent.toLocaleString("en-PK")} Coins</b></span><span><small>Level 100 Target</small><b>Rs. {Number(maxRow.pkrValue || Math.round(maxRow.totalCoins / 10)).toLocaleString("en-PK")}</b></span></div>
+        <h3 className="level-gallery-subtitle">All 100 Individual Level Badges</h3>
+        <div className="level-badge-grid">{Array.from({length:100},(_,idx)=>{const level=idx+1; return <button type="button" className={"level-badge-card "+getLevelTier(level).tone+(safeSelected===level?" selected-level-badge":"")} key={level} onClick={()=>setSelectedLevel(level)}><LevelBadge level={level}/><strong>{getLevelTier(level).tier}</strong><small>{getLevelTier(level).label}</small><em>Level {level}</em></button>;})}</div>
+        <div className="selected-level-detail"><div className="selected-level-art"><LevelBadge level={safeSelected} large/></div><div className="selected-level-copy"><span className="eyebrow">SELECTED LEVEL BADGE</span><h3>Level {safeSelected} · {getLevelTier(safeSelected).tier}</h3>{nextRow?<><p>Next level: Level {safeSelected+1}</p><strong>{Number(nextRow.stepCoins ?? nextRow.coins ?? 0).toLocaleString("en-PK")} Coins step</strong><small>Cumulative: {Number(nextRow.totalCoins || 0).toLocaleString("en-PK")} Coins · Rs. {Number(nextRow.pkrValue ?? Math.round((nextRow.totalCoins || 0) / 10)).toLocaleString("en-PK")}</small></>:<><p>Maximum level reached</p><strong>Level 100 Mythic badge unlocked</strong></>}</div></div>
+        <h3 className="level-gallery-subtitle">Complete 100-Level &amp; Coin Chart</h3>
+        <div className="level-coin-table"><div className="level-coin-row level-coin-head"><b>Badge / Level</b><b>Step Coins</b><b>Cumulative</b><b>PKR Value</b></div>{activeRows.map((row:any)=><button type="button" className={"level-coin-row "+(row.level===safeSelected?"selected-coin-level":"")} key={row.level} onClick={()=>setSelectedLevel(row.level)}><span className="level-table-badge"><LevelBadge level={row.level}/><b>{row.level}</b></span><span>{Number(row.stepCoins ?? row.coins ?? 0).toLocaleString("en-PK")}</span><span>{Number(row.totalCoins || 0).toLocaleString("en-PK")}</span><strong>Rs. {Number(row.pkrValue ?? Math.round((row.totalCoins || 0) / 10)).toLocaleString("en-PK")}</strong></button>)}</div>
+        <p className="level-badge-note">Official rate: 100,000 Coins = PKR 10,000. Only qualifying Coins spent on Live Stream gifts and Party Room gifts advance your level. Admin credits, free wallet bonuses, and daily check-in coins do not change level progress.</p>
+      </section>
+    </div>;
+  };
 
   const renderProfileScreen = () => (
     <div className="profile-page">
       <section className="profile-hero">
-        <div className={'profile-cover '+(profileCover?'has-cover-photo':'')} style={profileCover?{backgroundImage:'linear-gradient(180deg,rgba(8,7,12,.04),rgba(8,7,12,.3)),url('+profileCover+')'}:undefined}>
-          <div className="cover-art-glow" />
+        <div className={'profile-cover '+(profileCover?'has-cover-photo':'')}>
+          {profileCover ? (
+            <img
+              className="profile-cover-img"
+              src={resolveMediaUrl(profileCover)}
+              alt="Profile cover"
+            />
+          ) : (
+            <div className="cover-art-glow" />
+          )}
           <span className="cover-label">PROFILE COVER</span>
-          <input ref={coverFileRef} className="profile-image-file-input" type="file" accept="image/*" disabled={profileImageBusy} onChange={e=>void uploadProfileImage(e,'cover')}/><button type="button" className="cover-upload" disabled={profileImageBusy} onClick={()=>{setProfileImageError('');coverFileRef.current?.click();}}><Camera/><span>{profileImageBusy&&profileImageStatus?'Uploading…':'Edit cover'}</span></button>{profileImageBusy&&profileImageStatus&&<span className="cover-upload-status">{profileImageStatus}</span>}{profileImageError&&<span className="cover-upload-error">{profileImageError}</span>}
+          <input ref={coverFileRef} className="profile-image-file-input" type="file" accept="image/*" disabled={profileImageBusy} onChange={e=>void uploadProfileImage(e,'cover')}/><button type="button" className="cover-upload" disabled={profileImageBusy} onClick={()=>{setProfileImageError('');coverFileRef.current?.click();}}><Camera/><span>{profileImageBusy&&profileImageStatus?'Saving…':'Edit cover'}</span></button>{profileImageBusy&&profileImageStatus&&<span className="cover-upload-status">{profileImageStatus}</span>}{profileImageError&&<span className="cover-upload-error">{profileImageError}</span>}
         </div>
         <div className="profile-top-actions">
           <button className="profile-round-action" onClick={() => setNotificationOpen(true)} aria-label="Notifications"><Bell /></button>
@@ -2066,7 +2503,7 @@ function App() {
         </div>
         <div className="profile-identity">
           <div className="profile-avatar-wrap">
-            <div className="profile-avatar-large" style={profilePhoto?{backgroundImage:'url('+profilePhoto+')',backgroundSize:'cover',backgroundPosition:'center',fontSize:0}:undefined}>{profilePhoto?'':'P'}</div>
+            <div className="profile-avatar-large">{profilePhoto ? <img className="profile-avatar-img" src={resolveMediaUrl(profilePhoto)} alt={profileName || 'Profile'} /> : 'P'}</div>
             <span className="profile-active-vip-frame"><VipFrameArt tone={(VIP_FRAMES.find(f=>f.id===selectedVipFrame)||VIP_FRAMES[0]).tone}/></span>
             <span className="avatar-level-frame"><Crown /></span>
             <span className="avatar-vip-tag">{myVipLabel}</span>
@@ -2078,7 +2515,7 @@ function App() {
         </div>
         <div className="profile-name-block">
           <div className="profile-name-line"><h1>{profileName}</h1>{isVerifiedTag ? <VerifiedBadge verified size="md" showLabel/> : <button type="button" className="pp-verify-now-chip" onClick={()=>{setSettingsSection('KYC Verification');setSettingsOpen(true);}}><ShieldCheck size={12}/> {kycStatus==='pending'?'KYC Pending':'Verify KYC'}</button>}<button className="profile-featured-level" onClick={()=>{setSelectedLevel(myLevel);setLevelBadgesOpen(true);}} aria-label={`Open Level ${myLevel} badge and coin chart`}><LevelBadge level={myLevel}/><span><b>Level {myLevel}</b><small>{getLevelTier(myLevel).tier} Badge</small></span></button></div>
-          <div className="profile-id-line">ID: {firebaseUser?.uid ? firebaseUser.uid.slice(0, 8).toUpperCase() : '80274619'} <button onClick={() => {const idVal = firebaseUser?.uid ? firebaseUser.uid.slice(0, 8).toUpperCase() : '80274619'; navigator.clipboard?.writeText(idVal).then(()=>notify('User ID copied: '+idVal)).catch(()=>notify('ID: '+idVal));}}><Copy /></button></div>
+          <div className="profile-id-line">Permanent ID: {myPublicId || (firebaseUser?.uid ? `PP${firebaseUser.uid.slice(0, 8).toUpperCase()}` : '—')} <button onClick={() => {const idVal = myPublicId || (firebaseUser?.uid ? `PP${firebaseUser.uid.slice(0, 8).toUpperCase()}` : ''); if (!idVal) return; navigator.clipboard?.writeText(idVal).then(()=>notify('Permanent ID copied: '+idVal)).catch(()=>notify('ID: '+idVal));}}><Copy /></button></div>
           <p className="profile-bio">{profileBio}</p>
           <div className="profile-details-line"><span><MapPin /> Lahore, Pakistan</span><span className="vip-chip"><Crown /> {myVipLabel}</span><span className="member-chip">Level {myLevel}</span></div>
           <button className="couple-link-card" onClick={() => setCoupleOpen(true)}><span className="couple-hearts"><Heart /><Heart /></span><span><b>Couple space</b><small>{couplePartner?'Coupled with '+couplePartner.name:'Find a mutual friend and send a request'}</small></span><ChevronRight /></button>
@@ -2133,6 +2570,26 @@ function App() {
         </button>
       </section>
 
+      <section className="pp-profile-pk-card">
+        <button type="button" className="pp-pk-profile-trigger" onClick={() => setPkBoostersOpen(true)}>
+          <div className="pp-pk-profile-top">
+            <span className="pp-pk-profile-icon">🥊⚡</span>
+            <div className="pp-pk-profile-copy">
+              <span className="pp-pk-profile-eyebrow">1 VS 1 PK ARENA</span>
+              <strong>My PK Boosters &amp; Win Streak</strong>
+              <small>30s 3X Lightning Gloves · Host Win &amp; Gifter Milestone rewards</small>
+            </div>
+            <span className="pp-pk-profile-cta">Open →</span>
+          </div>
+          <div className="pp-pk-profile-stats">
+            <span><Flame size={13} /> <b>{pkProfileData.stats.currentStreak}</b> Streak</span>
+            <span><Trophy size={13} /> <b>{pkProfileData.stats.highestStreak}</b> Best</span>
+            <span><Zap size={13} /> <b>{pkProfileData.hostWinBoosters}</b> Host</span>
+            <span><Gift size={13} /> <b>{pkProfileData.gifterMilestoneBoosters}</b> Gifter</span>
+          </div>
+        </button>
+      </section>
+
       <section className="profile-quick-grid">
         <button onClick={() => setAchievementVaultOpen(true)}><span className="quick-icon achievement"><Trophy /></span><b>Top Achievements</b><small>Badges, frames & entries</small></button>
         <button onClick={() => setActive('Wallet')}><span className="quick-icon wallet"><Wallet /></span><b>My Wallet</b><small>Coins & diamonds</small></button>
@@ -2143,7 +2600,20 @@ function App() {
       <section className="profile-progress-panel">
         <div className="profile-section-heading"><div><span className="eyebrow">YOUR JOURNEY</span><h2>Levels & VIP</h2></div><button onClick={() => setLevelBadgesOpen(true)}>View all <ChevronRight /></button></div>
         <div className="level-vip-row">
-          <button className="level-profile-preview" onClick={()=>{setSelectedLevel(myLevel);setLevelBadgesOpen(true);}}><LevelBadge level={myLevel}/><span><b>Level {myLevel} · {getLevelTier(myLevel).tier} tier</b><small>Tap to view badge and full coin chart</small><div className="level-progress"><i /></div><small>{myLevel < 100 ? `72% to Level ${myLevel + 1}` : 'Max Level Reached'}</small></span><ChevronRight className="muted-chevron"/></button>
+          <button className="level-profile-preview" onClick={()=>{setSelectedLevel(myLevel);setLevelBadgesOpen(true);}}>
+            <LevelBadge level={myLevel}/>
+            <span>
+              <b>Level {myLevel} · {getLevelTier(myLevel).tier} tier</b>
+              <small>Spent {Number(myLevelProgress?.totalQualifyingCoinsSpent || 0).toLocaleString()} qualifying gift Coins</small>
+              <div className="level-progress"><i style={{ width: `${Math.max(2, Math.min(100, Number(myLevelProgress?.progressPct || 0)))}%` }} /></div>
+              <small>
+                {myLevel < 100
+                  ? `${Number(myLevelProgress?.progressPct || 0)}% to Level ${myLevel + 1} · ${Number(myLevelProgress?.coinsRemainingForNext || 0).toLocaleString()} Coins remaining`
+                  : 'Max Level 100 Reached'}
+              </small>
+            </span>
+            <ChevronRight className="muted-chevron"/>
+          </button>
         </div>
         <div className="vip-badge-row">
           <div className="vip-emblem"><Crown /></div>
@@ -2199,8 +2669,8 @@ function App() {
       case 'Rooms': return renderRoomsScreen();
       case 'Store': return renderStoreScreen();
       case 'Wallet': return renderWalletScreen();
-      case 'Reels': return <ReelsScreen notify={notify} onBack={() => setActive('Home')} onVisitProfile={(p:any)=>{setSelectedPublicUser({id:p.id||p.uid,username:p.username||'',name:p.name||'Pardais Member',dp:p.dp||'P',level:p.level||1,vip:p.vipLabel||'Member'});}} />;
-      case 'Chat': return <ChatScreenComponent notify={notify} />;
+      case 'Reels': return <ReelsScreen notify={notify} onBack={() => setActive('Home')} onOpenGlobalSearch={() => setSearchOpen(true)} onVisitProfile={(p:any)=>{setSelectedPublicUser({id:p.id||p.uid,uid:p.uid||p.id,username:p.username||'',name:p.name||'Pardais Member',dp:p.dp||'P',level:p.level||1,vip:p.vipLabel||''});}} />;
+      case 'Chat': return <ChatScreenComponent notify={notify} onVisitProfile={(u)=>setSelectedPublicUser(u)} initialTarget={chatInitialTarget} onClearInitialTarget={()=>setChatInitialTarget(null)} />;
       case 'Profile': return renderProfileScreen();
       default: return renderHomeScreen();
     }
@@ -2214,10 +2684,50 @@ function App() {
       <div className="ambient ambient-two" />
       {shareProfileOpen && <div className="profile-modal-backdrop" onClick={()=>setShareProfileOpen(false)}><section className="profile-editor-modal profile-share-modal" onClick={e=>e.stopPropagation()}><header><div><span className="eyebrow">PARDAIS PARTY</span><h2><Share2/> Share Profile</h2></div><button onClick={()=>setShareProfileOpen(false)}><X/></button></header><div className="share-profile-preview"><span>{profilePhoto?<img src={profilePhoto} alt="Profile"/>:'P'}</span><div><b>{profileName}</b><small>@{profileUsername} · Pardais Party</small></div></div><div className="share-link-copy"><span>{profileShareUrl}</span><button onClick={()=>{navigator.clipboard?.writeText(profileShareUrl).then(()=>notify('Profile link copied')).catch(()=>notify('Copy not available in this browser'));}}><Copy/></button></div><button className="share-external-action" onClick={async()=>{const data={title:profileName+' on Pardais Party',text:'Connect with '+profileName+' on Pardais Party',url:profileShareUrl};try{if(navigator.share)await navigator.share(data);else{await navigator.clipboard.writeText(profileShareUrl);notify('Profile link copied — paste it into WhatsApp or any app');}}catch(e){if((e as Error).name!=='AbortError')notify('Sharing is not supported here. Copy the profile link instead.');}}}><Share2/> Share to WhatsApp, Email or any app</button><h3>Send inside Pardais Inbox</h3><div className="share-inbox-list">{[{name:'Ayesha Khan',dp:'AK'},{name:'Sana Malik',dp:'SM'},{name:'Rayan Ahmed',dp:'RA'},{name:'Hira Noor',dp:'HN'}].map(friend=><article key={friend.name}><span>{friend.dp}</span><b>{friend.name}</b><button onClick={()=>{notify('Profile share sent to '+friend.name+' in preview. Real inbox delivery needs backend integration.');setShareProfileOpen(false);}}><Send/> Send</button></article>)}</div><small className="couple-preview-note">Universal profile links and app-open routing require Android App Links / iOS Universal Links and server-side profile resolution.</small></section></div>}
       {globalRankingOpen && <div className="profile-modal-backdrop" onClick={()=>setGlobalRankingOpen(false)}><section className="profile-editor-modal global-ranking-modal" onClick={e=>e.stopPropagation()}><header><div><span className="eyebrow">PARDAIS PARTY · WORLDWIDE</span><h2><Trophy/> Global Ranking</h2></div><button onClick={()=>setGlobalRankingOpen(false)}><X/></button></header><div className="global-ranking-brand"><span className="rank-brand-mark"><PardaisPMark/></span><span>THE PARDAIS PARTY LEADERBOARD</span></div><div className="global-rank-type-tabs">{['Top Gifters','Top Hosts'].map(t=><button key={t} className={globalRankType===t?'active':''} onClick={()=>setGlobalRankType(t)}>{t==='Top Gifters'?<Gift/>:<Crown/>}{t}</button>)}</div><div className="global-rank-period-tabs">{['Daily','Weekly','Monthly','All-time'].map(p=><button key={p} className={globalRankPeriod===p?'active':''} onClick={()=>setGlobalRankPeriod(p)}>{p}</button>)}</div><p className="global-ranking-caption">{globalRankType==='Top Gifters'?'Ranked by total Coins spent on gifts':'Ranked by total Diamonds earned from gifts'} · {globalRankPeriod}</p>{globalLeadersLoading ? <div className="rm-empty-box"><b>Loading global leaderboard…</b></div> : globalLeaders.length > 0 ? (<><div className="rm-podium">{[globalLeaders[1], globalLeaders[0], globalLeaders[2]].filter(Boolean).map((u:any)=>{const slotClass = u.rank === 1 ? 'slot-1' : u.rank === 2 ? 'slot-2' : 'slot-3'; const medal = u.rank === 1 ? '👑 #1' : u.rank === 2 ? '🥈 #2' : '🥉 #3'; return <button type="button" key={u.uid} className={`rm-podium-slot ${slotClass}`} onClick={()=>{setGlobalRankingOpen(false); if(u.liveRoom){setActivePartyId(u.liveRoom.roomId);setActivePartyTitle(u.liveRoom.title);setActivePartyLayout(u.liveRoom.seats||8);setActivePartyIsHost(Boolean(auth.currentUser?.uid && u.uid === auth.currentUser.uid));setActivePartyCover('');setActivePartyHost({uid:u.uid,name:u.name,photoURL:u.photoURL||'',level:Number(u.level||1),vipLabel:u.vipLabel||''});setLiveExperience('party');}else{setSelectedPublicUser({id:u.id,uid:u.uid,username:u.username,name:u.name,dp:u.photoURL||u.avatar,level:u.level,vip:u.vipLabel});}}}><span className="rm-podium-crown">{medal}</span><div className="rm-podium-dp"><span>{u.photoURL ? <img src={u.photoURL} alt={u.name} referrerPolicy="no-referrer"/> : u.avatar}</span></div><strong>{u.name}</strong><small>{Number(u.score||0).toLocaleString()} {u.unit}</small></button>;})}</div><div className="rm-leader-rows">{globalLeaders.slice(3).map((u:any)=><button type="button" className="rm-leader-row" key={u.uid} onClick={()=>{setGlobalRankingOpen(false); if(u.liveRoom){setActivePartyId(u.liveRoom.roomId);setActivePartyTitle(u.liveRoom.title);setActivePartyLayout(u.liveRoom.seats||8);setActivePartyIsHost(Boolean(auth.currentUser?.uid && u.uid === auth.currentUser.uid));setActivePartyCover('');setActivePartyHost({uid:u.uid,name:u.name,photoURL:u.photoURL||'',level:Number(u.level||1),vipLabel:u.vipLabel||''});setLiveExperience('party');}else{setSelectedPublicUser({id:u.id,uid:u.uid,username:u.username,name:u.name,dp:u.photoURL||u.avatar,level:u.level,vip:u.vipLabel});}}}><b className="rm-leader-num">#{u.rank}</b><span className="rm-leader-dp">{u.photoURL ? <img src={u.photoURL} alt={u.name} referrerPolicy="no-referrer"/> : u.avatar}</span><span className="rm-leader-meta"><b>{u.name}{u.liveRoom && <em className="rm-live-mini-pill">LIVE</em>}</b><small>Lv.{u.level} · {u.vipLabel} · ID {u.id}</small></span><strong className="rm-leader-score">🎁 {Number(u.score||0).toLocaleString()}</strong></button>)}</div></>) : <div className="rm-empty-box"><b>No rankings yet</b><small>Gift activity in live rooms updates this leaderboard automatically.</small></div>}</section></div>}
-      {searchOpen && <div className="profile-modal-backdrop" onClick={()=>setSearchOpen(false)}><section className="profile-editor-modal people-search-modal" onClick={e=>e.stopPropagation()}><header><div><span className="eyebrow">PARDAIS PARTY</span><h2><Search/> Search people</h2></div><button onClick={()=>setSearchOpen(false)}><X/></button></header><div className="people-search-input"><Search/><input autoFocus value={userSearch} onChange={e=>setUserSearch(e.target.value)} placeholder="Name, username or user ID"/></div><div className="people-search-results">{!firebaseUser?<p>Please sign in to search members.</p>:peopleLoading?<p>Searching members…</p>:peopleResults.map(u=><article key={u.uid}><button className="people-result-main" onClick={()=>{setSelectedPublicUser({id:u.publicId||u.uid,uid:u.uid,username:u.username,name:u.displayName,level:u.level||1,vip:u.vipLabel||'',dp:u.photoURL||'',verifiedTag:Boolean(u.verifiedTag)});setSearchOpen(false);}}><span className="people-result-avatar">{u.photoURL?<img src={u.photoURL} alt=""/>:(u.displayName||'P').slice(0,1).toUpperCase()}</span><span><b style={{display:'inline-flex',alignItems:'center',gap:5}}>{u.displayName}<VerifiedBadge verified={Boolean(u.verifiedTag)} size="xs"/></b><small>@{u.username} · ID {u.publicId||u.uid.slice(0,8)}</small><em>Level {u.level||1} · {u.vipLabel||'Member'}</em></span></button><button className="people-follow-action" onClick={()=>{setSelectedPublicUser({id:u.publicId||u.uid,uid:u.uid,username:u.username,name:u.displayName,level:u.level||1,vip:u.vipLabel||'',dp:u.photoURL||'',verifiedTag:Boolean(u.verifiedTag)});setSearchOpen(false);setActive('Chat');}}>Message</button></article>)}{firebaseUser&&!peopleLoading&&!userSearch.trim()&&<p>Search by name, username or user ID.</p>}{firebaseUser&&!peopleLoading&&userSearch.trim()&&!peopleResults.length&&<p>No members found.</p>}</div><small className="couple-preview-note">Only active registered Pardais Party accounts are shown.</small></section></div>}
-      {selectedPublicUser && <div className="profile-modal-backdrop" onClick={()=>setSelectedPublicUser(null)}><section className="profile-editor-modal public-user-profile" onClick={e=>e.stopPropagation()}><header><div><span className="eyebrow">PARDAIS PARTY MEMBER</span><h2>Profile</h2></div><button onClick={()=>setSelectedPublicUser(null)}><X/></button></header><div className="public-user-hero"><span className="public-user-avatar">{typeof selectedPublicUser.dp==='string'&&/^(https?:\/\/|data:image\/|\/)/.test(selectedPublicUser.dp)?<img src={selectedPublicUser.dp} alt={selectedPublicUser.name} referrerPolicy="no-referrer" style={{width:'100%',height:'100%',objectFit:'cover',borderRadius:'50%'}}/>:(selectedPublicUser.dp||(selectedPublicUser.name||'P').slice(0,1).toUpperCase())}</span><h2 style={{display:'inline-flex',alignItems:'center',justifyContent:'center',gap:6}}>{selectedPublicUser.name}<VerifiedBadge verified={Boolean(selectedPublicUser.verifiedTag)} size="sm"/></h2><small>@{selectedPublicUser.username} · ID {selectedPublicUser.id}</small><div><b>Level {selectedPublicUser.level}</b><b>{selectedPublicUser.vip}</b></div><div className="public-user-actions"><button onClick={async()=>{if(selectedPublicUser.uid&&auth.currentUser){try{const firebaseToken=await auth.currentUser.getIdToken();const res=await api.post('/api/party/room/follow',{firebaseToken,ownerUid:selectedPublicUser.uid});const isNow=Boolean(res.data?.following);setFollowingUsers(v=>isNow?[...new Set([...v,selectedPublicUser.username])]:v.filter(x=>x!==selectedPublicUser.username));notify(isNow?'Following '+selectedPublicUser.name:'Unfollowed '+selectedPublicUser.name);return;}catch(err){notify(err instanceof Error?err.message:'Could not update follow status');return;}}setFollowingUsers(v=>v.includes(selectedPublicUser.username)?v.filter(x=>x!==selectedPublicUser.username):[...v,selectedPublicUser.username]);notify('Follow status updated');}}>{followingUsers.includes(selectedPublicUser.username)?'Following':'Follow'}</button><button onClick={()=>{setActive('Chat');setSelectedPublicUser(null);notify('Opened Chat inbox for '+selectedPublicUser.name);}}><MessageCircle/> Message</button><button onClick={()=>{setShareProfileOpen(true);setSelectedPublicUser(null);}}><Share2/> Share</button></div></div><div className="public-user-moderation"><button onClick={async()=>{if(selectedPublicUser.uid&&auth.currentUser){try{const firebaseToken=await auth.currentUser.getIdToken();await api.post('/api/party/room/report',{firebaseToken,targetUid:selectedPublicUser.uid,reason:'Reported from member profile'});notify('Report submitted for '+selectedPublicUser.name);setSelectedPublicUser(null);return;}catch(err){notify(err instanceof Error?err.message:'Could not submit report');return;}}setReportedUsers(v=>[...v,selectedPublicUser.username]);setSelectedPublicUser(null);notify('Report submitted');}}><Flag/> Report User</button></div></section></div>}
+      <GlobalSearchModal
+        open={searchOpen}
+        onClose={() => setSearchOpen(false)}
+        refreshSignal={directoryRefreshSignal}
+        onVisitProfile={(member) => {
+          setSelectedPublicUser(member);
+        }}
+        onMessageMember={(member) => {
+          setSearchOpen(false);
+          setChatInitialTarget({
+            uid: member.uid,
+            displayName: member.displayName,
+            username: member.username,
+            photoURL: member.photoURL,
+            publicId: member.publicId,
+            level: member.level,
+            vipLabel: member.vipLabel,
+            verifiedTag: member.verifiedTag,
+            relationship: member.relationship,
+            chatStatus: member.chatStatus,
+            requestId: member.requestId,
+          });
+          setActive('Chat');
+        }}
+        notify={notify}
+      />
+      <PublicProfileModal
+        user={selectedPublicUser}
+        onClose={() => setSelectedPublicUser(null)}
+        onOpenChat={(target) => {
+          setSelectedPublicUser(null);
+          setSearchOpen(false);
+          setChatInitialTarget(target);
+          setActive('Chat');
+        }}
+        onShare={() => {
+          setShareProfileOpen(true);
+          setSelectedPublicUser(null);
+        }}
+        onFollowChanged={() => setDirectoryRefreshSignal((n) => n + 1)}
+        notify={notify}
+      />
       {notificationOpen && <div className="profile-modal-backdrop" onClick={()=>setNotificationOpen(false)}><section className="profile-editor-modal notifications-modal" onClick={e=>e.stopPropagation()}><header><div><span className="eyebrow">ACTIVITY CENTRE</span><h2><Bell/> Notifications</h2></div><button onClick={()=>setNotificationOpen(false)}><X/></button></header><div className="notification-toolbar"><span>{notifications.filter(n=>!n.read).length} unread</span><button onClick={markAllRead}><CheckCheck/> Mark all read</button></div><div className="notification-list">{notifications.map(n=><article key={n.id} className={n.read?'read':''} onClick={()=>setNotifications(v=>v.map(x=>x.id===n.id?{...x,read:true}:x))}><span className="notification-kind">{n.type==='Official'?<ShieldCheck/>:n.type==='Coin Load'?<Coins/>:n.type==='Gift Received'?<Gift/>:n.type==='Video Like'?<Heart/>:n.type==='Video Comment'?<MessageCircle/>:n.type==='Live On'?<Radio/>:<UserRound/>}</span><div><b>{n.title}</b><p>{n.body}</p><small>{new Date(n.createdAt).toLocaleString()} · Expires after 24 hours</small></div>{!n.read&&<i/>}</article>)}{!notifications.length&&<div className="video-empty-card"><Bell/><b>No notifications</b><small>New activity will appear here.</small></div>}</div><small className="couple-preview-note">Notifications expire automatically after 24 hours.</small></section></div>}
-      {settingsOpen && <div className="profile-modal-backdrop" onClick={()=>setSettingsOpen(false)}><section className="profile-editor-modal settings-center-modal" onClick={e=>e.stopPropagation()}><header><div><span className="eyebrow">PARDAIS PARTY</span><h2><Settings/> Settings & Support</h2></div><button onClick={()=>setSettingsOpen(false)}><X/></button></header><div className="settings-layout"><div className="settings-brand-header"><PardaisPMark/><div><b>Pardais Party</b><small>{publicAboutApp?.tagline || 'LIVE · CONNECT · CELEBRATE'}</small></div></div>{isSuperAdmin && <button type="button" className="pp-settings-sa-btn" onClick={()=>{setSettingsOpen(false);setSuperAdminOpen(true);}}><Crown size={15}/> Open Super Admin Console <ChevronRight size={15}/></button>}<nav>{['About App','KYC Verification','Account Information','Moderator Management','Blocked Users','Multiple Accounts','Wallet','Appearance','Support','Legal & Safety','Log out','Delete Account'].map(s=><button key={s} className={settingsSection===s?'active':''} onClick={()=>setSettingsSection(s)}>{s}</button>)}</nav><div className="settings-content">{settingsSection==='About App'&&<div className="settings-about-copy"><p>{publicAboutApp?.description || 'Welcome to Pardais Party — connect with friends, enjoy live voice party rooms, share reels, send animated gifts, and celebrate together.'}</p>{publicAboutApp?.supportEmail && <small style={{display:'block',opacity:0.75,marginBottom:8}}>Support: {publicAboutApp.supportEmail}{publicAboutApp.supportWhatsapp ? ` · WhatsApp: ${publicAboutApp.supportWhatsapp}` : ''}</small>}<PWAInstallButton onInstalledNotice={notify}/></div>}{settingsSection==='KYC Verification'&&<KycVerificationPanel notify={notify} onStatusChange={(st, v)=>{setKycStatus(st);setIsVerifiedTag(v);}}/>}{settingsSection==='Moderator Management'&&<HostModerationManager mode="moderators" notify={notify}/>}{settingsSection==='Blocked Users'&&<HostModerationManager mode="blocks" notify={notify}/>}{settingsSection==='Account Information'&&<div className="settings-info-list">{[['Display Name',profileName],['Username','@'+profileUsername],['Email',profileEmail],['User ID',firebaseUser?.uid || 'Not signed in'],['KYC Status',isVerifiedTag?'Verified ✓':kycStatus==='pending'?'Pending Admin Review (24h)':'Not verified'],['Date of Birth',profileDob||'Not added'],['Bio',profileBio],['Account Status',firebaseUser?'Active':'Signed out']].map(([k,v])=><div key={k}><small>{k}</small><b>{v}</b></div>)}<button onClick={()=>{setSettingsOpen(false);setEditProfileOpen(true);}}><Pencil/> Edit Account Information</button><button onClick={()=>setSettingsSection('KYC Verification')}><ShieldCheck/> Open KYC Verification</button></div>}{settingsSection==='Multiple Accounts'&&<div className="settings-multi-accounts-panel"><div className="settings-multi-accounts-heading"><span><Users/></span><div><b>Multiple Google Accounts</b><small>Up to 5 accounts on this device</small></div></div><div className="settings-current-account"><small>Currently signed in</small><b>{firebaseUser?.email||'Not signed in'}</b></div><div className="settings-saved-account-list">{savedGoogleAccounts.map(email=><article key={email} className={firebaseUser?.email===email?'current':''}><span className="settings-account-avatar"><UserRound/></span><div><b>{email}</b><small>{firebaseUser?.email===email?'Active account':'Saved account · Google sign-in required'}</small></div>{firebaseUser?.email===email?<em>ACTIVE</em>:<button disabled={accountSwitchBusy} onClick={async()=>{setAccountSwitchBusy(true);try{await signOut(auth);await signInWithGoogle();}catch(e){notify(e instanceof Error?e.message:'Could not open Google account picker.');}finally{setAccountSwitchBusy(false);}}}>Switch</button>}</article>)}{!savedGoogleAccounts.length&&<p className="settings-security-note">No saved accounts yet. Add another Google account below.</p>}</div><button className="settings-add-account-btn" disabled={accountSwitchBusy||savedGoogleAccounts.length>=5} onClick={async()=>{setAccountSwitchBusy(true);try{await signInWithGoogle();}catch(e){notify(e instanceof Error?e.message:'Could not open Google sign-in.');}finally{setAccountSwitchBusy(false);}}}><UserPlus/>{accountSwitchBusy?'Opening Google…':'Add Account'}</button><small className="settings-multi-account-note">Google securely verifies every account. Passwords and refresh tokens are never stored by this feature.</small></div>}{settingsSection==='Log out'&&<div className="settings-logout-panel"><span><ExternalLink/></span><h3>Log out of this account?</h3><p>{firebaseUser?.email||'Current account'} will be signed out. Your saved account list remains on this device.</p><button className="settings-security-action" onClick={async()=>{try{await signOut(auth);setSettingsOpen(false);setEntryStage('welcome');notify('You have been logged out.');}catch(e){notify(e instanceof Error?e.message:'Could not log out.');}}}><ExternalLink/> Log out now</button></div>}{settingsSection==='Delete Account'&&<div className="settings-delete-entry"><span><Ban/></span><h3>Delete current account</h3><p>This requests a 30-day hold for the currently signed-in account only.</p><button className="settings-security-action danger" onClick={()=>{setDeleteAccountConfirm('');setDeleteAccountOpen(true);}}><Ban/> Continue to Delete Account</button></div>}{settingsSection==='Wallet'&&<div className="settings-wallet-preview"><article><Coins/><span><small>Gifting Wallet</small><b>{sharedCoinBalance.toLocaleString()} Coins</b></span></article><article><Diamond/><span><small>Earning Wallet</small><b>{sharedDiamondBalance.toLocaleString()} Diamonds</b></span></article><button onClick={()=>{setSettingsOpen(false);setActive('Wallet');}}>Open Full Wallet <ChevronRight/></button></div>}{settingsSection==='Appearance'&&<div className="settings-appearance"><h3>App Theme</h3><p>Choose how Pardais Party looks on this device.</p><div><button className={!lightTheme?'selected':''} onClick={()=>setLightTheme(false)}><Moon/> Dark Theme</button><button className={lightTheme?'selected':''} onClick={()=>setLightTheme(true)}><Sun/> White Theme</button></div></div>}{settingsSection==='Support'&&<div className="settings-support-list"><p>Contact the Pardais Party team or open in-app help.</p><button onClick={()=>{setSettingsOpen(false);setActive('Chat');notify('Opened Pardais Party Inbox');}}><MessageCircle/> In-App Support Inbox</button><button onClick={()=>setSettingsSection('KYC Verification')}><ShieldCheck/> KYC & Payout Verification Help</button></div>}{settingsSection==='Legal & Safety'&&<div className="settings-legal-list"><button onClick={()=>setSettingsSection('KYC Verification')}>KYC & Payout Policy <ChevronRight/></button><button onClick={()=>setSettingsSection('Blocked Users')}>Blocked & Restricted Users <ChevronRight/></button><button onClick={()=>setSettingsSection('Moderator Management')}>Host Moderator Management <ChevronRight/></button></div>}</div><div className="settings-version-footer">App version {publicAboutApp?.version || '1.5.0'} · Mobile PWA{publicAboutApp?.copyright ? ` · ${publicAboutApp.copyright}` : ''}</div></div></section></div>}
+      {settingsOpen && <div className="profile-modal-backdrop" onClick={()=>setSettingsOpen(false)}><section className="profile-editor-modal settings-center-modal" onClick={e=>e.stopPropagation()}><header><div><span className="eyebrow">PARDAIS PARTY</span><h2><Settings/> Settings & Support</h2></div><button onClick={()=>setSettingsOpen(false)}><X/></button></header><div className="settings-layout"><div className="settings-brand-header"><PardaisPMark/><div><b>Pardais Party</b><small>{publicAboutApp?.tagline || 'LIVE · CONNECT · CELEBRATE'}</small></div></div>{isSuperAdmin && <button type="button" className="pp-settings-sa-btn" onClick={()=>{setSettingsOpen(false);setSuperAdminOpen(true);}}><Crown size={15}/> Open Super Admin Console <ChevronRight size={15}/></button>}{publicAppSettings?.whatsappChannelEnabled && typeof publicAppSettings?.whatsappChannelUrl === 'string' && /^https:\/\//i.test(publicAppSettings.whatsappChannelUrl) && <a href={publicAppSettings.whatsappChannelUrl} target="_blank" rel="noopener noreferrer" className="pp-whatsapp-channel-btn"><MessageCircle size={16}/><span><b>Official WhatsApp Channel</b><small>Join official announcements &amp; updates</small></span><ExternalLink size={15}/></a>}<nav>{['About App','Official WhatsApp Channel','KYC Verification','Account Information','Moderator Management','Blocked Users','Multiple Accounts','Wallet','Appearance','Support','Legal & Safety','Log out','Delete Account'].map(s=><button key={s} className={settingsSection===s?'active':''} onClick={()=>setSettingsSection(s)}>{s}</button>)}</nav><div className="settings-content">{settingsSection==='About App'&&<div className="settings-about-copy"><p>{publicAboutApp?.description || 'Welcome to Pardais Party — connect with friends, enjoy live voice party rooms, share reels, send animated gifts, and celebrate together.'}</p>{publicAboutApp?.supportEmail && <small style={{display:'block',opacity:0.75,marginBottom:8}}>Support: {publicAboutApp.supportEmail}{publicAboutApp.supportWhatsapp ? ` · WhatsApp: ${publicAboutApp.supportWhatsapp}` : ''}</small>}<PWAInstallButton onInstalledNotice={notify}/></div>}{settingsSection==='Official WhatsApp Channel'&&<div className="settings-support-list"><p>Join the official Pardais Party WhatsApp Channel for live events, giveaway alerts, coin offers, and community updates.</p>{publicAppSettings?.whatsappChannelEnabled && typeof publicAppSettings?.whatsappChannelUrl === 'string' && /^https:\/\//i.test(publicAppSettings.whatsappChannelUrl) ? <a href={publicAppSettings.whatsappChannelUrl} target="_blank" rel="noopener noreferrer" className="pp-whatsapp-channel-btn"><MessageCircle size={16}/><span><b>Open Official WhatsApp Channel</b><small>{publicAppSettings.whatsappChannelUrl}</small></span><ExternalLink size={15}/></a> : <p className="settings-security-note">Official WhatsApp Channel link has not been enabled yet by the Pardais Party Admin team.</p>}</div>}{settingsSection==='KYC Verification'&&<KycVerificationPanel notify={notify} onStatusChange={(st, v)=>{setKycStatus(st);setIsVerifiedTag(v);}}/>}{settingsSection==='Moderator Management'&&<HostModerationManager mode="moderators" notify={notify}/>}{settingsSection==='Blocked Users'&&<HostModerationManager mode="blocks" notify={notify}/>}{settingsSection==='Account Information'&&<div className="settings-info-list">{[['Permanent User ID',myPublicId || 'Generating…'],['Display Name',profileName],['Username','@'+profileUsername],['Email',profileEmail],['Level',`Level ${myLevel} (${Number(myLevelProgress?.totalQualifyingCoinsSpent || 0).toLocaleString()} gift coins spent)`],['KYC Status',isVerifiedTag?'Verified ✓':kycStatus==='pending'?'Pending Admin Review (24h)':'Not verified'],['Date of Birth',profileDob||'Not added'],['Bio',profileBio],['Account Status',firebaseUser?'Active':'Signed out']].map(([k,v])=><div key={k}><small>{k}</small><b>{v}</b></div>)}<button onClick={()=>{setSettingsOpen(false);setEditProfileOpen(true);}}><Pencil/> Edit Account Information</button><button onClick={()=>setSettingsSection('KYC Verification')}><ShieldCheck/> Open KYC Verification</button></div>}{settingsSection==='Multiple Accounts'&&<div className="settings-multi-accounts-panel"><div className="settings-multi-accounts-heading"><span><Users/></span><div><b>Multiple Google Accounts</b><small>Up to 5 accounts on this device</small></div></div><div className="settings-current-account"><small>Currently signed in</small><b>{firebaseUser?.email||'Not signed in'}</b></div><div className="settings-saved-account-list">{savedGoogleAccounts.map(email=><article key={email} className={firebaseUser?.email===email?'current':''}><span className="settings-account-avatar"><UserRound/></span><div><b>{email}</b><small>{firebaseUser?.email===email?'Active account':'Saved account · Google sign-in required'}</small></div>{firebaseUser?.email===email?<em>ACTIVE</em>:<button disabled={accountSwitchBusy} onClick={async()=>{setAccountSwitchBusy(true);try{await signOut(auth);await signInWithGoogle();}catch(e){notify(e instanceof Error?e.message:'Could not open Google account picker.');}finally{setAccountSwitchBusy(false);}}}>Switch</button>}</article>)}{!savedGoogleAccounts.length&&<p className="settings-security-note">No saved accounts yet. Add another Google account below.</p>}</div><button className="settings-add-account-btn" disabled={accountSwitchBusy||savedGoogleAccounts.length>=5} onClick={async()=>{setAccountSwitchBusy(true);try{await signInWithGoogle();}catch(e){notify(e instanceof Error?e.message:'Could not open Google sign-in.');}finally{setAccountSwitchBusy(false);}}}><UserPlus/>{accountSwitchBusy?'Opening Google…':'Add Account'}</button><small className="settings-multi-account-note">Google securely verifies every account. Passwords and refresh tokens are never stored by this feature.</small></div>}{settingsSection==='Log out'&&<div className="settings-logout-panel"><span><ExternalLink/></span><h3>Log out of this account?</h3><p>{firebaseUser?.email||'Current account'} will be signed out. Your saved account list remains on this device.</p><button className="settings-security-action" onClick={async()=>{try{await signOut(auth);setSettingsOpen(false);setEntryStage('welcome');notify('You have been logged out.');}catch(e){notify(e instanceof Error?e.message:'Could not log out.');}}}><ExternalLink/> Log out now</button></div>}{settingsSection==='Delete Account'&&<div className="settings-delete-entry"><span><Ban/></span><h3>Delete current account</h3><p>This requests a 30-day hold for the currently signed-in account only.</p><button className="settings-security-action danger" onClick={()=>{setDeleteAccountConfirm('');setDeleteAccountOpen(true);}}><Ban/> Continue to Delete Account</button></div>}{settingsSection==='Wallet'&&<div className="settings-wallet-preview"><article><Coins/><span><small>Gifting Wallet</small><b>{sharedCoinBalance.toLocaleString()} Coins</b></span></article><article><Diamond/><span><small>Earning Wallet</small><b>{sharedDiamondBalance.toLocaleString()} Diamonds</b></span></article><button onClick={()=>{setSettingsOpen(false);setActive('Wallet');}}>Open Full Wallet <ChevronRight/></button></div>}{settingsSection==='Appearance'&&<div className="settings-appearance"><h3>App Theme</h3><p>Choose how Pardais Party looks on this device (saved automatically).</p><div><button className={!lightTheme?'selected':''} onClick={()=>setLightTheme(false)}><Moon/> Dark Mode</button><button className={lightTheme?'selected':''} onClick={()=>setLightTheme(true)}><Sun/> Light Mode</button></div></div>}{settingsSection==='Support'&&<div className="settings-support-list"><p>Contact the Pardais Party team or open in-app help.</p><button onClick={()=>{setSettingsOpen(false);setActive('Chat');notify('Opened Pardais Party Inbox');}}><MessageCircle/> In-App Support Inbox</button><button onClick={()=>setSettingsSection('KYC Verification')}><ShieldCheck/> KYC & Payout Verification Help</button>{publicAppSettings?.whatsappChannelEnabled && typeof publicAppSettings?.whatsappChannelUrl === 'string' && /^https:\/\//i.test(publicAppSettings.whatsappChannelUrl) && <a href={publicAppSettings.whatsappChannelUrl} target="_blank" rel="noopener noreferrer" className="pp-whatsapp-channel-btn"><MessageCircle size={16}/><span><b>Official WhatsApp Channel</b><small>Open official channel</small></span><ExternalLink size={15}/></a>}</div>}{settingsSection==='Legal & Safety'&&<div className="settings-legal-list"><button onClick={()=>setSettingsSection('KYC Verification')}>KYC & Payout Policy <ChevronRight/></button><button onClick={()=>setSettingsSection('Blocked Users')}>Blocked & Restricted Users <ChevronRight/></button><button onClick={()=>setSettingsSection('Moderator Management')}>Host Moderator Management <ChevronRight/></button></div>}</div><div className="settings-version-footer">App version {publicAboutApp?.version || '1.5.0'} · Mobile PWA{publicAboutApp?.copyright ? ` · ${publicAboutApp.copyright}` : ''}</div></div></section></div>}
       {deleteAccountOpen && <div className="profile-modal-backdrop" onClick={()=>setDeleteAccountOpen(false)}><section className="profile-editor-modal settings-delete-modal" onClick={e=>e.stopPropagation()}><header><div><span className="eyebrow">ACCOUNT SECURITY</span><h2><Ban/> Delete account</h2></div><button onClick={()=>setDeleteAccountOpen(false)}><X/></button></header><p>Your account will be put on hold for 30 days. It will not be permanently deleted immediately.</p><ul><li>You can recover it within 30 days by signing in again with the same Google account.</li><li>After verification, the hold can be cancelled.</li><li>After 30 days, the account becomes eligible for permanent deletion.</li></ul><label>Type DELETE to confirm<input value={deleteAccountConfirm} onChange={e=>setDeleteAccountConfirm(e.target.value)} placeholder="DELETE"/></label><button className="profile-save-btn danger" disabled={deleteAccountConfirm!=='DELETE'||deleteAccountBusy||!firebaseUser} onClick={async()=>{setDeleteAccountBusy(true);try{const token=await firebaseUser!.getIdToken();await api.post('/api/account/request-deletion',{firebaseToken:token});await signOut(auth);setDeleteAccountOpen(false);setSettingsOpen(false);setEntryStage('welcome');notify('Account placed on a 30-day hold. Sign in again within 30 days to recover.');}catch(e){notify(e instanceof Error?e.message:'Could not request account deletion.');}finally{setDeleteAccountBusy(false);}}}>{deleteAccountBusy?'Processing…':'Confirm 30-day hold'}</button></section></div>}
       {achievementVaultOpen && <AchievementVault onClose={()=>setAchievementVaultOpen(false)} notify={notify}/>}
       {agencyCenterOpen && <AgencyCenter onClose={()=>setAgencyCenterOpen(false)}/>}
@@ -2347,7 +2857,7 @@ function App() {
         />
       )}
       {editProfileOpen && <div className="profile-modal-backdrop" onClick={()=>setEditProfileOpen(false)}><section className="profile-editor-modal" onClick={e=>e.stopPropagation()}><header><div><span className="eyebrow">ACCOUNT SETTINGS</span><h2>Edit Profile</h2></div><button onClick={()=>setEditProfileOpen(false)}><X/></button></header><form onSubmit={saveProfileChanges}>
-        <div className="profile-photo-picker"><span className="profile-photo-preview" style={profilePhoto?{backgroundImage:'url('+profilePhoto+')'}:undefined}>{profilePhoto?'':'P'}</span><span><b>Profile picture</b><small>{profileImageBusy?profileImageStatus:'Saved to your account · Change whenever you want'}</small></span><button type="button" disabled={profileImageBusy} onClick={()=>avatarFileRef.current?.click()}>{profileImageBusy?'Uploading…':'Change photo'}</button><input ref={avatarFileRef} className="profile-image-file-input" type="file" accept="image/*" disabled={profileImageBusy} onChange={e=>void uploadProfileImage(e,'avatar')}/></div>{profileImageError&&<small className="profile-image-error">{profileImageError}</small>}
+        <div className="profile-photo-picker"><span className="profile-photo-preview">{profilePhoto ? <img className="profile-avatar-img" src={resolveMediaUrl(profilePhoto)} alt={profileName || 'Profile'} /> : 'P'}</span><span><b>Profile picture</b><small>{profileImageBusy?profileImageStatus:'Saved permanently to Firestore · Change whenever you want'}</small></span><button type="button" disabled={profileImageBusy} onClick={()=>avatarFileRef.current?.click()}>{profileImageBusy?'Saving…':'Change photo'}</button><input ref={avatarFileRef} className="profile-image-file-input" type="file" accept="image/*" disabled={profileImageBusy} onChange={e=>void uploadProfileImage(e,'avatar')}/></div>{profileImageError&&<small className="profile-image-error">{profileImageError}</small>}
         <label>Display name<input value={profileName} maxLength={40} onChange={e=>setProfileName(e.target.value)} placeholder="Name with emojis is allowed"/><small>Emojis and stylish text are allowed · 7-day lock after change</small></label>
         <label>Username<input value={profileUsername} maxLength={24} onChange={e=>setProfileUsername(e.target.value.replace(/\s/g,''))} placeholder="username"/><small>Username can be changed once every 30 days</small></label>
         <label>Email address<input value={profileEmail} readOnly disabled/><small>Email is permanent and cannot be changed</small></label>
@@ -2357,7 +2867,7 @@ function App() {
         <button className="profile-save-btn" type="submit">Save profile changes</button>
       </form></section></div>}
       {coupleOpen && <div className="profile-modal-backdrop" onClick={()=>setCoupleOpen(false)}><section className="profile-editor-modal couple-modal" onClick={e=>e.stopPropagation()}><header><div><span className="eyebrow">TOGETHER ON PARDAIS</span><h2>Couple Space</h2></div><button onClick={()=>setCoupleOpen(false)}><X/></button></header>
-        <div className="couple-pair-preview"><div className="couple-person"><span>{profilePhoto?<img src={profilePhoto} alt="Your profile"/>:'P'}</span><b>{profileName}</b></div><div className="couple-center-heart">💞<small>{couplePartner?'COUPLED':'YOUR COUPLE'}</small></div><div className="couple-person"><span>{couplePartner?couplePartner.dp:'+'}</span><b>{couplePartner?couplePartner.name:'Add partner'}</b></div></div>
+        <div className="couple-pair-preview"><div className="couple-person"><span>{profilePhoto?<img src={resolveMediaUrl(profilePhoto)} alt="Your profile"/>:'P'}</span><b>{profileName}</b></div><div className="couple-center-heart">💞<small>{couplePartner?'COUPLED':'YOUR COUPLE'}</small></div><div className="couple-person"><span>{couplePartner?couplePartner.dp:'+'}</span><b>{couplePartner?couplePartner.name:'Add partner'}</b></div></div>
         {couplePartner?<button className="profile-save-btn" onClick={()=>{setCouplePartner(null);notify('Couple link removed in preview');}}>Unlink couple</button>:<><label className="couple-search"><Search/><input value={friendSearch} onChange={e=>setFriendSearch(e.target.value)} placeholder="Search mutual friends"/></label><div className="couple-friend-list">{[{name:'Ayesha Khan',dp:'AK'},{name:'Sana Malik',dp:'SM'},{name:'Hira Noor',dp:'HN'},{name:'Zoya Ali',dp:'ZA'}].filter(f=>f.name.toLowerCase().includes(friendSearch.toLowerCase())).map(friend=><article key={friend.name}><span>{friend.dp}</span><div><b>{friend.name}</b><small>Mutual friend · Following each other</small></div><button onClick={()=>setCoupleRequest(friend.name)}>{coupleRequest===friend.name?'Request sent':'Send request'}</button></article>)}</div><small className="couple-preview-note">Sample mutual friends · Real friend list, incoming requests and acceptance need backend connection</small></>}
       </section></div>}
       {entryStage !== 'app' ? (
@@ -2441,6 +2951,76 @@ function App() {
       {showCreateParty && <div className="party-modal-backdrop" onClick={()=>setShowCreateParty(false)}><section className="party-modal create-party-modal" onClick={e=>e.stopPropagation()}><div className="party-modal-head"><div><span className="eyebrow">START YOUR LOUNGE</span><h2><Radio/> Create Party</h2></div><button onClick={()=>setShowCreateParty(false)}><X/></button></div><div className="party-form-section"><label>1. Choose privacy & region</label><div className="privacy-choice"><button type="button" className={partyPrivacy==='Public'?'chosen':''} onClick={()=>setPartyPrivacy('Public')}><Users/><b>Public Party</b><small>Anyone can find and join</small></button><button type="button" className={partyPrivacy==='Private'?'chosen':''} onClick={()=>setPartyPrivacy('Private')}><Lock/><b>Private Party</b><small>Invite-only room</small></button></div><div className="privacy-choice" style={{marginTop:8}}><button type="button" className={partyRegion==='Pakistan'?'chosen':''} onClick={()=>setPartyRegion('Pakistan')}><b>🇵🇰 Pakistan</b><small>Pakistan party lounge</small></button><button type="button" className={partyRegion==='Global'?'chosen':''} onClick={()=>setPartyRegion('Global')}><b>🌐 Global</b><small>Worldwide discovery</small></button></div></div><div className="party-form-section"><label>2. Select room size</label><div className="room-style-grid">{['4 Seats','8 Seats','12 Seats','16 Seats'].map((s,i)=><button type="button" key={s} className={partyRoomStyle===s?'chosen':''} onClick={()=>setPartyRoomStyle(s)}><span>{['◫','▦','▩','▦'][i]}</span><b>{s} + Host</b><small>{['Compact lounge','Popular lounge','Large lounge','Mega lounge'][i]}</small></button>)}</div></div><div className="party-form-section"><label>3. Choose room cover</label><label className="party-cover-picker">{partyCover?<img src={partyCover} alt="Selected cover"/>:<span className="cover-placeholder"><Camera/><b>Select cover from gallery</b><small>Shows as animated cover on your room card</small></span>}<input type="file" accept="image/*" onChange={async e=>{const f=e.target.files?.[0];if(f){try{const compressed=await compressRoomCover(f);setPartyCover(compressed);}catch(err){notify(err instanceof Error?err.message:'Could not load cover photo');}}}}/></label></div><div className="party-form-section"><label htmlFor="party-room-name-root">4. Room name</label><input autoFocus id="party-room-name-root" className="party-room-name-input" maxLength={80} value={partyRoomName} onChange={e=>setPartyRoomName(e.target.value)} placeholder="Enter your party name..."/><small className="party-input-hint">{partyRoomName.length}/80 characters</small></div><div className="party-form-section"><label htmlFor="party-room-description-root">5. Room description</label><textarea id="party-room-description-root" className="party-room-description-input" rows={4} maxLength={500} value={partyRoomDescription} onChange={e=>setPartyRoomDescription(e.target.value)} placeholder="Describe your party, music, topic and what members can expect…"/><small className="party-input-hint">{partyRoomDescription.length}/500 characters</small></div><div className="party-create-summary"><span>{partyPrivacy} · {partyRegion}</span><span>{partyRoomStyle}</span><span>{partyCover?'Cover ready':'Host cover'}</span></div><button className="party-submit-create" disabled={partyRoomName.trim().length<3} onClick={async()=>{if(partyRoomName.trim().length<3){notify('Room name must be at least 3 characters');return;}try{const firebaseToken=await auth.currentUser?.getIdToken();if(!firebaseToken)throw new Error('Please sign in first');const r=await api.post('/api/party/room/create',{firebaseToken,title:partyRoomName.trim(),description:partyRoomDescription.trim(),privacy:partyPrivacy,region:partyRegion,coverUrl:partyCover,seats:Number(partyRoomStyle.split(' ')[0])||8});api.get('/api/party/rooms').then(res=>{const items=Array.isArray(res.data?.rooms)?res.data.rooms:[];setPartyRooms(items.filter((room:any)=>room.privacy!=='Private'));}).catch(()=>undefined);setActivePartyId(r.data.roomId);setActivePartyTitle(r.data.title);setActivePartyLayout(r.data.seats);setActivePartyIsHost(true);setActivePartyCover(String(r.data.coverUrl || partyCover || ''));setActivePartyHost({uid:auth.currentUser?.uid || '',name:profileName || auth.currentUser?.displayName || 'Host',photoURL:profilePhoto || auth.currentUser?.photoURL || '',level:1,vipLabel:''});setShowCreateParty(false);setLiveExperience('party');}catch(e){notify(e instanceof Error?e.message:'Could not create party room');}}}><Plus/> Create Room</button></section></div>}
       {levelBadgesOpen && renderLevelBadgeGallery()}
       {vipGalleryOpen && renderVipFrameGallery()}
+      {pkBoostersOpen && (
+        <div className="party-modal-backdrop" onClick={() => setPkBoostersOpen(false)}>
+          <section className="party-modal pp-pk-profile-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="party-modal-head">
+              <div>
+                <span className="eyebrow">1 VS 1 PK BATTLE INVENTORY</span>
+                <h2><Swords size={18} /> My PK Boosters &amp; Streaks</h2>
+              </div>
+              <button type="button" onClick={() => setPkBoostersOpen(false)} aria-label="Close"><X /></button>
+            </div>
+
+            <div className="pp-booster-streak-strip">
+              <div><span>Current Streak</span><strong>🔥 {pkProfileData.stats.currentStreak}</strong></div>
+              <div><span>Highest Streak</span><strong>🏆 {pkProfileData.stats.highestStreak}</strong></div>
+              <div><span>Matches</span><strong>{pkProfileData.stats.totalWins}W · {pkProfileData.stats.totalLosses}L · {pkProfileData.stats.totalDraws}D</strong></div>
+            </div>
+
+            <div className="pp-booster-card">
+              <div className="pp-booster-glove-icon">🥊⚡</div>
+              <div className="pp-booster-card-body">
+                <div className="pp-booster-card-title">
+                  <b>Host Win 3X Glove Boosters</b>
+                  <span className="pp-booster-count-pill">{pkProfileData.hostWinBoosters} Available</span>
+                </div>
+                <p>Earned by winning a completed 1 vs 1 PK match with strictly <b>&gt; 10,000</b> base gift Coins. Activate from Host Live Controls for 30s of 3X PK Score.</p>
+              </div>
+            </div>
+
+            <div className="pp-booster-card">
+              <div className="pp-booster-glove-icon is-gifter">⚡🎁</div>
+              <div className="pp-booster-card-body">
+                <div className="pp-booster-card-title">
+                  <b>Gifter Milestone 3X Glove Boosters</b>
+                  <span className="pp-booster-count-pill">{pkProfileData.gifterMilestoneBoosters} Available</span>
+                </div>
+                <p>Earned once per match when you gift <b>50,000+ actual Coins</b> in a single PK match. Activate from the Viewer Gift Drawer (PK Boosters tab) for any host.</p>
+              </div>
+            </div>
+
+            {pkProfileData.history.length > 0 && (
+              <div className="pp-booster-history">
+                <h4>Booster Activity History</h4>
+                {pkProfileData.history.slice(0, 8).map((h: any) => (
+                  <div key={h.id} className="pp-booster-hist-row">
+                    <span className={`pp-bh-tag is-${h.action}`}>{h.action === 'earned' ? '+1 Earned' : 'Activated'}</span>
+                    <p>{h.detail}</p>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="pp-booster-history">
+              <h4>Recent PK Match History</h4>
+              {pkProfileData.matchHistory.length === 0 ? (
+                <p className="pp-pk-empty-note">No completed 1 vs 1 PK matches yet. Go Solo Live and invite a host to start your winning streak!</p>
+              ) : (
+                pkProfileData.matchHistory.slice(0, 8).map((m: any) => (
+                  <div key={m.id} className="pp-booster-hist-row">
+                    <span className={`pp-bh-tag is-${m.outcome}`}>{String(m.outcome || '').toUpperCase()}</span>
+                    <p>
+                      vs <b>{m.opponentName || 'Host'}</b> · {Number(m.myScore || 0).toLocaleString()} - {Number(m.opponentScore || 0).toLocaleString()}
+                      {m.hostWinBoosterAwarded ? ' · 🥊 +1 Booster' : ''}
+                    </p>
+                  </div>
+                ))
+              )}
+            </div>
+          </section>
+        </div>
+      )}
       {liveExperience && <div className="live-experience-backdrop">{liveExperience==='solo' ? <LiveBroadcast title={soloLiveTitle || 'Pardais Party Live'} onClose={()=>setLiveExperience(null)} notify={notify}/> : liveExperience==='viewer' ? <LiveViewerConnected live={viewerHost} onClose={()=>setLiveExperience(null)} notify={notify}/> : <PartyRoomConnected roomId={activePartyId} roomTitle={activePartyTitle} layout={activePartyLayout} initialIsHost={activePartyIsHost} initialCoverUrl={activePartyCover} initialHost={activePartyHost} onClose={()=>setLiveExperience(null)} onOpenWallet={()=>{setLiveExperience(null);setActive('Wallet');}} onVisitProfile={(u)=>setSelectedPublicUser(u)} onOpenChat={()=>{setLiveExperience(null);setActive('Chat');}} notify={notify}/>}</div>}
       {entryStage === 'app' && !isSuperAdmin && sessionRestrictions && (sessionRestrictions.banned || sessionRestrictions.suspended || sessionRestrictions.deviceBlocked || sessionRestrictions.maintenanceMode) && (
         <div className="pp-restricted-gate" role="alertdialog" aria-modal="true">

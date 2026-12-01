@@ -8,20 +8,538 @@ import { getFirestore } from 'firebase-admin/firestore';
 import { createHmac, randomUUID, createHash } from 'node:crypto';
 import agoraToken from 'agora-token';
 const { RtcTokenBuilder, RtcRole } = agoraToken;
-import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3';
+import { S3Client, PutObjectCommand, GetObjectCommand } from '@aws-sdk/client-s3';
 import { createSuperAdminRoutes, enforceUserAccess, isSuperAdminEmail } from './superAdminRoutes.ts';
+import { applyQualifyingGiftSpendInTx, computeLevelProgress, getLevelConfig } from './levelEconomy.ts';
+import {
+  ALLOWED_GIFT_COMBOS,
+  calculateMultiRecipientGift,
+  calculateWithdrawalPkr,
+  getWithdrawConfig,
+  normalizeComboQuantity,
+  sanitizeIdempotencyKey,
+  validateWithdrawTransition,
+} from './walletEconomy.ts';
+import {
+  DEFAULT_PK_CONFIG,
+  DEFAULT_PK_STATS,
+  type PkActiveBoosterState,
+  type PkConfig,
+  type PkSide,
+  calculateDoubleTapScore,
+  calculatePkGiftScore,
+  checkAndRecordDoubleTapRateLimit,
+  computeNextPkStats,
+  getPkConfig,
+  isHostWinBoosterEligible,
+  normalizePkConfig,
+  resolveSideMultiplier,
+  shouldAwardGifterMilestoneBooster,
+} from './pkEconomy.ts';
 
+function loadAppletConfig(): { projectId: string; databaseId: string } {
+  try {
+    const raw = readFileSync(path.resolve(process.cwd(), 'firebase-applet-config.json'), 'utf8');
+    const parsed = JSON.parse(raw);
+    const projectId = String(parsed?.projectId || '').trim();
+    const databaseId = String(parsed?.firestoreDatabaseId || '').trim();
+    return {
+      projectId: projectId && projectId !== 'remixed-project-id' ? projectId : '',
+      databaseId: databaseId && databaseId !== '(default)' ? databaseId : '',
+    };
+  } catch {
+    return { projectId: '', databaseId: '' };
+  }
+}
 
-const DATABASE_ID = (
-  process.env.FIREBASE_DATABASE_ID ||
-  'ai-studio-sehrlive-472fb6a7-1901-43d4-8fd3-710376199072'
-).trim();
+const APPLET_CONFIG = loadAppletConfig();
+const LEGACY_DATABASE_ID = 'ai-studio-sehrlive-472fb6a7-1901-43d4-8fd3-710376199072';
+function resolveDatabaseId(projectId: string): string {
+  const explicit = String(process.env.FIREBASE_DATABASE_ID || '').trim();
+  if (explicit) return explicit;
+  if (projectId && APPLET_CONFIG.projectId && projectId === APPLET_CONFIG.projectId && APPLET_CONFIG.databaseId) {
+    return APPLET_CONFIG.databaseId;
+  }
+  return LEGACY_DATABASE_ID;
+}
 let adminApp: any;
 let adminProjectId = '';
 let fallbackWarned = false;
 const ensuredUids = new Set<string>();
+const lastHeartbeatWriteMap = new Map<string, number>();
 const partyCommentRateMap = new Map<string, { lastAt: number; lastText: string }>();
 const partyHeartRateMap = new Map<string, number>();
+
+function generatePermanentPublicId(uid: string): string {
+  const digest = createHash('sha256').update(`pardais-permanent-id:${uid}`).digest();
+  const num = digest.readUInt32BE(0) % 90000000 + 10000000;
+  return `PP${num}`;
+}
+
+function buildProfileMediaUrl(ctx: any, uid: string, kind: 'avatar' | 'cover', version: string): string {
+  const safeVersion = encodeURIComponent(version || '1');
+  const relPath = `/api/profile/media/${encodeURIComponent(uid)}/${kind}?v=${safeVersion}`;
+  const explicitBase = String(process.env.PUBLIC_API_BASE_URL || '').trim().replace(/\/$/, '');
+  if (explicitBase) {
+    return `${explicitBase}${relPath}`;
+  }
+  const forwardedHost = String(ctx?.headers?.['x-forwarded-host'] || ctx?.headers?.host || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  if (forwardedHost === 'api.pardaisparty.soulverseapps.com') {
+    return `https://api.pardaisparty.soulverseapps.com${relPath}`;
+  }
+  return relPath;
+}
+
+function resolveProfileMediaField(
+  ctx: any,
+  uid: string,
+  kind: 'avatar' | 'cover',
+  profileData: Record<string, any>,
+  hasFirestoreMediaDoc?: boolean,
+  mediaDocVersion?: string,
+): { url: string; version: string; storage: string } {
+  const urlField = kind === 'avatar' ? 'photoURL' : 'coverURL';
+  const keyField = kind === 'avatar' ? 'photoKey' : 'coverKey';
+  const verField = kind === 'avatar' ? 'photoVersion' : 'coverVersion';
+  const storageField = kind === 'avatar' ? 'photoStorage' : 'coverStorage';
+
+  const rawUrl = String(profileData[urlField] || '').trim();
+  const rawKey = String(profileData[keyField] || '').trim();
+  const rawVersion = String(mediaDocVersion || profileData[verField] || '').trim();
+  const rawStorage = String(profileData[storageField] || '').trim();
+
+  if (hasFirestoreMediaDoc || rawStorage === 'firestore') {
+    const version = rawVersion || '1';
+    return {
+      url: buildProfileMediaUrl(ctx, uid, kind, version),
+      version,
+      storage: 'firestore',
+    };
+  }
+
+  // Auto-heal legacy broken R2 public URLs by routing through our authenticated server media proxy
+  if (rawKey && (!rawUrl || rawUrl.includes('r2.cloudflarestorage.com') || rawUrl.includes('.r2.dev/'))) {
+    const version = rawVersion || 'r2';
+    return {
+      url: buildProfileMediaUrl(ctx, uid, kind, version),
+      version,
+      storage: 'r2-proxy',
+    };
+  }
+
+  return {
+    url: rawUrl,
+    version: rawVersion,
+    storage: rawStorage,
+  };
+}
+
+function enrichPkSessionPayload(id: string, sd: Record<string, any>, nowMs: number = Date.now()) {
+  const cfg: PkConfig = normalizePkConfig(sd.configSnapshot || DEFAULT_PK_CONFIG);
+  const pkStartedAtMs = Number(sd.pkStartedAtMs || sd.pkStartedAt?.toMillis?.() || 0);
+  const pkEndsAtMs = Number(sd.pkEndsAtMs || sd.pkEndsAt?.toMillis?.() || 0);
+  const leftRes = resolveSideMultiplier({
+    nowMs,
+    pkStartedAtMs,
+    pkEndsAtMs,
+    status: String(sd.status || ''),
+    side: 'left',
+    leftBooster: (sd.leftBooster || null) as PkActiveBoosterState | null,
+    rightBooster: (sd.rightBooster || null) as PkActiveBoosterState | null,
+    config: cfg,
+  });
+  const rightRes = resolveSideMultiplier({
+    nowMs,
+    pkStartedAtMs,
+    pkEndsAtMs,
+    status: String(sd.status || ''),
+    side: 'right',
+    leftBooster: (sd.leftBooster || null) as PkActiveBoosterState | null,
+    rightBooster: (sd.rightBooster || null) as PkActiveBoosterState | null,
+    config: cfg,
+  });
+  return {
+    id,
+    ...sd,
+    pkStartedAt: sd.pkStartedAt?.toDate?.()?.toISOString?.() || null,
+    pkEndsAt: sd.pkEndsAt?.toDate?.()?.toISOString?.() || null,
+    pkRequestedAt: sd.pkRequestedAt?.toDate?.()?.toISOString?.() || null,
+    pkStartedAtMs,
+    pkEndsAtMs,
+    serverNowMs: nowMs,
+    leftMultiplier: leftRes.effectiveMultiplier,
+    rightMultiplier: rightRes.effectiveMultiplier,
+    auto3xActive: leftRes.auto3xActive,
+    auto3xRemainingSec: leftRes.auto3xRemainingSec,
+    leftBoosterActive: leftRes.boosterActive,
+    leftBoosterRemainingSec: leftRes.boosterRemainingSec,
+    rightBoosterActive: rightRes.boosterActive,
+    rightBoosterRemainingSec: rightRes.boosterRemainingSec,
+    pkConfig: cfg,
+  };
+}
+
+async function finalizePkMatchIfNeeded(db: FirebaseFirestore.Firestore, sessionId: string): Promise<Record<string, any> | null> {
+  const sRef = db.collection('ppLivePkSessions').doc(sessionId);
+  const now = new Date();
+  const nowMs = now.getTime();
+  return db.runTransaction(async (tx) => {
+    const sSnap = await tx.get(sRef);
+    if (!sSnap.exists) return null;
+    const sd = sSnap.data() || {};
+    const pkEndsAtMs = Number(sd.pkEndsAtMs || sd.pkEndsAt?.toMillis?.() || 0);
+    if (sd.status !== 'pk_active' || sd.finalized || pkEndsAtMs <= 0 || nowMs < pkEndsAtMs) {
+      return sd;
+    }
+
+    const leftUid = String(sd.leftUid || '');
+    const rightUid = String(sd.rightUid || '');
+    const matchId = String(sd.matchId || `pk_${sessionId}_${pkEndsAtMs}`);
+    const leftScore = Math.max(0, Math.floor(Number(sd.leftScore || 0)));
+    const rightScore = Math.max(0, Math.floor(Number(sd.rightScore || 0)));
+    const leftGiftCoins = Math.max(0, Math.floor(Number(sd.leftGiftCoins ?? sd.leftScore ?? 0)));
+    const rightGiftCoins = Math.max(0, Math.floor(Number(sd.rightGiftCoins ?? sd.rightScore ?? 0)));
+    const cfg = normalizePkConfig(sd.configSnapshot || DEFAULT_PK_CONFIG);
+
+    const winnerSide: 'left' | 'right' | 'draw' = leftScore > rightScore ? 'left' : rightScore > leftScore ? 'right' : 'draw';
+    const winnerUid = winnerSide === 'left' ? leftUid : winnerSide === 'right' ? rightUid : null;
+    const loserUid = winnerSide === 'left' ? rightUid : winnerSide === 'right' ? leftUid : null;
+
+    const leftStatsRef = db.collection('ppPkStats').doc(leftUid);
+    const rightStatsRef = db.collection('ppPkStats').doc(rightUid);
+    const leftUserRef = db.collection('ppUsers').doc(leftUid);
+    const rightUserRef = db.collection('ppUsers').doc(rightUid);
+    const winnerInvRef = winnerUid ? db.collection('ppPkBoosterInventory').doc(winnerUid) : null;
+    const matchRef = db.collection('ppPkMatches').doc(matchId);
+
+    const [leftStatsSnap, rightStatsSnap, leftUserSnap, rightUserSnap, winnerInvSnap] = await Promise.all([
+      leftUid ? tx.get(leftStatsRef) : Promise.resolve(null),
+      rightUid ? tx.get(rightStatsRef) : Promise.resolve(null),
+      leftUid ? tx.get(leftUserRef) : Promise.resolve(null),
+      rightUid ? tx.get(rightUserRef) : Promise.resolve(null),
+      winnerInvRef ? tx.get(winnerInvRef) : Promise.resolve(null),
+    ]);
+
+    const leftOutcome: 'win' | 'loss' | 'draw' = winnerSide === 'left' ? 'win' : winnerSide === 'right' ? 'loss' : 'draw';
+    const rightOutcome: 'win' | 'loss' | 'draw' = winnerSide === 'right' ? 'win' : winnerSide === 'left' ? 'loss' : 'draw';
+
+    const nextLeftStats = computeNextPkStats(leftStatsSnap?.exists ? leftStatsSnap.data() : DEFAULT_PK_STATS, leftOutcome);
+    const nextRightStats = computeNextPkStats(rightStatsSnap?.exists ? rightStatsSnap.data() : DEFAULT_PK_STATS, rightOutcome);
+
+    const hostWinBoosterAwarded = isHostWinBoosterEligible({
+      status: 'pk_ended',
+      winnerSide,
+      leftBaseGiftCoins: leftGiftCoins,
+      rightBaseGiftCoins: rightGiftCoins,
+      config: cfg,
+    });
+
+    const leftName = String(sd.leftHost?.displayName || 'Host A');
+    const rightName = String(sd.rightHost?.displayName || 'Host B');
+    const leftPhoto = String(sd.leftHost?.photoURL || '');
+    const rightPhoto = String(sd.rightHost?.photoURL || '');
+
+    const sessionUpdate: Record<string, any> = {
+      status: 'pk_ended',
+      finalized: true,
+      finalizedAt: now,
+      winnerSide,
+      winnerUid,
+      loserUid,
+      hostWinBoosterAwarded,
+      leftStreakAfter: nextLeftStats.currentStreak,
+      rightStreakAfter: nextRightStats.currentStreak,
+      'leftHost.winStreak': nextLeftStats.currentStreak,
+      'rightHost.winStreak': nextRightStats.currentStreak,
+      updatedAt: now,
+    };
+    tx.update(sRef, sessionUpdate);
+
+    tx.set(matchRef, {
+      matchId,
+      sessionId,
+      status: 'pk_ended',
+      finalized: true,
+      finalizedAt: now,
+      leftUid,
+      rightUid,
+      leftHost: { ...(sd.leftHost || {}), winStreak: nextLeftStats.currentStreak },
+      rightHost: { ...(sd.rightHost || {}), winStreak: nextRightStats.currentStreak },
+      leftScore,
+      rightScore,
+      leftBaseScore: Number(sd.leftBaseScore || 0),
+      rightBaseScore: Number(sd.rightBaseScore || 0),
+      leftGiftCoins,
+      rightGiftCoins,
+      leftGiftScore: Number(sd.leftGiftScore || 0),
+      rightGiftScore: Number(sd.rightGiftScore || 0),
+      leftDoubleTapEvents: Number(sd.leftDoubleTapEvents || 0),
+      rightDoubleTapEvents: Number(sd.rightDoubleTapEvents || 0),
+      leftDoubleTapScore: Number(sd.leftDoubleTapScore || 0),
+      rightDoubleTapScore: Number(sd.rightDoubleTapScore || 0),
+      leftFloatingHearts: Number(sd.leftFloatingHearts || 0),
+      rightFloatingHearts: Number(sd.rightFloatingHearts || 0),
+      leftBonus3xScore: Number(sd.leftBonus3xScore || 0),
+      rightBonus3xScore: Number(sd.rightBonus3xScore || 0),
+      winnerSide,
+      winnerUid,
+      loserUid,
+      hostWinBoosterAwarded,
+      leftStreakAfter: nextLeftStats.currentStreak,
+      rightStreakAfter: nextRightStats.currentStreak,
+      updatedAt: now,
+    }, { merge: true });
+
+    if (leftUid) {
+      tx.set(leftStatsRef, {
+        uid: leftUid,
+        displayName: leftName,
+        photoURL: leftPhoto,
+        ...nextLeftStats,
+        lastMatchId: matchId,
+        lastOutcome: leftOutcome,
+        updatedAt: now,
+      }, { merge: true });
+      if (leftUserSnap?.exists) {
+        tx.update(leftUserRef, {
+          pkCurrentStreak: nextLeftStats.currentStreak,
+          pkHighestStreak: nextLeftStats.highestStreak,
+          pkTotalWins: nextLeftStats.totalWins,
+          pkTotalLosses: nextLeftStats.totalLosses,
+          pkTotalDraws: nextLeftStats.totalDraws,
+          pkTotalMatches: nextLeftStats.totalMatches,
+          updatedAt: now,
+        });
+      }
+      tx.set(db.collection('ppPkMatchHistory').doc(`${leftUid}_${matchId}`), {
+        uid: leftUid,
+        matchId,
+        sessionId,
+        side: 'left',
+        opponentUid: rightUid,
+        opponentName: rightName,
+        opponentPhoto: rightPhoto,
+        outcome: leftOutcome,
+        myScore: leftScore,
+        opponentScore: rightScore,
+        myGiftCoins: leftGiftCoins,
+        opponentGiftCoins: rightGiftCoins,
+        hostWinBoosterAwarded: hostWinBoosterAwarded && winnerSide === 'left',
+        streakAfter: nextLeftStats.currentStreak,
+        createdAt: now,
+        createdAtMs: nowMs,
+      });
+    }
+
+    if (rightUid) {
+      tx.set(rightStatsRef, {
+        uid: rightUid,
+        displayName: rightName,
+        photoURL: rightPhoto,
+        ...nextRightStats,
+        lastMatchId: matchId,
+        lastOutcome: rightOutcome,
+        updatedAt: now,
+      }, { merge: true });
+      if (rightUserSnap?.exists) {
+        tx.update(rightUserRef, {
+          pkCurrentStreak: nextRightStats.currentStreak,
+          pkHighestStreak: nextRightStats.highestStreak,
+          pkTotalWins: nextRightStats.totalWins,
+          pkTotalLosses: nextRightStats.totalLosses,
+          pkTotalDraws: nextRightStats.totalDraws,
+          pkTotalMatches: nextRightStats.totalMatches,
+          updatedAt: now,
+        });
+      }
+      tx.set(db.collection('ppPkMatchHistory').doc(`${rightUid}_${matchId}`), {
+        uid: rightUid,
+        matchId,
+        sessionId,
+        side: 'right',
+        opponentUid: leftUid,
+        opponentName: leftName,
+        opponentPhoto: leftPhoto,
+        outcome: rightOutcome,
+        myScore: rightScore,
+        opponentScore: leftScore,
+        myGiftCoins: rightGiftCoins,
+        opponentGiftCoins: leftGiftCoins,
+        hostWinBoosterAwarded: hostWinBoosterAwarded && winnerSide === 'right',
+        streakAfter: nextRightStats.currentStreak,
+        createdAt: now,
+        createdAtMs: nowMs,
+      });
+    }
+
+    if (hostWinBoosterAwarded && winnerUid && winnerInvRef) {
+      const prevInv = winnerInvSnap?.exists ? winnerInvSnap.data() || {} : {};
+      const nextHostBoosters = Math.max(0, Math.floor(Number(prevInv.hostWinBoosters || 0))) + 1;
+      const prevHist = Array.isArray(prevInv.history) ? prevInv.history : [];
+      const winningCoins = winnerSide === 'left' ? leftGiftCoins : rightGiftCoins;
+      const winnerName = winnerSide === 'left' ? leftName : rightName;
+      const histEntry = {
+        id: `hw_${matchId}`,
+        boosterType: 'host_win',
+        action: 'earned',
+        matchId,
+        sessionId,
+        detail: `Won PK match with ${winningCoins.toLocaleString()} base gift Coins (> ${cfg.hostWinBoosterThresholdCoins.toLocaleString()})`,
+        createdAtMs: nowMs,
+      };
+      tx.set(winnerInvRef, {
+        uid: winnerUid,
+        displayName: winnerName,
+        hostWinBoosters: nextHostBoosters,
+        gifterMilestoneBoosters: Math.max(0, Math.floor(Number(prevInv.gifterMilestoneBoosters || 0))),
+        totalHostWinBoostersEarned: Math.max(0, Math.floor(Number(prevInv.totalHostWinBoostersEarned || 0))) + 1,
+        history: [histEntry, ...prevHist].slice(0, 50),
+        updatedAt: now,
+      }, { merge: true });
+
+      tx.set(db.collection('ppPkBoosterEvents').doc(), {
+        uid: winnerUid,
+        displayName: winnerName,
+        boosterType: 'host_win',
+        action: 'earned',
+        matchId,
+        sessionId,
+        winningBaseGiftCoins: winningCoins,
+        thresholdCoins: cfg.hostWinBoosterThresholdCoins,
+        createdAt: now,
+        createdAtMs: nowMs,
+      });
+
+      tx.set(db.collection('ppUserNotifications').doc(), {
+        uid: winnerUid,
+        type: 'pk_host_booster_earned',
+        title: '3X Lightning Glove Booster Earned!',
+        message: `You won your 1 vs 1 PK match with ${winningCoins.toLocaleString()} gift Coins and earned a 30-second 3X Host Win Booster.`,
+        relatedId: matchId,
+        read: false,
+        createdAt: now,
+      });
+    }
+
+    return {
+      ...sd,
+      ...sessionUpdate,
+      leftHost: { ...(sd.leftHost || {}), winStreak: nextLeftStats.currentStreak },
+      rightHost: { ...(sd.rightHost || {}), winStreak: nextRightStats.currentStreak },
+    };
+  });
+}
+
+async function cancelActivePkMatchIfNeeded(
+  db: FirebaseFirestore.Firestore,
+  sessionId: string,
+  sd: Record<string, any>,
+  reason: string
+): Promise<void> {
+  if (sd.status !== 'pk_active' || sd.finalized) return;
+  const matchId = String(sd.matchId || '');
+  if (!matchId) return;
+  const now = new Date();
+  const nowMs = now.getTime();
+  await db.collection('ppPkMatches').doc(matchId).set({
+    matchId,
+    sessionId,
+    status: 'cancelled',
+    finalized: true,
+    cancelReason: reason,
+    winnerSide: null,
+    winnerUid: null,
+    hostWinBoosterAwarded: false,
+    cancelledAt: now,
+    updatedAt: now,
+  }, { merge: true }).catch(() => undefined);
+
+  // Cancelled matches are strictly neutral: no streak increment and no host win booster.
+  const leftUid = String(sd.leftUid || '');
+  const rightUid = String(sd.rightUid || '');
+  const leftName = String(sd.leftHost?.displayName || 'Host A');
+  const rightName = String(sd.rightHost?.displayName || 'Host B');
+  if (leftUid) {
+    await db.collection('ppPkMatchHistory').doc(`${leftUid}_${matchId}`).set({
+      uid: leftUid,
+      matchId,
+      sessionId,
+      side: 'left',
+      opponentUid: rightUid,
+      opponentName: rightName,
+      outcome: 'cancelled',
+      myScore: Number(sd.leftScore || 0),
+      opponentScore: Number(sd.rightScore || 0),
+      hostWinBoosterAwarded: false,
+      streakAfter: Number(sd.leftHost?.winStreak || 0),
+      cancelReason: reason,
+      createdAt: now,
+      createdAtMs: nowMs,
+    }).catch(() => undefined);
+  }
+  if (rightUid) {
+    await db.collection('ppPkMatchHistory').doc(`${rightUid}_${matchId}`).set({
+      uid: rightUid,
+      matchId,
+      sessionId,
+      side: 'right',
+      opponentUid: leftUid,
+      opponentName: leftName,
+      outcome: 'cancelled',
+      myScore: Number(sd.rightScore || 0),
+      opponentScore: Number(sd.leftScore || 0),
+      hostWinBoosterAwarded: false,
+      streakAfter: Number(sd.rightHost?.winStreak || 0),
+      cancelReason: reason,
+      createdAt: now,
+      createdAtMs: nowMs,
+    }).catch(() => undefined);
+  }
+}
+
+async function syncUserProfileToActiveRooms(
+  db: any,
+  uid: string,
+  patch: { displayName?: string; username?: string; photoURL?: string; level?: number },
+): Promise<void> {
+  try {
+    const snap = await db.collection('ppPartyRooms').where('status', '==', 'active').limit(50).get();
+    for (const doc of snap.docs) {
+      const room = doc.data() || {};
+      const members = Array.isArray(room.members) ? room.members : [];
+      const isHost = String(room.ownerUid || '') === uid;
+      const inMembers = members.some((m: any) => String(m?.uid || '') === uid);
+      if (!isHost && !inMembers) continue;
+      const updates: Record<string, any> = {};
+      if (isHost) {
+        if (patch.displayName) updates.hostName = patch.displayName;
+        if (patch.username !== undefined) updates.hostUsername = patch.username;
+        if (patch.photoURL !== undefined) updates.hostPhoto = patch.photoURL;
+        if (typeof patch.level === 'number') updates.hostLevel = patch.level;
+      }
+      if (inMembers) {
+        updates.members = members.map((m: any) => {
+          if (String(m?.uid || '') !== uid) return m;
+          return {
+            ...m,
+            ...(patch.displayName ? { name: patch.displayName } : {}),
+            ...(patch.username !== undefined ? { username: patch.username } : {}),
+            ...(patch.photoURL !== undefined ? { photoURL: patch.photoURL } : {}),
+            ...(typeof patch.level === 'number' ? { level: patch.level } : {}),
+          };
+        });
+      }
+      if (Object.keys(updates).length) {
+        await doc.ref.update(updates).catch(() => undefined);
+      }
+    }
+  } catch {
+    // Non-fatal background sync
+  }
+}
 
 async function getHostModeratorUidSet(db: any, hostUid: string): Promise<Set<string>> {
   if (!hostUid) return new Set();
@@ -94,18 +612,7 @@ async function logPartyModerationAction(
   }
 }
 
-function loadAppletProjectId(): string {
-  try {
-    const raw = readFileSync(path.resolve(process.cwd(), 'firebase-applet-config.json'), 'utf8');
-    const parsed = JSON.parse(raw);
-    const id = String(parsed?.projectId || '').trim();
-    return id && id !== 'remixed-project-id' ? id : '';
-  } catch {
-    return '';
-  }
-}
-
-const APPLET_PROJECT_ID = loadAppletProjectId();
+const APPLET_PROJECT_ID = APPLET_CONFIG.projectId;
 const EXTRA_AUTH_PROJECT_IDS = new Set(
   String(process.env.FIREBASE_AUTH_PROJECT_IDS || '')
     .split(',')
@@ -160,10 +667,11 @@ async function services() {
     const defaultApp = getApps().find((a) => a.name === '[DEFAULT]');
     adminApp = defaultApp || initializeApp({ credential: cert(serviceAccount) });
   }
+  const dbId = resolveDatabaseId(adminProjectId);
   const db =
-    !DATABASE_ID || DATABASE_ID === '(default)'
+    !dbId || dbId === '(default)'
       ? getFirestore(adminApp)
-      : getFirestore(adminApp, DATABASE_ID);
+      : getFirestore(adminApp, dbId);
   return { auth: getAuth(adminApp), db, isFallback: false as const, projectId: adminProjectId };
 }
 async function notifyRoomSeatDesign(roomId: string, seatDesign: string) {
@@ -190,25 +698,52 @@ async function verifiedUser(ctx) {
     } else {
       decoded = await svc.auth.verifyIdToken(token);
     }
-    if (decoded?.uid && !ensuredUids.has(decoded.uid)) {
+    if (decoded?.uid) {
       const userRef = svc.db.collection('ppUsers').doc(decoded.uid);
-      const userSnap = await userRef.get();
-      if (!userSnap.exists) {
-        await userRef.set({
-          uid: decoded.uid,
-          email: decoded.email || '',
-          displayName: decoded.name || (decoded.email ? String(decoded.email).split('@')[0] : 'Pardais Member'),
-          photoURL: decoded.picture || '',
-          username: 'pardais' + String(decoded.uid).slice(-6).toLowerCase(),
-          accountStatus: 'active',
-          coinBalance: 0,
-          earningDiamonds: 0,
-          level: 1,
-          createdAt: new Date(),
-          updatedAt: new Date(),
-        }, { merge: true });
+      if (!ensuredUids.has(decoded.uid)) {
+        const userSnap = await userRef.get();
+        const now = new Date();
+        const permanentPublicId = generatePermanentPublicId(decoded.uid);
+        if (!userSnap.exists) {
+          await userRef.set({
+            uid: decoded.uid,
+            publicId: permanentPublicId,
+            email: decoded.email || '',
+            displayName: decoded.name || (decoded.email ? String(decoded.email).split('@')[0] : 'Pardais Member'),
+            photoURL: decoded.picture || '',
+            username: 'pardais' + String(decoded.uid).slice(-6).toLowerCase(),
+            accountStatus: 'active',
+            coinBalance: 0,
+            earningDiamonds: 0,
+            totalQualifyingCoinsSpent: 0,
+            totalCoinsGifted: 0,
+            totalGiftsSent: 0,
+            totalGiftsReceived: 0,
+            level: 1,
+            createdAt: now,
+            lastLoginAt: now,
+            lastActiveAt: now,
+            updatedAt: now,
+          }, { merge: true });
+        } else {
+          // NEVER overwrite existing user records (coins, level, photoURL, publicId, createdAt).
+          // Only backfill missing permanent publicId and touch lastActiveAt.
+          const existing = userSnap.data() || {};
+          const patch: Record<string, any> = { lastActiveAt: now };
+          if (!existing.publicId) patch.publicId = permanentPublicId;
+          if (!existing.uid) patch.uid = decoded.uid;
+          if (!existing.email && decoded.email) patch.email = decoded.email;
+          await userRef.set(patch, { merge: true });
+        }
+        ensuredUids.add(decoded.uid);
+        lastHeartbeatWriteMap.set(decoded.uid, now.getTime());
+      } else {
+        const lastBeat = lastHeartbeatWriteMap.get(decoded.uid) || 0;
+        if (Date.now() - lastBeat > 60_000) {
+          lastHeartbeatWriteMap.set(decoded.uid, Date.now());
+          userRef.set({ lastActiveAt: new Date() }, { merge: true }).catch(() => undefined);
+        }
       }
-      ensuredUids.add(decoded.uid);
     }
   }
   return decoded;
@@ -361,42 +896,426 @@ export const handler = router({
     const missing = groups.filter(group => !group.some(name => names.includes(name))).map(group => group.join(' or '));
     return json({ configured: missing.length === 0, missing });
   }],
+  'GET /api/levels/config': [async () => {
+    try {
+      const { db } = await services();
+      const config = await getLevelConfig(db);
+      return json(config);
+    } catch (e) {
+      return error(e instanceof Error ? e.message : 'Could not load level progression config.', 500);
+    }
+  }],
+  'POST /api/auth/bootstrap': [async (ctx) => {
+    try {
+      const user = await verifiedUser(ctx);
+      const { db } = await services();
+      const userRef = db.collection('ppUsers').doc(user.uid);
+      const permanentPublicId = generatePermanentPublicId(user.uid);
+      const now = new Date();
+      const levelConfig = await getLevelConfig(db);
+
+      const profileData = await db.runTransaction(async (tx) => {
+        const snap = await tx.get(userRef);
+        if (!snap.exists) {
+          const initial = {
+            uid: user.uid,
+            publicId: permanentPublicId,
+            email: user.email || '',
+            displayName: user.name || (user.email ? String(user.email).split('@')[0] : 'Pardais Member'),
+            username: 'pardais' + String(user.uid).slice(-6).toLowerCase(),
+            photoURL: user.picture || '',
+            coverURL: '',
+            bio: '',
+            dateOfBirth: '',
+            accountStatus: 'active',
+            coinBalance: 0,
+            earningDiamonds: 0,
+            totalQualifyingCoinsSpent: 0,
+            totalCoinsGifted: 0,
+            totalGiftsSent: 0,
+            totalGiftsReceived: 0,
+            level: 1,
+            vipLevel: '',
+            vipLabel: '',
+            verifiedTag: false,
+            kycStatus: 'none',
+            createdAt: now,
+            lastLoginAt: now,
+            lastActiveAt: now,
+            updatedAt: now,
+          };
+          tx.set(userRef, initial, { merge: true });
+          return { ...initial, isNewUser: true };
+        }
+        // Returning user: NEVER overwrite coins, diamonds, level, photoURL, coverURL, displayName, publicId, or createdAt!
+        const existing = snap.data() || {};
+        const patch: Record<string, any> = {
+          lastLoginAt: now,
+          lastActiveAt: now,
+        };
+        if (!existing.publicId) patch.publicId = permanentPublicId;
+        if (!existing.uid) patch.uid = user.uid;
+        if (!existing.email && user.email) patch.email = user.email;
+        if (!existing.createdAt) patch.createdAt = now;
+        tx.set(userRef, patch, { merge: true });
+        return {
+          ...existing,
+          ...patch,
+          isNewUser: false,
+        };
+      });
+
+      const [avatarMediaSnap, coverMediaSnap] = await Promise.all([
+        db.collection('ppUserMedia').doc(`${user.uid}_avatar`).get().catch(() => null),
+        db.collection('ppUserMedia').doc(`${user.uid}_cover`).get().catch(() => null),
+      ]);
+      const avatarMedia = avatarMediaSnap?.exists ? avatarMediaSnap.data() || {} : null;
+      const coverMedia = coverMediaSnap?.exists ? coverMediaSnap.data() || {} : null;
+      const resolvedAvatar = resolveProfileMediaField(
+        ctx,
+        user.uid,
+        'avatar',
+        profileData,
+        Boolean(avatarMedia?.dataUrl),
+        String(avatarMedia?.version || ''),
+      );
+      const resolvedCover = resolveProfileMediaField(
+        ctx,
+        user.uid,
+        'cover',
+        profileData,
+        Boolean(coverMedia?.dataUrl),
+        String(coverMedia?.version || ''),
+      );
+
+      // Heal stored ppUsers URLs non-destructively if Firestore media exists or legacy R2 URL was saved
+      const mediaHealPatch: Record<string, any> = {};
+      if (resolvedAvatar.url && resolvedAvatar.url !== String(profileData.photoURL || '') && resolvedAvatar.storage) {
+        mediaHealPatch.photoURL = resolvedAvatar.url;
+        mediaHealPatch.photoVersion = resolvedAvatar.version;
+        mediaHealPatch.photoStorage = resolvedAvatar.storage;
+      }
+      if (resolvedCover.url && resolvedCover.url !== String(profileData.coverURL || '') && resolvedCover.storage) {
+        mediaHealPatch.coverURL = resolvedCover.url;
+        mediaHealPatch.coverVersion = resolvedCover.version;
+        mediaHealPatch.coverStorage = resolvedCover.storage;
+      }
+      if (Object.keys(mediaHealPatch).length) {
+        void userRef.set(mediaHealPatch, { merge: true }).catch(() => undefined);
+      }
+
+      const qualifyingSpent = Math.max(
+        0,
+        Number(profileData.totalQualifyingCoinsSpent ?? profileData.totalCoinsGifted ?? 0),
+      );
+      const levelProgress = computeLevelProgress(
+        qualifyingSpent,
+        levelConfig.levels,
+        Number(profileData.level ?? profileData.userLevel ?? 1),
+      );
+
+      return json({
+        ok: true,
+        isNewUser: Boolean(profileData.isNewUser),
+        isSuperAdmin: isSuperAdminEmail(user.email),
+        publicId: String(profileData.publicId || permanentPublicId),
+        profile: {
+          uid: user.uid,
+          publicId: String(profileData.publicId || permanentPublicId),
+          email: String(profileData.email || user.email || ''),
+          displayName: String(profileData.displayName || user.name || 'Pardais Member'),
+          username: String(profileData.username || ''),
+          photoURL: resolvedAvatar.url,
+          photoKey: String(profileData.photoKey || ''),
+          photoVersion: resolvedAvatar.version,
+          photoStorage: resolvedAvatar.storage,
+          coverURL: resolvedCover.url,
+          coverKey: String(profileData.coverKey || ''),
+          coverVersion: resolvedCover.version,
+          coverStorage: resolvedCover.storage,
+          bio: String(profileData.bio || ''),
+          dateOfBirth: String(profileData.dateOfBirth || ''),
+          accountStatus: String(profileData.accountStatus || 'active'),
+          coinBalance: Math.max(0, Number(profileData.coinBalance ?? profileData.coinsBalance ?? 0)),
+          earningDiamonds: Math.max(0, Number(profileData.earningDiamonds ?? profileData.diamondsBalance ?? 0)),
+          totalQualifyingCoinsSpent: qualifyingSpent,
+          level: levelProgress.level,
+          vipLevel: String(profileData.vipLevel || ''),
+          vipLabel: String(profileData.vipLabel || profileData.vipLevel || ''),
+          agencyName: String(profileData.agencyName || ''),
+          verifiedTag: Boolean(profileData.verifiedTag || profileData.kycStatus === 'approved'),
+          kycStatus: String(profileData.kycStatus || (profileData.verifiedTag ? 'approved' : 'none')),
+          createdAt: profileData.createdAt?.toDate?.()?.toISOString?.() || (profileData.createdAt instanceof Date ? profileData.createdAt.toISOString() : null),
+          lastLoginAt: now.toISOString(),
+        },
+        levelProgress,
+      });
+    } catch (e) {
+      return error(e instanceof Error ? e.message : 'Could not bootstrap user profile.', 500);
+    }
+  }],
+  'POST /api/user/heartbeat': [async (ctx) => {
+    try {
+      const user = await verifiedUser(ctx);
+      const { db } = await services();
+      const now = new Date();
+      lastHeartbeatWriteMap.set(user.uid, now.getTime());
+      await db.collection('ppUsers').doc(user.uid).set({ lastActiveAt: now }, { merge: true });
+      return json({ ok: true, lastActiveAt: now.toISOString() });
+    } catch (e) {
+      return error(e instanceof Error ? e.message : 'Heartbeat failed.', 500);
+    }
+  }],
+  'POST /api/profile/update': [async (ctx) => {
+    try {
+      const user = await verifiedUser(ctx);
+      const body = (ctx.body || {}) as {
+        displayName?: string;
+        username?: string;
+        photoURL?: string;
+        photoKey?: string;
+        photoVersion?: string;
+        photoStorage?: string;
+        coverURL?: string;
+        coverKey?: string;
+        coverVersion?: string;
+        coverStorage?: string;
+        bio?: string;
+        dateOfBirth?: string;
+      };
+      const { db } = await services();
+      const patch: Record<string, any> = { updatedAt: new Date(), lastActiveAt: new Date() };
+      const syncPatch: { displayName?: string; username?: string; photoURL?: string } = {};
+
+      if (typeof body.displayName === 'string') {
+        const clean = body.displayName.trim().slice(0, 120);
+        if (!clean) return error('Display name cannot be empty.', 400);
+        patch.displayName = clean;
+        syncPatch.displayName = clean;
+      }
+      if (typeof body.username === 'string') {
+        const clean = body.username.trim().toLowerCase().replace(/[^a-z0-9_.-]/g, '').slice(0, 60);
+        if (!clean) return error('Username must contain letters or numbers.', 400);
+        patch.username = clean;
+        syncPatch.username = clean;
+      }
+      if (typeof body.photoURL === 'string') {
+        const clean = body.photoURL.trim().slice(0, 2048);
+        if (clean && !clean.startsWith('https://') && !clean.startsWith('http://') && !clean.startsWith('/')) {
+          return error('Invalid profile photo URL.', 400);
+        }
+        patch.photoURL = clean;
+        syncPatch.photoURL = clean;
+      }
+      if (typeof body.photoKey === 'string') {
+        patch.photoKey = body.photoKey.trim().slice(0, 512);
+      }
+      if (typeof body.photoVersion === 'string') {
+        patch.photoVersion = body.photoVersion.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+      }
+      if (typeof body.photoStorage === 'string') {
+        patch.photoStorage = body.photoStorage.trim().slice(0, 32);
+      }
+      if (typeof body.coverURL === 'string') {
+        const clean = body.coverURL.trim().slice(0, 2048);
+        if (clean && !clean.startsWith('https://') && !clean.startsWith('http://') && !clean.startsWith('/')) {
+          return error('Invalid cover image URL.', 400);
+        }
+        patch.coverURL = clean;
+      }
+      if (typeof body.coverKey === 'string') {
+        patch.coverKey = body.coverKey.trim().slice(0, 512);
+      }
+      if (typeof body.coverVersion === 'string') {
+        patch.coverVersion = body.coverVersion.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+      }
+      if (typeof body.coverStorage === 'string') {
+        patch.coverStorage = body.coverStorage.trim().slice(0, 32);
+      }
+      if (typeof body.bio === 'string') {
+        patch.bio = body.bio.trim().slice(0, 500);
+      }
+      if (typeof body.dateOfBirth === 'string') {
+        patch.dateOfBirth = body.dateOfBirth.trim().slice(0, 32);
+      }
+
+      const userRef = db.collection('ppUsers').doc(user.uid);
+      await userRef.set(patch, { merge: true });
+      if (Object.keys(syncPatch).length) {
+        await syncUserProfileToActiveRooms(db, user.uid, syncPatch);
+      }
+      const updated = (await userRef.get()).data() || {};
+      return json({
+        updated: true,
+        profile: {
+          uid: user.uid,
+          publicId: String(updated.publicId || generatePermanentPublicId(user.uid)),
+          displayName: String(updated.displayName || ''),
+          username: String(updated.username || ''),
+          photoURL: String(updated.photoURL || ''),
+          photoKey: String(updated.photoKey || ''),
+          photoVersion: String(updated.photoVersion || ''),
+          photoStorage: String(updated.photoStorage || ''),
+          coverURL: String(updated.coverURL || ''),
+          coverKey: String(updated.coverKey || ''),
+          coverVersion: String(updated.coverVersion || ''),
+          coverStorage: String(updated.coverStorage || ''),
+          bio: String(updated.bio || ''),
+          dateOfBirth: String(updated.dateOfBirth || ''),
+        },
+      });
+    } catch (e) {
+      console.error('Profile update failed:', e);
+      return error(e instanceof Error ? e.message : 'Could not save profile changes.', 500);
+    }
+  }],
   'POST /api/profile/upload': [async (ctx) => {
     try {
       const user = await verifiedUser(ctx);
-      const body = (ctx.body || {}) as { kind?:string; contentType?:string; dataBase64?:string };
-      const kind = String(body.kind || '');
+      const body = (ctx.body || {}) as { kind?: string; contentType?: string; dataBase64?: string; version?: string };
+      const kind = String(body.kind || '') as 'avatar' | 'cover';
       const contentType = String(body.contentType || '');
-      const dataBase64 = String(body.dataBase64 || '');
-      if (!['avatar','cover'].includes(kind)) return error('Invalid profile image type.',400);
-      if (!['image/jpeg','image/png','image/webp'].includes(contentType)) return error('Use a JPG, PNG or WebP image.',400);
-      if (!dataBase64 || dataBase64.length > 7_500_000) return error('Image is too large. Choose a smaller image.',413);
+      const dataBase64 = String(body.dataBase64 || '').replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, '').trim();
+      if (!['avatar', 'cover'].includes(kind)) return error('Invalid profile image type.', 400);
+      if (!['image/jpeg', 'image/png', 'image/webp'].includes(contentType)) return error('Use a JPG, PNG or WebP image.', 400);
+      if (!dataBase64 || dataBase64.length > 740_000) return error('Image is too large for Firestore storage. Please pick a smaller photo.', 413);
+      if (!/^[A-Za-z0-9+/=]+$/.test(dataBase64)) return error('Invalid image payload.', 400);
       const bytes = Buffer.from(dataBase64, 'base64');
-      if (!bytes.length || bytes.length > 5 * 1024 * 1024) return error('Image must be 5 MB or smaller.',413);
-      const storage = await r2();
-      const ext = contentType === 'image/jpeg' ? 'jpg' : contentType === 'image/png' ? 'png' : 'webp';
-      const key = 'profiles/' + user.uid + '/' + kind + '/' + randomUUID() + '.' + ext;
-      const client = new S3Client({
-        region: 'auto',
-        endpoint: 'https://' + storage.accountId + '.r2.cloudflarestorage.com',
-        credentials: {
-          accessKeyId: storage.accessKeyId,
-          secretAccessKey: storage.secretAccessKey,
-        },
-        forcePathStyle: true,
+      if (!bytes.length || bytes.length > 550 * 1024) return error('Compressed image must be 550 KB or smaller.', 413);
+
+      const rawVersion = String(body.version || '').trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+      const version = rawVersion || `v${Date.now().toString(36)}${randomUUID().slice(0, 6)}`;
+      const mediaId = `${user.uid}_${kind}`;
+      const dataUrl = `data:${contentType};base64,${dataBase64}`;
+      const publicUrl = buildProfileMediaUrl(ctx, user.uid, kind, version);
+
+      // Persist permanently in Firestore (ppUserMedia + ppUsers) — zero Cloudflare R2 dependency
+      const { db } = await services();
+      const now = new Date();
+      await db.collection('ppUserMedia').doc(mediaId).set({
+        uid: user.uid,
+        kind,
+        contentType,
+        dataUrl,
+        version,
+        byteLength: bytes.length,
+        updatedAt: now,
       });
-      await client.send(new PutObjectCommand({
-        Bucket: storage.bucket,
-        Key: key,
-        Body: bytes,
-        ContentType: contentType,
-        CacheControl: 'public, max-age=31536000, immutable',
-      }));
-      if (!storage.publicBase) return error('R2 upload succeeded, but the public R2 domain is not configured.',503);
-      return json({ uploaded:true, key, publicUrl:storage.publicBase + '/' + key });
+
+      if (kind === 'avatar') {
+        await db.collection('ppUsers').doc(user.uid).set(
+          {
+            photoURL: publicUrl,
+            photoKey: '',
+            photoVersion: version,
+            photoStorage: 'firestore',
+            updatedAt: now,
+          },
+          { merge: true },
+        );
+        await syncUserProfileToActiveRooms(db, user.uid, { photoURL: publicUrl });
+      } else {
+        await db.collection('ppUsers').doc(user.uid).set(
+          {
+            coverURL: publicUrl,
+            coverKey: '',
+            coverVersion: version,
+            coverStorage: 'firestore',
+            updatedAt: now,
+          },
+          { merge: true },
+        );
+      }
+      return json({
+        uploaded: true,
+        persisted: true,
+        storage: 'firestore',
+        key: mediaId,
+        version,
+        publicUrl,
+      });
     } catch (e) {
       console.error('Profile image upload failed:', e);
-      return error(e instanceof Error ? e.message : 'Could not upload profile image.',500);
+      return error(e instanceof Error ? e.message : 'Could not save profile image.', 500);
+    }
+  }],
+  'GET /api/profile/media/:uid/:kind': [async (ctx) => {
+    try {
+      const uid = String(ctx.params?.uid || '').trim();
+      const kind = String(ctx.params?.kind || '').trim();
+      if (!/^[a-zA-Z0-9_-]{1,128}$/.test(uid) || !['avatar', 'cover'].includes(kind)) {
+        return error('Invalid media path.', 400);
+      }
+      const { db } = await services();
+      const mediaSnap = await db.collection('ppUserMedia').doc(`${uid}_${kind}`).get();
+      if (mediaSnap.exists) {
+        const media = mediaSnap.data() || {};
+        const dataUrl = String(media.dataUrl || '');
+        const match = /^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl);
+        if (match) {
+          const mime = match[1];
+          const buffer = Buffer.from(match[2], 'base64');
+          const hasVersion = Boolean(String(ctx.query?.v || '').trim());
+          return {
+            statusCode: 200,
+            headers: {
+              'Content-Type': mime,
+              'Content-Length': String(buffer.length),
+              'Cache-Control': hasVersion ? 'public, max-age=31536000, immutable' : 'public, max-age=300',
+              'Cross-Origin-Resource-Policy': 'cross-origin',
+              'Access-Control-Allow-Origin': '*',
+            },
+            body: buffer,
+            isJson: false,
+          };
+        }
+      }
+
+      // Legacy fallback: if user previously uploaded to private R2 before Firestore migration, stream via S3 creds
+      const userSnap = await db.collection('ppUsers').doc(uid).get();
+      const userData = userSnap.exists ? userSnap.data() || {} : {};
+      const legacyKey = String(kind === 'avatar' ? userData.photoKey || '' : userData.coverKey || '').trim();
+      if (legacyKey) {
+        try {
+          const storage = await r2();
+          const client = new S3Client({
+            region: 'auto',
+            endpoint: 'https://' + storage.accountId + '.r2.cloudflarestorage.com',
+            credentials: {
+              accessKeyId: storage.accessKeyId,
+              secretAccessKey: storage.secretAccessKey,
+            },
+            forcePathStyle: true,
+          });
+          const obj = await client.send(new GetObjectCommand({ Bucket: storage.bucket, Key: legacyKey }));
+          if (obj.Body) {
+            const chunks: Uint8Array[] = [];
+            for await (const chunk of obj.Body as any) {
+              chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+            }
+            const buffer = Buffer.concat(chunks);
+            return {
+              statusCode: 200,
+              headers: {
+                'Content-Type': String(obj.ContentType || 'image/jpeg'),
+                'Content-Length': String(buffer.length),
+                'Cache-Control': 'public, max-age=86400',
+                'Cross-Origin-Resource-Policy': 'cross-origin',
+                'Access-Control-Allow-Origin': '*',
+              },
+              body: buffer,
+              isJson: false,
+            };
+          }
+        } catch {
+          // Fall through to 404
+        }
+      }
+
+      return error('Profile image not found.', 404);
+    } catch (e) {
+      console.error('Profile media fetch failed:', e);
+      return error('Could not load profile image.', 500);
     }
   }],
   'POST /api/profile/upload-url': [async (ctx) => {
@@ -738,13 +1657,21 @@ export const handler = router({
       if (!body.ownerUid || body.ownerUid === user.uid) return error('A valid creator is required.', 400);
       const { db } = await services();
       const ref = db.collection('ppReelFollows').doc(user.uid + '_' + body.ownerUid);
-      const snap = await ref.get();
+      const reverseRef = db.collection('ppReelFollows').doc(body.ownerUid + '_' + user.uid);
+      const [snap, reverseSnap] = await Promise.all([ref.get(), reverseRef.get()]);
+      const followsMe = reverseSnap.exists;
       if (snap.exists) {
         await ref.delete();
-        return json({ following: false });
+        return json({ following: false, followsMe, isFriend: false, relationship: 'none' });
       }
       await ref.set({ followerUid: user.uid, followingUid: body.ownerUid, createdAt: new Date() });
-      return json({ following: true });
+      const isFriend = followsMe;
+      return json({
+        following: true,
+        followsMe,
+        isFriend,
+        relationship: isFriend ? 'friends' : 'following',
+      });
     } catch (e) {
       return error(e instanceof Error ? e.message : 'Could not update follow.', 500);
     }
@@ -800,7 +1727,8 @@ export const handler = router({
       const snap = await db.collection('ppLiveStreams').doc(body.liveId).get();
       if (!snap.exists || snap.data()?.status !== 'live') return error('This live broadcast has ended.', 404);
       const live = snap.data()!;
-      const rtc = await agoraCredentials(String(live.channel), makeUid(user.uid), 'audience');
+      const effectiveChannel = String(live.cohostChannel || live.channel);
+      const rtc = await agoraCredentials(effectiveChannel, makeUid(user.uid), 'audience');
       const profileSnap = await db.collection('ppUsers').doc(String(live.ownerUid)).get();
       const profile = profileSnap.data() || {};
       const host = { ...(live.host || {}), uid: live.ownerUid, displayName: profile.displayName || live.hostName || 'Pardais Member', username: profile.username || '', publicId: profile.publicId || profile.uniqueId || profile.username || '', photoURL: profile.photoURL || '', level: Number(profile.level || profile.userLevel || 1), vipLevel: profile.vipLevel || '', vipLabel: profile.vipLabel || '', cameraOn: live.cameraOn !== false };
@@ -809,8 +1737,47 @@ export const handler = router({
       await snap.ref.collection('joinEvents').add(joinEvent);
       const followSnap = await db.collection('ppReelFollows').doc(user.uid + '_' + String(live.ownerUid)).get();
       await snap.ref.update({ viewers: (Number(live.viewers || 0) + 1) });
-      return json({ ...rtc, liveId: body.liveId, host, viewers: Number(live.viewers || 0) + 1, following: followSnap.exists });
+      let cohostSession: any = null;
+      if (live.cohostSessionId) {
+        const sSnap = await db.collection('ppLivePkSessions').doc(String(live.cohostSessionId)).get();
+        if (sSnap.exists && sSnap.data()?.status !== 'ended') {
+          let sd: any = sSnap.data()!;
+          const endsAtMs = Number(sd.pkEndsAtMs || sd.pkEndsAt?.toMillis?.() || 0);
+          if (sd.status === 'pk_active' && !sd.finalized && endsAtMs > 0 && Date.now() >= endsAtMs) {
+            const fin = await finalizePkMatchIfNeeded(db, sSnap.id).catch(() => null);
+            if (fin) sd = fin;
+          }
+          cohostSession = enrichPkSessionPayload(sSnap.id, sd, Date.now());
+        }
+      }
+      return json({
+        ...rtc,
+        liveId: body.liveId,
+        host,
+        viewers: Number(live.viewers || 0) + 1,
+        heartCount: Number(live.heartCount || 0),
+        startedAt: live.startedAt?.toDate?.()?.toISOString?.() || null,
+        following: followSnap.exists,
+        effectiveChannel,
+        cohostSession,
+      });
     } catch (e) { return error(e instanceof Error ? e.message : 'Could not join live.', 500); }
+  }],
+  'POST /api/live/rtc-switch': [async (ctx) => {
+    try {
+      const user = await verifiedUser(ctx);
+      const body = (ctx.body || {}) as { liveId?: string };
+      if (!body.liveId) return error('Live session ID is required.', 400);
+      const { db } = await services();
+      const snap = await db.collection('ppLiveStreams').doc(body.liveId).get();
+      if (!snap.exists || snap.data()?.status !== 'live') return error('Live stream not found.', 404);
+      const live = snap.data()!;
+      const effectiveChannel = String(live.cohostChannel || live.channel);
+      const isHost = String(live.ownerUid || '') === user.uid;
+      const agoraUid = isHost ? Number(live.agoraUid || makeUid(user.uid)) : makeUid(user.uid);
+      const rtc = await agoraCredentials(effectiveChannel, agoraUid, isHost ? 'publisher' : 'audience');
+      return json({ ...rtc, effectiveChannel, cohostSessionId: live.cohostSessionId || null });
+    } catch (e) { return error(e instanceof Error ? e.message : 'Could not switch live channel.', 500); }
   }],
   'POST /api/live/end': [async (ctx) => {
     try {
@@ -821,7 +1788,46 @@ export const handler = router({
       const ref = db.collection('ppLiveStreams').doc(body.liveId);
       const snap = await ref.get();
       if (!snap.exists || snap.data()?.ownerUid !== user.uid) return error('Live stream not found.', 404);
-      await ref.update({ status: 'ended', endedAt: new Date(), cameraOn: false });
+      const live = snap.data()!;
+      const now = new Date();
+      if (live.cohostSessionId) {
+        const sRef = db.collection('ppLivePkSessions').doc(String(live.cohostSessionId));
+        const sSnap = await sRef.get();
+        if (sSnap.exists) {
+          const sd = sSnap.data()!;
+          await cancelActivePkMatchIfNeeded(db, sSnap.id, sd, 'host_ended_live');
+          await sRef.update({ status: 'ended', endedAt: now, updatedAt: now }).catch(() => undefined);
+          const partnerLiveId = sd.leftLiveId === body.liveId ? sd.rightLiveId : sd.leftLiveId;
+          if (partnerLiveId) {
+            await db.collection('ppLiveStreams').doc(String(partnerLiveId)).update({
+              cohostSessionId: null,
+              cohostChannel: null,
+              cohostRole: null,
+              cohostPartnerLiveId: null,
+              updatedAt: now,
+            }).catch(() => undefined);
+          }
+        }
+      }
+      // Cancel any pending invites sent by or to this live
+      const [sentInv, recvInv] = await Promise.all([
+        db.collection('ppLiveCohostInvites').where('fromLiveId', '==', body.liveId).limit(20).get().catch(() => ({ docs: [] as any[] })),
+        db.collection('ppLiveCohostInvites').where('toLiveId', '==', body.liveId).limit(20).get().catch(() => ({ docs: [] as any[] })),
+      ]);
+      for (const d of [...sentInv.docs, ...recvInv.docs]) {
+        if (d.data()?.status === 'pending') {
+          await d.ref.update({ status: 'cancelled', updatedAt: now }).catch(() => undefined);
+        }
+      }
+      await ref.update({
+        status: 'ended',
+        endedAt: now,
+        cameraOn: false,
+        cohostSessionId: null,
+        cohostChannel: null,
+        cohostRole: null,
+        cohostPartnerLiveId: null,
+      });
       return json({ ended: true });
     } catch (e) { return error(e instanceof Error ? e.message : 'Could not end live.', 500); }
   }],
@@ -834,20 +1840,949 @@ export const handler = router({
       const ref = db.collection('ppLiveStreams').doc(body.liveId);
       const snap = await ref.get();
       if (!snap.exists || snap.data()?.ownerUid !== user.uid || snap.data()?.status !== 'live') return error('Active host session not found.', 404);
-      await ref.update({ cameraOn: body.cameraOn, updatedAt: new Date() });
+      const live = snap.data()!;
+      const now = new Date();
+      await ref.update({ cameraOn: body.cameraOn, updatedAt: now });
+      if (live.cohostSessionId) {
+        const sRef = db.collection('ppLivePkSessions').doc(String(live.cohostSessionId));
+        const sSnap = await sRef.get();
+        if (sSnap.exists && sSnap.data()?.status !== 'ended') {
+          const sd = sSnap.data()!;
+          if (sd.leftLiveId === body.liveId) {
+            await sRef.update({ 'leftHost.cameraOn': body.cameraOn, updatedAt: now }).catch(() => undefined);
+          } else if (sd.rightLiveId === body.liveId) {
+            await sRef.update({ 'rightHost.cameraOn': body.cameraOn, updatedAt: now }).catch(() => undefined);
+          }
+        }
+      }
       return json({ cameraOn: body.cameraOn });
     } catch (e) { return error(e instanceof Error ? e.message : 'Could not update camera state.', 500); }
   }],
   'GET /api/live/status/:id': [async (ctx) => {
     try {
       const { db } = await services();
-      const snap = await db.collection('ppLiveStreams').doc(ctx.params.id).get();
+      const liveId = ctx.params.id;
+      const snap = await db.collection('ppLiveStreams').doc(liveId).get();
       if (!snap.exists) return error('Live not found.', 404);
       const live = snap.data()!;
-      const events = await snap.ref.collection('joinEvents').orderBy('createdAt', 'desc').limit(1).get();
+      const [events, roomEventsSnap, recvInvSnap, sentInvSnap] = await Promise.all([
+        snap.ref.collection('joinEvents').orderBy('createdAt', 'desc').limit(1).get(),
+        snap.ref.collection('roomEvents').orderBy('createdAtMs', 'desc').limit(5).get().catch(() => ({ docs: [] as any[] })),
+        db.collection('ppLiveCohostInvites').where('toLiveId', '==', liveId).limit(15).get().catch(() => ({ docs: [] as any[] })),
+        db.collection('ppLiveCohostInvites').where('fromLiveId', '==', liveId).limit(15).get().catch(() => ({ docs: [] as any[] })),
+      ]);
       const latestEntry = events.empty ? null : { id: events.docs[0].id, ...events.docs[0].data() };
-      return json({ status: live.status, cameraOn: live.cameraOn !== false, viewers: Number(live.viewers || 0), heartCount: Number(live.heartCount || 0), startedAt: live.startedAt?.toDate?.()?.toISOString?.() || null, latestEntry });
+      const recentLevelUps = (roomEventsSnap.docs || [])
+        .map((d: any) => ({
+          id: d.id,
+          ...d.data(),
+          createdAt: d.data().createdAt?.toDate?.()?.toISOString?.() || null,
+        }))
+        .filter((ev: any) => ev.type === 'level_up');
+
+      let cohostSession: any = null;
+      if (live.cohostSessionId) {
+        const sRef = db.collection('ppLivePkSessions').doc(String(live.cohostSessionId));
+        const sSnap = await sRef.get();
+        if (sSnap.exists) {
+          let sd: any = { ...sSnap.data() };
+          if (sd.status !== 'ended') {
+            const endsAtMs = Number(sd.pkEndsAtMs || sd.pkEndsAt?.toMillis?.() || 0);
+            if (sd.status === 'pk_active' && !sd.finalized && endsAtMs > 0 && Date.now() >= endsAtMs) {
+              const finalized = await finalizePkMatchIfNeeded(db, sSnap.id).catch(() => null);
+              if (finalized) sd = finalized;
+            }
+            cohostSession = enrichPkSessionPayload(sSnap.id, sd, Date.now());
+          }
+        }
+      }
+
+      const nowMs = Date.now();
+      const mapInvite = (d: any) => {
+        const data = d.data() || {};
+        const createdMs = data.createdAt?.toMillis?.() || Number(data.createdAtMs || 0);
+        return {
+          id: d.id,
+          ...data,
+          createdAtMs: createdMs,
+          createdAt: data.createdAt?.toDate?.()?.toISOString?.() || null,
+        };
+      };
+      const incomingInvites = (recvInvSnap.docs || [])
+        .map(mapInvite)
+        .filter((inv: any) => inv.status === 'pending' && nowMs - inv.createdAtMs < 5 * 60 * 1000)
+        .sort((a: any, b: any) => b.createdAtMs - a.createdAtMs);
+      const outgoingInvites = (sentInvSnap.docs || [])
+        .map(mapInvite)
+        .filter((inv: any) => inv.status === 'pending' && nowMs - inv.createdAtMs < 5 * 60 * 1000)
+        .sort((a: any, b: any) => b.createdAtMs - a.createdAtMs);
+
+      return json({
+        status: live.status,
+        cameraOn: live.cameraOn !== false,
+        viewers: Number(live.viewers || 0),
+        heartCount: Number(live.heartCount || 0),
+        startedAt: live.startedAt?.toDate?.()?.toISOString?.() || null,
+        effectiveChannel: String(live.cohostChannel || live.channel || ''),
+        ownChannel: String(live.channel || ''),
+        cohostSessionId: live.cohostSessionId || null,
+        cohostSession,
+        incomingInvite: incomingInvites[0] || null,
+        outgoingInvite: outgoingInvites[0] || null,
+        latestEntry,
+        recentLevelUps,
+      });
     } catch (e) { return error(e instanceof Error ? e.message : 'Could not load live status.', 500); }
+  }],
+  'POST /api/live/cohost/candidates': [async (ctx) => {
+    try {
+      const user = await verifiedUser(ctx);
+      const body = (ctx.body || {}) as { liveId?: string };
+      const myLiveId = String(body.liveId || '').trim();
+      const { db } = await services();
+      const [liveSnap, sentInvSnap] = await Promise.all([
+        db.collection('ppLiveStreams').where('status', '==', 'live').limit(60).get(),
+        myLiveId
+          ? db.collection('ppLiveCohostInvites').where('fromLiveId', '==', myLiveId).limit(30).get().catch(() => ({ docs: [] as any[] }))
+          : Promise.resolve({ docs: [] as any[] }),
+      ]);
+      const pendingByTarget = new Map<string, string>();
+      const nowMs = Date.now();
+      for (const d of sentInvSnap.docs || []) {
+        const inv = d.data() || {};
+        const createdMs = inv.createdAt?.toMillis?.() || Number(inv.createdAtMs || 0);
+        if (inv.status === 'pending' && nowMs - createdMs < 5 * 60 * 1000 && inv.toLiveId) {
+          pendingByTarget.set(String(inv.toLiveId), d.id);
+        }
+      }
+      // Strictly SOLO live hosts only: exclude self and anyone already in a 1v1 co-host / PK session
+      const rawSolo = liveSnap.docs
+        .map((d) => ({ id: d.id, ...(d.data() as Record<string, any>) }))
+        .filter((l) => l.status === 'live' && l.ownerUid !== user.uid && !l.cohostSessionId);
+      const ownerUids = [...new Set(rawSolo.map((l) => String(l.ownerUid || '')).filter(Boolean))];
+      const userMap = new Map<string, any>();
+      if (ownerUids.length) {
+        const uSnaps = await db.getAll(...ownerUids.map((uid) => db.collection('ppUsers').doc(uid)));
+        uSnaps.forEach((s) => { if (s.exists) userMap.set(s.id, s.data() || {}); });
+      }
+      const candidates = rawSolo.map((l) => {
+        const u = userMap.get(String(l.ownerUid || '')) || {};
+        return {
+          liveId: l.id,
+          uid: String(l.ownerUid || ''),
+          displayName: String(u.displayName || l.hostName || l.host?.displayName || 'Pardais Host'),
+          photoURL: String(u.photoURL || l.host?.photoURL || ''),
+          level: Number(u.level || u.userLevel || l.host?.level || 1),
+          vipLabel: String(u.vipLabel || l.host?.vipLabel || ''),
+          publicId: String(u.publicId || u.uniqueId || u.username || l.host?.publicId || ''),
+          title: String(l.title || 'Solo Live'),
+          viewers: Number(l.viewers || 0),
+          invited: pendingByTarget.has(l.id),
+          inviteId: pendingByTarget.get(l.id) || null,
+        };
+      });
+      return json({ candidates });
+    } catch (e) { return error(e instanceof Error ? e.message : 'Could not load solo live hosts.', 500); }
+  }],
+  'POST /api/live/cohost/invite': [async (ctx) => {
+    try {
+      const user = await verifiedUser(ctx);
+      const body = (ctx.body || {}) as { liveId?: string; targetLiveId?: string };
+      const fromLiveId = String(body.liveId || '').trim();
+      const toLiveId = String(body.targetLiveId || '').trim();
+      if (!fromLiveId || !toLiveId || fromLiveId === toLiveId) return error('Select a valid solo host to invite.', 400);
+      const { db } = await services();
+      const [fromSnap, toSnap] = await Promise.all([
+        db.collection('ppLiveStreams').doc(fromLiveId).get(),
+        db.collection('ppLiveStreams').doc(toLiveId).get(),
+      ]);
+      if (!fromSnap.exists || fromSnap.data()?.status !== 'live' || fromSnap.data()?.ownerUid !== user.uid) {
+        return error('Your solo live must be active to send a 1v1 invite.', 400);
+      }
+      if (fromSnap.data()?.cohostSessionId) return error('You are already connected in a 1v1 session.', 400);
+      if (!toSnap.exists || toSnap.data()?.status !== 'live') return error('Selected host is no longer live.', 404);
+      if (toSnap.data()?.cohostSessionId) return error('Selected host is already in a 1v1 or PK match.', 400);
+
+      const existingSnap = await db.collection('ppLiveCohostInvites').where('fromLiveId', '==', fromLiveId).limit(20).get();
+      const nowMs = Date.now();
+      const duplicate = existingSnap.docs.find((d) => {
+        const inv = d.data() || {};
+        const createdMs = inv.createdAt?.toMillis?.() || Number(inv.createdAtMs || 0);
+        return inv.toLiveId === toLiveId && inv.status === 'pending' && nowMs - createdMs < 5 * 60 * 1000;
+      });
+      if (duplicate) {
+        return json({ invite: { id: duplicate.id, ...duplicate.data() }, alreadySent: true });
+      }
+
+      const [fromUserSnap, toUserSnap] = await Promise.all([
+        db.collection('ppUsers').doc(String(fromSnap.data()!.ownerUid)).get(),
+        db.collection('ppUsers').doc(String(toSnap.data()!.ownerUid)).get(),
+      ]);
+      const fu = fromUserSnap.data() || {};
+      const tu = toUserSnap.data() || {};
+      const now = new Date();
+      const inviteDoc = {
+        fromLiveId,
+        fromUid: String(fromSnap.data()!.ownerUid),
+        fromHost: {
+          uid: String(fromSnap.data()!.ownerUid),
+          displayName: String(fu.displayName || fromSnap.data()!.hostName || 'Host'),
+          photoURL: String(fu.photoURL || fromSnap.data()!.host?.photoURL || ''),
+          level: Number(fu.level || fu.userLevel || fromSnap.data()!.host?.level || 1),
+          publicId: String(fu.publicId || fu.uniqueId || fu.username || ''),
+        },
+        toLiveId,
+        toUid: String(toSnap.data()!.ownerUid),
+        toHost: {
+          uid: String(toSnap.data()!.ownerUid),
+          displayName: String(tu.displayName || toSnap.data()!.hostName || 'Host'),
+          photoURL: String(tu.photoURL || toSnap.data()!.host?.photoURL || ''),
+          level: Number(tu.level || tu.userLevel || toSnap.data()!.host?.level || 1),
+          publicId: String(tu.publicId || tu.uniqueId || tu.username || ''),
+        },
+        status: 'pending',
+        createdAt: now,
+        createdAtMs: now.getTime(),
+        updatedAt: now,
+      };
+      const invRef = await db.collection('ppLiveCohostInvites').add(inviteDoc);
+      return json({ invite: { id: invRef.id, ...inviteDoc } });
+    } catch (e) { return error(e instanceof Error ? e.message : 'Could not send 1v1 invite.', 500); }
+  }],
+  'POST /api/live/cohost/cancel': [async (ctx) => {
+    try {
+      const user = await verifiedUser(ctx);
+      const body = (ctx.body || {}) as { inviteId?: string };
+      if (!body.inviteId) return error('Invite ID is required.', 400);
+      const { db } = await services();
+      const invRef = db.collection('ppLiveCohostInvites').doc(body.inviteId);
+      const snap = await invRef.get();
+      if (!snap.exists || snap.data()?.fromUid !== user.uid) return error('Invite not found.', 404);
+      await invRef.update({ status: 'cancelled', updatedAt: new Date() });
+      return json({ cancelled: true });
+    } catch (e) { return error(e instanceof Error ? e.message : 'Could not cancel invite.', 500); }
+  }],
+  'POST /api/live/cohost/respond': [async (ctx) => {
+    try {
+      const user = await verifiedUser(ctx);
+      const body = (ctx.body || {}) as { inviteId?: string; decision?: 'accept' | 'decline' };
+      const inviteId = String(body.inviteId || '').trim();
+      const decision = body.decision === 'accept' ? 'accept' : 'decline';
+      if (!inviteId) return error('Invite ID is required.', 400);
+      const { db } = await services();
+      const invRef = db.collection('ppLiveCohostInvites').doc(inviteId);
+      const invSnap = await invRef.get();
+      if (!invSnap.exists) return error('Invite not found.', 404);
+      const inv = invSnap.data()!;
+      if (inv.toUid !== user.uid) return error('Only the invited host can respond.', 403);
+      if (inv.status !== 'pending') return error('This invite is no longer active.', 400);
+      const now = new Date();
+      if (decision === 'decline') {
+        await invRef.update({ status: 'declined', updatedAt: now });
+        return json({ status: 'declined' });
+      }
+
+      const fromLiveRef = db.collection('ppLiveStreams').doc(String(inv.fromLiveId));
+      const toLiveRef = db.collection('ppLiveStreams').doc(String(inv.toLiveId));
+      const [fromUserSnap, toUserSnap, fromStatsSnap, toStatsSnap, pkCfg] = await Promise.all([
+        db.collection('ppUsers').doc(String(inv.fromUid)).get(),
+        db.collection('ppUsers').doc(String(inv.toUid)).get(),
+        db.collection('ppPkStats').doc(String(inv.fromUid)).get(),
+        db.collection('ppPkStats').doc(String(inv.toUid)).get(),
+        getPkConfig(db),
+      ]);
+      const fu = fromUserSnap.data() || {};
+      const tu = toUserSnap.data() || {};
+      const fStats = fromStatsSnap.exists ? fromStatsSnap.data() || {} : {};
+      const tStats = toStatsSnap.exists ? toStatsSnap.data() || {} : {};
+
+      const sessionResult = await db.runTransaction(async (tx) => {
+        const [fSnap, tSnap, freshInv] = await Promise.all([tx.get(fromLiveRef), tx.get(toLiveRef), tx.get(invRef)]);
+        if (!freshInv.exists || freshInv.data()?.status !== 'pending') throw new Error('Invite expired or cancelled.');
+        if (!fSnap.exists || fSnap.data()?.status !== 'live') throw new Error('Inviting host is no longer live.');
+        if (!tSnap.exists || tSnap.data()?.status !== 'live') throw new Error('Your live must be active to join 1v1.');
+        const fLive = fSnap.data()!;
+        const tLive = tSnap.data()!;
+        if (fLive.cohostSessionId) throw new Error('Inviting host is already in a 1v1 session.');
+        if (tLive.cohostSessionId) throw new Error('You are already in a 1v1 session.');
+
+        const sharedChannel = String(fLive.channel);
+        const leftAgoraUid = Number(fLive.agoraUid || makeUid(String(fLive.ownerUid)));
+        const rightAgoraUid = Number(tLive.agoraUid || makeUid(String(tLive.ownerUid)));
+        const sessionRef = db.collection('ppLivePkSessions').doc();
+        const sessionDoc = {
+          channel: sharedChannel,
+          status: 'cohost',
+          matchId: null,
+          leftLiveId: fSnap.id,
+          leftUid: String(fLive.ownerUid),
+          leftAgoraUid,
+          leftHost: {
+            uid: String(fLive.ownerUid),
+            displayName: String(fu.displayName || fLive.hostName || fLive.host?.displayName || 'Host A'),
+            photoURL: String(fu.photoURL || fLive.host?.photoURL || ''),
+            level: Number(fu.level || fu.userLevel || fLive.host?.level || 1),
+            publicId: String(fu.publicId || fu.uniqueId || fu.username || ''),
+            cameraOn: fLive.cameraOn !== false,
+            winStreak: Number(fStats.currentStreak ?? fu.pkCurrentStreak ?? 0),
+          },
+          rightLiveId: tSnap.id,
+          rightUid: String(tLive.ownerUid),
+          rightAgoraUid,
+          rightHost: {
+            uid: String(tLive.ownerUid),
+            displayName: String(tu.displayName || tLive.hostName || tLive.host?.displayName || 'Host B'),
+            photoURL: String(tu.photoURL || tLive.host?.photoURL || ''),
+            level: Number(tu.level || tu.userLevel || tLive.host?.level || 1),
+            publicId: String(tu.publicId || tu.uniqueId || tu.username || ''),
+            cameraOn: tLive.cameraOn !== false,
+            winStreak: Number(tStats.currentStreak ?? tu.pkCurrentStreak ?? 0),
+          },
+          pkRequestedByUid: null,
+          pkRequestedByName: null,
+          pkRequestedAt: null,
+          pkStartedAt: null,
+          pkStartedAtMs: 0,
+          pkEndsAt: null,
+          pkEndsAtMs: 0,
+          pkDurationSec: pkCfg.matchDurationSec,
+          configSnapshot: pkCfg,
+          leftScore: 0,
+          rightScore: 0,
+          leftBaseScore: 0,
+          rightBaseScore: 0,
+          leftGiftCoins: 0,
+          rightGiftCoins: 0,
+          leftGiftScore: 0,
+          rightGiftScore: 0,
+          leftDoubleTapEvents: 0,
+          rightDoubleTapEvents: 0,
+          leftDoubleTapScore: 0,
+          rightDoubleTapScore: 0,
+          leftFloatingHearts: 0,
+          rightFloatingHearts: 0,
+          leftBonus3xScore: 0,
+          rightBonus3xScore: 0,
+          leftBooster: null,
+          rightBooster: null,
+          leftTopGifters: [],
+          rightTopGifters: [],
+          gifterMatchCoins: {},
+          gifterMilestoneAwardedUids: [],
+          latestGift: null,
+          winnerSide: null,
+          finalized: false,
+          hostWinBoosterAwarded: false,
+          createdAt: now,
+          updatedAt: now,
+        };
+        tx.set(sessionRef, sessionDoc);
+        tx.update(fromLiveRef, {
+          cohostSessionId: sessionRef.id,
+          cohostChannel: sharedChannel,
+          cohostRole: 'left',
+          cohostPartnerLiveId: tSnap.id,
+          updatedAt: now,
+        });
+        tx.update(toLiveRef, {
+          cohostSessionId: sessionRef.id,
+          cohostChannel: sharedChannel,
+          cohostRole: 'right',
+          cohostPartnerLiveId: fSnap.id,
+          updatedAt: now,
+        });
+        tx.update(invRef, { status: 'accepted', sessionId: sessionRef.id, updatedAt: now });
+        return { sessionId: sessionRef.id, session: { id: sessionRef.id, ...sessionDoc }, sharedChannel, rightAgoraUid };
+      });
+
+      const rtc = await agoraCredentials(sessionResult.sharedChannel, sessionResult.rightAgoraUid, 'publisher');
+      return json({ status: 'accepted', session: sessionResult.session, rtc });
+    } catch (e) { return error(e instanceof Error ? e.message : 'Could not respond to invite.', 400); }
+  }],
+  'POST /api/live/cohost/leave': [async (ctx) => {
+    try {
+      const user = await verifiedUser(ctx);
+      const body = (ctx.body || {}) as { liveId?: string };
+      if (!body.liveId) return error('Live ID is required.', 400);
+      const { db } = await services();
+      const liveRef = db.collection('ppLiveStreams').doc(body.liveId);
+      const liveSnap = await liveRef.get();
+      if (!liveSnap.exists || liveSnap.data()?.ownerUid !== user.uid) return error('Live not found.', 404);
+      const live = liveSnap.data()!;
+      const now = new Date();
+      if (live.cohostSessionId) {
+        const sRef = db.collection('ppLivePkSessions').doc(String(live.cohostSessionId));
+        const sSnap = await sRef.get();
+        if (sSnap.exists) {
+          const sd = sSnap.data()!;
+          await cancelActivePkMatchIfNeeded(db, sSnap.id, sd, 'host_left_cohost');
+          await sRef.update({ status: 'ended', endedAt: now, updatedAt: now }).catch(() => undefined);
+          const ids = [sd.leftLiveId, sd.rightLiveId].filter(Boolean);
+          for (const id of ids) {
+            await db.collection('ppLiveStreams').doc(String(id)).update({
+              cohostSessionId: null,
+              cohostChannel: null,
+              cohostRole: null,
+              cohostPartnerLiveId: null,
+              updatedAt: now,
+            }).catch(() => undefined);
+          }
+        }
+      } else {
+        await liveRef.update({ cohostSessionId: null, cohostChannel: null, cohostRole: null, cohostPartnerLiveId: null, updatedAt: now }).catch(() => undefined);
+      }
+      const ownChannel = String(live.channel);
+      const rtc = await agoraCredentials(ownChannel, Number(live.agoraUid || makeUid(user.uid)), 'publisher');
+      return json({ left: true, rtc, ownChannel });
+    } catch (e) { return error(e instanceof Error ? e.message : 'Could not leave 1v1 session.', 500); }
+  }],
+  'POST /api/live/pk/request': [async (ctx) => {
+    try {
+      const user = await verifiedUser(ctx);
+      const body = (ctx.body || {}) as { liveId?: string };
+      if (!body.liveId) return error('Live ID is required.', 400);
+      const { db } = await services();
+      const liveSnap = await db.collection('ppLiveStreams').doc(body.liveId).get();
+      if (!liveSnap.exists || liveSnap.data()?.ownerUid !== user.uid || liveSnap.data()?.status !== 'live') {
+        return error('Active host session not found.', 404);
+      }
+      const sessionId = String(liveSnap.data()?.cohostSessionId || '');
+      if (!sessionId) return error('Connect with another host in 1 vs 1 before starting PK.', 400);
+      const sRef = db.collection('ppLivePkSessions').doc(sessionId);
+      const sSnap = await sRef.get();
+      if (!sSnap.exists || sSnap.data()?.status === 'ended') return error('1 vs 1 session is no longer active.', 404);
+      const sd = sSnap.data()!;
+      if (sd.leftUid !== user.uid && sd.rightUid !== user.uid) return error('Only 1 vs 1 hosts can request PK.', 403);
+      if (sd.status === 'pk_active') return error('A 1 vs 1 PK match is already live.', 400);
+      const requesterName = sd.leftUid === user.uid ? sd.leftHost?.displayName : sd.rightHost?.displayName;
+      const now = new Date();
+      await sRef.update({
+        status: 'pk_pending',
+        pkRequestedByUid: user.uid,
+        pkRequestedByName: String(requesterName || user.name || 'Host'),
+        pkRequestedAt: now,
+        winnerSide: null,
+        updatedAt: now,
+      });
+      const updated = (await sRef.get()).data()!;
+      return json({
+        session: {
+          id: sRef.id,
+          ...updated,
+          pkStartedAt: updated.pkStartedAt?.toDate?.()?.toISOString?.() || null,
+          pkEndsAt: updated.pkEndsAt?.toDate?.()?.toISOString?.() || null,
+          pkRequestedAt: updated.pkRequestedAt?.toDate?.()?.toISOString?.() || null,
+          serverNowMs: Date.now(),
+        },
+      });
+    } catch (e) { return error(e instanceof Error ? e.message : 'Could not send PK request.', 500); }
+  }],
+  'POST /api/live/pk/respond': [async (ctx) => {
+    try {
+      const user = await verifiedUser(ctx);
+      const body = (ctx.body || {}) as { sessionId?: string; decision?: 'accept' | 'decline' | 'cancel' };
+      const sessionId = String(body.sessionId || '').trim();
+      const decision = body.decision;
+      if (!sessionId || !decision) return error('Session and decision are required.', 400);
+      const { db } = await services();
+      const sRef = db.collection('ppLivePkSessions').doc(sessionId);
+      const sSnap = await sRef.get();
+      if (!sSnap.exists || sSnap.data()?.status === 'ended') return error('1 vs 1 session not found.', 404);
+      const sd = sSnap.data()!;
+      if (sd.leftUid !== user.uid && sd.rightUid !== user.uid) return error('Unauthorized host.', 403);
+      const now = new Date();
+      if (decision === 'cancel') {
+        if (sd.pkRequestedByUid && sd.pkRequestedByUid !== user.uid) return error('Only the requester can cancel.', 403);
+        await sRef.update({ status: 'cohost', pkRequestedByUid: null, pkRequestedByName: null, pkRequestedAt: null, updatedAt: now });
+      } else if (decision === 'decline') {
+        if (sd.pkRequestedByUid === user.uid) return error('Use cancel to withdraw your own request.', 400);
+        await sRef.update({ status: 'cohost', pkRequestedByUid: null, pkRequestedByName: null, pkRequestedAt: null, updatedAt: now });
+      } else if (decision === 'accept') {
+        if (sd.status !== 'pk_pending') return error('No pending PK request to accept.', 400);
+        if (sd.pkRequestedByUid === user.uid) return error('Waiting for your opponent to accept.', 400);
+        const pkCfg = await getPkConfig(db);
+        const [leftStatsSnap, rightStatsSnap] = await Promise.all([
+          db.collection('ppPkStats').doc(String(sd.leftUid || '')).get(),
+          db.collection('ppPkStats').doc(String(sd.rightUid || '')).get(),
+        ]);
+        const leftStreak = Number(leftStatsSnap.exists ? leftStatsSnap.data()?.currentStreak || 0 : 0);
+        const rightStreak = Number(rightStatsSnap.exists ? rightStatsSnap.data()?.currentStreak || 0 : 0);
+        const durationSec = pkCfg.matchDurationSec;
+        const pkStartedAtMs = now.getTime();
+        const pkEndsAtMs = pkStartedAtMs + durationSec * 1000;
+        const matchId = `pk_${randomUUID().replace(/-/g, '').slice(0, 14)}`;
+
+        const matchStartFields = {
+          matchId,
+          status: 'pk_active',
+          pkStartedAt: now,
+          pkStartedAtMs,
+          pkEndsAt: new Date(pkEndsAtMs),
+          pkEndsAtMs,
+          pkDurationSec: durationSec,
+          configSnapshot: pkCfg,
+          leftScore: 0,
+          rightScore: 0,
+          leftBaseScore: 0,
+          rightBaseScore: 0,
+          leftGiftCoins: 0,
+          rightGiftCoins: 0,
+          leftGiftScore: 0,
+          rightGiftScore: 0,
+          leftDoubleTapEvents: 0,
+          rightDoubleTapEvents: 0,
+          leftDoubleTapScore: 0,
+          rightDoubleTapScore: 0,
+          leftFloatingHearts: 0,
+          rightFloatingHearts: 0,
+          leftBonus3xScore: 0,
+          rightBonus3xScore: 0,
+          leftBooster: null,
+          rightBooster: null,
+          leftTopGifters: [],
+          rightTopGifters: [],
+          gifterMatchCoins: {},
+          gifterMilestoneAwardedUids: [],
+          latestGift: null,
+          winnerSide: null,
+          winnerUid: null,
+          loserUid: null,
+          finalized: false,
+          hostWinBoosterAwarded: false,
+          'leftHost.winStreak': leftStreak,
+          'rightHost.winStreak': rightStreak,
+          updatedAt: now,
+        };
+        await sRef.update(matchStartFields);
+        await db.collection('ppPkMatches').doc(matchId).set({
+          matchId,
+          sessionId: sRef.id,
+          channel: sd.channel || '',
+          leftLiveId: sd.leftLiveId || '',
+          rightLiveId: sd.rightLiveId || '',
+          leftUid: String(sd.leftUid || ''),
+          rightUid: String(sd.rightUid || ''),
+          leftHost: { ...(sd.leftHost || {}), winStreak: leftStreak },
+          rightHost: { ...(sd.rightHost || {}), winStreak: rightStreak },
+          status: 'pk_active',
+          pkStartedAt: now,
+          pkStartedAtMs,
+          pkEndsAt: new Date(pkEndsAtMs),
+          pkEndsAtMs,
+          pkDurationSec: durationSec,
+          configSnapshot: pkCfg,
+          leftScore: 0,
+          rightScore: 0,
+          leftBaseScore: 0,
+          rightBaseScore: 0,
+          leftGiftCoins: 0,
+          rightGiftCoins: 0,
+          leftGiftScore: 0,
+          rightGiftScore: 0,
+          leftDoubleTapEvents: 0,
+          rightDoubleTapEvents: 0,
+          leftDoubleTapScore: 0,
+          rightDoubleTapScore: 0,
+          leftFloatingHearts: 0,
+          rightFloatingHearts: 0,
+          leftBonus3xScore: 0,
+          rightBonus3xScore: 0,
+          leftBooster: null,
+          rightBooster: null,
+          gifterMatchCoins: {},
+          gifterMilestoneAwardedUids: [],
+          winnerSide: null,
+          winnerUid: null,
+          finalized: false,
+          hostWinBoosterAwarded: false,
+          createdAt: now,
+          createdAtMs: pkStartedAtMs,
+          updatedAt: now,
+        });
+      }
+      const updated = (await sRef.get()).data()!;
+      return json({ session: enrichPkSessionPayload(sRef.id, updated, Date.now()) });
+    } catch (e) { return error(e instanceof Error ? e.message : 'Could not update PK request.', 400); }
+  }],
+  'POST /api/live/pk/end': [async (ctx) => {
+    try {
+      const user = await verifiedUser(ctx);
+      const body = (ctx.body || {}) as { sessionId?: string };
+      if (!body.sessionId) return error('Session ID is required.', 400);
+      const { db } = await services();
+      const sRef = db.collection('ppLivePkSessions').doc(body.sessionId);
+      const sSnap = await sRef.get();
+      if (!sSnap.exists) return error('Session not found.', 404);
+      const sd = sSnap.data()!;
+      if (sd.leftUid !== user.uid && sd.rightUid !== user.uid) return error('Unauthorized host.', 403);
+      if (sd.status === 'pk_active' && !sd.finalized) {
+        await cancelActivePkMatchIfNeeded(db, sRef.id, sd, 'host_ended_pk_early');
+      }
+      await sRef.update({
+        status: 'cohost',
+        pkRequestedByUid: null,
+        pkRequestedByName: null,
+        pkRequestedAt: null,
+        leftBooster: null,
+        rightBooster: null,
+        updatedAt: new Date(),
+      });
+      return json({ returnedToCohost: true });
+    } catch (e) { return error(e instanceof Error ? e.message : 'Could not reset PK state.', 500); }
+  }],
+  'POST /api/live/pk/double-tap': [async (ctx) => {
+    try {
+      const user = await verifiedUser(ctx);
+      const body = (ctx.body || {}) as {
+        sessionId?: string;
+        side?: PkSide;
+        eventsCount?: number;
+        heartsAdded?: number;
+        idempotencyKey?: string;
+      };
+      const sessionId = String(body.sessionId || '').trim();
+      const side: PkSide | null = body.side === 'left' ? 'left' : body.side === 'right' ? 'right' : null;
+      if (!sessionId || !side) return error('PK session and target side (left or right) are required.', 400);
+
+      const requestedEvents = Math.max(1, Math.min(5, Math.floor(Number(body.eventsCount ?? 1))));
+      const heartsAdded = Math.max(requestedEvents, Math.min(50000, Math.floor(Number(body.heartsAdded ?? requestedEvents))));
+      const idempotencyKey = sanitizeIdempotencyKey(body.idempotencyKey);
+      const now = new Date();
+      const nowMs = now.getTime();
+
+      const rate = checkAndRecordDoubleTapRateLimit(user.uid, sessionId, requestedEvents, nowMs);
+      if (rate.acceptedEvents <= 0) {
+        return json({
+          accepted: false,
+          rateLimited: true,
+          validEvents: 0,
+          baseScoreAdded: 0,
+          scoreAdded: 0,
+          effectiveMultiplier: 1,
+        });
+      }
+
+      const { db } = await services();
+      const sRef = db.collection('ppLivePkSessions').doc(sessionId);
+      const idempRef = idempotencyKey ? db.collection('ppWalletIdempotency').doc(`pk_dt_${user.uid}_${idempotencyKey}`) : null;
+
+      const outcome = await db.runTransaction(async (tx) => {
+        if (idempRef) {
+          const prev = await tx.get(idempRef);
+          if (prev.exists) return prev.data()!.response;
+        }
+        const sSnap = await tx.get(sRef);
+        if (!sSnap.exists) throw new Error('PK session not found.');
+        const sd = sSnap.data()!;
+        const cfg = normalizePkConfig(sd.configSnapshot || DEFAULT_PK_CONFIG);
+        const pkStartedAtMs = Number(sd.pkStartedAtMs || sd.pkStartedAt?.toMillis?.() || 0);
+        const pkEndsAtMs = Number(sd.pkEndsAtMs || sd.pkEndsAt?.toMillis?.() || 0);
+        const multRes = resolveSideMultiplier({
+          nowMs,
+          pkStartedAtMs,
+          pkEndsAtMs,
+          status: String(sd.status || ''),
+          side,
+          leftBooster: (sd.leftBooster || null) as PkActiveBoosterState | null,
+          rightBooster: (sd.rightBooster || null) as PkActiveBoosterState | null,
+          config: cfg,
+        });
+        if (!multRes.acceptingScore) {
+          throw new Error('PK match is not accepting Double Tap scores right now.');
+        }
+
+        const dtCalc = calculateDoubleTapScore(rate.acceptedEvents, multRes.effectiveMultiplier, cfg);
+        const scoreKey = side === 'left' ? 'leftScore' : 'rightScore';
+        const baseScoreKey = side === 'left' ? 'leftBaseScore' : 'rightBaseScore';
+        const dtEventsKey = side === 'left' ? 'leftDoubleTapEvents' : 'rightDoubleTapEvents';
+        const dtScoreKey = side === 'left' ? 'leftDoubleTapScore' : 'rightDoubleTapScore';
+        const heartsKey = side === 'left' ? 'leftFloatingHearts' : 'rightFloatingHearts';
+        const bonus3xKey = side === 'left' ? 'leftBonus3xScore' : 'rightBonus3xScore';
+
+        const nextSideScore = Math.max(0, Math.floor(Number(sd[scoreKey] || 0))) + dtCalc.multipliedScore;
+        const nextBaseScore = Math.max(0, Math.floor(Number(sd[baseScoreKey] || 0))) + dtCalc.baseScore;
+        const nextDtEvents = Math.max(0, Math.floor(Number(sd[dtEventsKey] || 0))) + dtCalc.validEvents;
+        const nextDtScore = Math.max(0, Math.floor(Number(sd[dtScoreKey] || 0))) + dtCalc.multipliedScore;
+        const nextHearts = Math.max(0, Math.floor(Number(sd[heartsKey] || 0))) + heartsAdded;
+        const nextBonus3x = Math.max(0, Math.floor(Number(sd[bonus3xKey] || 0))) + dtCalc.bonus3xScore;
+
+        const patch: Record<string, any> = {
+          [scoreKey]: nextSideScore,
+          [baseScoreKey]: nextBaseScore,
+          [dtEventsKey]: nextDtEvents,
+          [dtScoreKey]: nextDtScore,
+          [heartsKey]: nextHearts,
+          [bonus3xKey]: nextBonus3x,
+          updatedAt: now,
+        };
+        tx.update(sRef, patch);
+
+        const matchId = String(sd.matchId || '');
+        if (matchId) {
+          const matchRef = db.collection('ppPkMatches').doc(matchId);
+          tx.set(matchRef, patch, { merge: true });
+          tx.set(matchRef.collection('scoreEvents').doc(), {
+            type: 'double_tap',
+            uid: user.uid,
+            side,
+            validEvents: dtCalc.validEvents,
+            floatingHeartsAdded: heartsAdded,
+            baseScore: dtCalc.baseScore,
+            effectiveMultiplier: multRes.effectiveMultiplier,
+            multiplierSources: multRes.sources,
+            multipliedScore: dtCalc.multipliedScore,
+            bonus3xScore: dtCalc.bonus3xScore,
+            actualCoinsSpent: 0,
+            createdAt: now,
+            createdAtMs: nowMs,
+          });
+        }
+
+        const resp = {
+          accepted: true,
+          rateLimited: rate.rateLimited,
+          side,
+          validEvents: dtCalc.validEvents,
+          heartsAdded,
+          baseScoreAdded: dtCalc.baseScore,
+          scoreAdded: dtCalc.multipliedScore,
+          bonus3xScore: dtCalc.bonus3xScore,
+          effectiveMultiplier: multRes.effectiveMultiplier,
+          leftScore: side === 'left' ? nextSideScore : Number(sd.leftScore || 0),
+          rightScore: side === 'right' ? nextSideScore : Number(sd.rightScore || 0),
+          leftFloatingHearts: side === 'left' ? nextHearts : Number(sd.leftFloatingHearts || 0),
+          rightFloatingHearts: side === 'right' ? nextHearts : Number(sd.rightFloatingHearts || 0),
+        };
+        if (idempRef) {
+          tx.set(idempRef, { uid: user.uid, createdAt: now, response: resp });
+        }
+        return resp;
+      });
+
+      return json(outcome);
+    } catch (e) { return error(e instanceof Error ? e.message : 'Could not record Double Tap score.', 400); }
+  }],
+  'POST /api/live/pk/boosters/inventory': [async (ctx) => {
+    try {
+      const user = await verifiedUser(ctx);
+      const { db } = await services();
+      const [invSnap, statsSnap, historySnap, cfg] = await Promise.all([
+        db.collection('ppPkBoosterInventory').doc(user.uid).get(),
+        db.collection('ppPkStats').doc(user.uid).get(),
+        db.collection('ppPkMatchHistory').where('uid', '==', user.uid).limit(30).get().catch(() => ({ docs: [] as any[] })),
+        getPkConfig(db),
+      ]);
+      const inv = invSnap.exists ? invSnap.data() || {} : {};
+      const statsData = statsSnap.exists ? statsSnap.data() || {} : DEFAULT_PK_STATS;
+      const matchHistory = (historySnap.docs || [])
+        .map((d: any) => {
+          const h = d.data() || {};
+          return {
+            id: d.id,
+            ...h,
+            createdAt: h.createdAt?.toDate?.()?.toISOString?.() || null,
+            createdAtMs: Number(h.createdAtMs || h.createdAt?.toMillis?.() || 0),
+          };
+        })
+        .sort((a: any, b: any) => b.createdAtMs - a.createdAtMs)
+        .slice(0, 20);
+
+      return json({
+        hostWinBoosters: Math.max(0, Math.floor(Number(inv.hostWinBoosters || 0))),
+        gifterMilestoneBoosters: Math.max(0, Math.floor(Number(inv.gifterMilestoneBoosters || 0))),
+        totalHostWinBoostersEarned: Math.max(0, Math.floor(Number(inv.totalHostWinBoostersEarned || 0))),
+        totalGifterBoostersEarned: Math.max(0, Math.floor(Number(inv.totalGifterBoostersEarned || 0))),
+        history: Array.isArray(inv.history) ? inv.history.slice(0, 30) : [],
+        stats: {
+          currentStreak: Math.max(0, Math.floor(Number(statsData.currentStreak || 0))),
+          highestStreak: Math.max(0, Math.floor(Number(statsData.highestStreak || 0))),
+          totalWins: Math.max(0, Math.floor(Number(statsData.totalWins || 0))),
+          totalLosses: Math.max(0, Math.floor(Number(statsData.totalLosses || 0))),
+          totalDraws: Math.max(0, Math.floor(Number(statsData.totalDraws || 0))),
+          totalMatches: Math.max(0, Math.floor(Number(statsData.totalMatches || 0))),
+        },
+        matchHistory,
+        config: cfg,
+      });
+    } catch (e) { return error(e instanceof Error ? e.message : 'Could not load PK boosters.', 500); }
+  }],
+  'POST /api/live/pk/boosters/activate': [async (ctx) => {
+    try {
+      const user = await verifiedUser(ctx);
+      const body = (ctx.body || {}) as {
+        sessionId?: string;
+        boosterType?: 'host_win' | 'gifter_milestone';
+        targetSide?: PkSide;
+        idempotencyKey?: string;
+      };
+      const sessionId = String(body.sessionId || '').trim();
+      const boosterType = body.boosterType === 'host_win' ? 'host_win' : body.boosterType === 'gifter_milestone' ? 'gifter_milestone' : null;
+      const targetSide: PkSide | null = body.targetSide === 'left' ? 'left' : body.targetSide === 'right' ? 'right' : null;
+      if (!sessionId || !boosterType || !targetSide) {
+        return error('Session ID, booster type, and target side are required.', 400);
+      }
+      const idempotencyKey = sanitizeIdempotencyKey(body.idempotencyKey);
+      const { db } = await services();
+      const sRef = db.collection('ppLivePkSessions').doc(sessionId);
+      const invRef = db.collection('ppPkBoosterInventory').doc(user.uid);
+      const userRef = db.collection('ppUsers').doc(user.uid);
+      const idempRef = idempotencyKey ? db.collection('ppWalletIdempotency').doc(`pk_boost_${user.uid}_${idempotencyKey}`) : null;
+      const now = new Date();
+      const nowMs = now.getTime();
+
+      const result = await db.runTransaction(async (tx) => {
+        if (idempRef) {
+          const prev = await tx.get(idempRef);
+          if (prev.exists) return prev.data()!.response;
+        }
+        const [sSnap, invSnap, userSnap] = await Promise.all([tx.get(sRef), tx.get(invRef), tx.get(userRef)]);
+        if (!sSnap.exists) throw new Error('PK session not found.');
+        const sd = sSnap.data()!;
+        const pkEndsAtMs = Number(sd.pkEndsAtMs || sd.pkEndsAt?.toMillis?.() || 0);
+        if (sd.status !== 'pk_active' || sd.finalized || pkEndsAtMs <= nowMs) {
+          throw new Error('Boosters can only be activated during an active 1 vs 1 PK match.');
+        }
+
+        if (boosterType === 'host_win') {
+          const isLeftHost = String(sd.leftUid || '') === user.uid && targetSide === 'left';
+          const isRightHost = String(sd.rightUid || '') === user.uid && targetSide === 'right';
+          if (!isLeftHost && !isRightHost) {
+            throw new Error('Host Win Boosters can only be activated by the competing host on their own side.');
+          }
+        }
+
+        const inv = invSnap.exists ? invSnap.data() || {} : {};
+        const hostCount = Math.max(0, Math.floor(Number(inv.hostWinBoosters || 0)));
+        const gifterCount = Math.max(0, Math.floor(Number(inv.gifterMilestoneBoosters || 0)));
+        if (boosterType === 'host_win' && hostCount < 1) {
+          throw new Error('You have no Host Win Boosters available.');
+        }
+        if (boosterType === 'gifter_milestone' && gifterCount < 1) {
+          throw new Error('You have no Gifter Milestone Boosters available.');
+        }
+
+        const cfg = normalizePkConfig(sd.configSnapshot || DEFAULT_PK_CONFIG);
+        const endsAtMs = Math.min(pkEndsAtMs, nowMs + cfg.boosterDurationSec * 1000);
+        const activatorName = String(userSnap.exists ? userSnap.data()?.displayName || user.name || 'Member' : user.name || 'Member');
+        const targetHostName = targetSide === 'left' ? String(sd.leftHost?.displayName || 'Host A') : String(sd.rightHost?.displayName || 'Host B');
+        const boosterState: PkActiveBoosterState = {
+          active: true,
+          type: boosterType,
+          activatedByUid: user.uid,
+          activatedByName: activatorName,
+          startedAtMs: nowMs,
+          endsAtMs,
+        };
+
+        const boosterKey = targetSide === 'left' ? 'leftBooster' : 'rightBooster';
+        tx.update(sRef, { [boosterKey]: boosterState, updatedAt: now });
+
+        const matchId = String(sd.matchId || '');
+        if (matchId) {
+          const matchRef = db.collection('ppPkMatches').doc(matchId);
+          tx.set(matchRef, { [boosterKey]: boosterState, updatedAt: now }, { merge: true });
+        }
+
+        const nextHostCount = boosterType === 'host_win' ? hostCount - 1 : hostCount;
+        const nextGifterCount = boosterType === 'gifter_milestone' ? gifterCount - 1 : gifterCount;
+        const prevHist = Array.isArray(inv.history) ? inv.history : [];
+        const histEntry = {
+          id: `act_${nowMs}_${Math.random().toString(36).slice(2, 6)}`,
+          boosterType,
+          action: 'activated',
+          matchId,
+          sessionId,
+          targetSide,
+          targetHostName,
+          durationSec: cfg.boosterDurationSec,
+          detail: `Activated ${cfg.boosterDurationSec}s 3X Lightning Glove Booster for ${targetHostName}`,
+          createdAtMs: nowMs,
+        };
+
+        tx.set(invRef, {
+          uid: user.uid,
+          displayName: activatorName,
+          hostWinBoosters: nextHostCount,
+          gifterMilestoneBoosters: nextGifterCount,
+          history: [histEntry, ...prevHist].slice(0, 50),
+          updatedAt: now,
+        }, { merge: true });
+
+        tx.set(db.collection('ppPkBoosterEvents').doc(), {
+          uid: user.uid,
+          displayName: activatorName,
+          boosterType,
+          action: 'activated',
+          matchId,
+          sessionId,
+          targetSide,
+          targetHostName,
+          durationSec: cfg.boosterDurationSec,
+          endsAtMs,
+          createdAt: now,
+          createdAtMs: nowMs,
+        });
+
+        const nextSession = { ...sd, [boosterKey]: boosterState };
+        const resp = {
+          activated: true,
+          boosterType,
+          targetSide,
+          targetHostName,
+          endsAtMs,
+          durationSec: cfg.boosterDurationSec,
+          session: enrichPkSessionPayload(sessionId, nextSession, nowMs),
+          inventory: {
+            hostWinBoosters: nextHostCount,
+            gifterMilestoneBoosters: nextGifterCount,
+          },
+        };
+        if (idempRef) {
+          tx.set(idempRef, { uid: user.uid, createdAt: now, response: resp });
+        }
+        return resp;
+      });
+
+      return json(result);
+    } catch (e) { return error(e instanceof Error ? e.message : 'Could not activate PK booster.', 400); }
+  }],
+  'POST /api/live/pk/mvp': [async (ctx) => {
+    try {
+      await verifiedUser(ctx);
+      const { db } = await services();
+      const cutoffMs = Date.now() - 7 * 24 * 60 * 60 * 1000;
+      const snap = await db.collection('ppAppGiftLedger').orderBy('createdAt', 'desc').limit(300).get();
+      const totals = new Map<string, { uid: string; name: string; totalCoins: number }>();
+      for (const d of snap.docs) {
+        const g = d.data() || {};
+        const ts = g.createdAt?.toMillis?.() || 0;
+        if (ts > 0 && ts < cutoffMs) continue;
+        const uid = String(g.senderUid || '');
+        if (!uid) continue;
+        const coins = Math.max(0, Math.floor(Number(g.totalCoins ?? g.coins ?? 0)));
+        const prev = totals.get(uid) || { uid, name: String(g.senderName || 'Member'), totalCoins: 0 };
+        prev.totalCoins += coins;
+        totals.set(uid, prev);
+      }
+      const top3 = [...totals.values()].sort((a, b) => b.totalCoins - a.totalCoins).slice(0, 3);
+      const userMap = new Map<string, any>();
+      if (top3.length) {
+        const uSnaps = await db.getAll(...top3.map((x) => db.collection('ppUsers').doc(x.uid)));
+        uSnaps.forEach((s) => { if (s.exists) userMap.set(s.id, s.data() || {}); });
+      }
+      const mvps = top3.map((x, idx) => {
+        const u = userMap.get(x.uid) || {};
+        return {
+          rank: idx + 1,
+          uid: x.uid,
+          name: String(u.displayName || x.name || 'Member'),
+          photoURL: String(u.photoURL || ''),
+          level: Number(u.level || u.userLevel || 1),
+          totalCoins: x.totalCoins,
+        };
+      });
+      return json({ mvps });
+    } catch (e) { return error(e instanceof Error ? e.message : 'Could not load PK MVP leaderboard.', 500); }
   }],
   'POST /api/live/heart': [async (ctx) => {
     try {
@@ -877,7 +2812,7 @@ export const handler = router({
       const live = await liveRef.get();
       if (!live.exists || live.data()?.status !== 'live') return error('This live has ended.', 404);
       const profile = (await db.collection('ppUsers').doc(user.uid).get()).data() || {};
-      const ref = await liveRef.collection('comments').add({ uid: user.uid, name: profile.displayName || user.name || 'Member', level: Number(profile.level || profile.userLevel || 1), text, replyTo: body.replyTo || null, createdAt: new Date(), updatedAt: new Date() });
+      const ref = await liveRef.collection('comments').add({ uid: user.uid, name: profile.displayName || user.name || 'Member', photoURL: profile.photoURL || '', level: Number(profile.level || profile.userLevel || 1), text, replyTo: body.replyTo || null, createdAt: new Date(), updatedAt: new Date() });
       return json({ created: true, id: ref.id });
     } catch (e) { return error(e instanceof Error ? e.message : 'Could not send comment.', 500); }
   }],
@@ -934,95 +2869,443 @@ export const handler = router({
   'POST /api/live/gift': [async (ctx) => {
     try {
       const user = await verifiedUser(ctx);
-      const body = (ctx.body || {}) as { liveId?: string; giftName?: string; giftId?: string };
+      const body = (ctx.body || {}) as {
+        liveId?: string;
+        giftName?: string;
+        giftId?: string;
+        quantity?: number;
+        idempotencyKey?: string;
+        targetHostUid?: string;
+      };
       const giftName = String(body.giftName || '').trim().slice(0, 40);
-      if (!body.liveId || (!giftName && !body.giftId)) return error('Choose a gift.', 400);
+      const giftId = String(body.giftId || '').trim().slice(0, 80);
+      const idempotencyKey = sanitizeIdempotencyKey(body.idempotencyKey);
+      if (!body.liveId || (!giftName && !giftId)) return error('Choose a gift.', 400);
+      let quantity: number;
+      try {
+        quantity = normalizeComboQuantity(body.quantity ?? 1);
+      } catch (qErr) {
+        return error(qErr instanceof Error ? qErr.message : 'Invalid combo quantity.', 400);
+      }
       const { db } = await services();
       await enforceUserAccess(db, user, ctx, 'wallet');
       const liveRef = db.collection('ppLiveStreams').doc(body.liveId);
       const senderRef = db.collection('ppUsers').doc(user.uid);
+      const levelConfig = await getLevelConfig(db);
       const defaultPrices: Record<string, number> = {
         Rose: 100,
         Heart: 250,
         Butterfly: 500,
+        Fireworks: 600,
         Diamond: 1000,
         Crown: 5000,
       };
-      let unitCoins = defaultPrices[giftName] || 100;
+      let unitCoins = 0;
       let resolvedName = giftName || 'Gift';
-      if (body.giftId) {
-        const gSnap = await db.collection('ppGiftCatalog').doc(String(body.giftId)).get();
-        if (gSnap.exists) {
-          unitCoins = Math.max(1, Math.floor(Number(gSnap.data()?.coins || unitCoins)));
-          resolvedName = String(gSnap.data()?.name || resolvedName);
+      let resolvedGiftId = giftId;
+      let imageUrl = '';
+      let animationUrl = '';
+      if (giftId) {
+        const gSnap = await db.collection('ppGiftCatalog').doc(giftId).get();
+        if (!gSnap.exists || gSnap.data()?.active === false) {
+          return error('This gift is not available.', 400);
+        }
+        const gData = gSnap.data() || {};
+        unitCoins = Math.floor(Number(gData.coins ?? gData.coinValue ?? 0));
+        resolvedName = String(gData.name || resolvedName);
+        imageUrl = String(gData.imageUrl || gData.pngUrl || '');
+        animationUrl = String(gData.animationUrl || gData.webmUrl || '');
+      } else {
+        const byNameSnap = await db.collection('ppGiftCatalog').where('name', '==', giftName).limit(1).get();
+        if (!byNameSnap.empty && byNameSnap.docs[0].data()?.active !== false) {
+          const gDoc = byNameSnap.docs[0];
+          const gData = gDoc.data() || {};
+          resolvedGiftId = gDoc.id;
+          unitCoins = Math.floor(Number(gData.coins ?? gData.coinValue ?? 0));
+          resolvedName = String(gData.name || resolvedName);
+          imageUrl = String(gData.imageUrl || gData.pngUrl || '');
+          animationUrl = String(gData.animationUrl || gData.webmUrl || '');
+        } else if (defaultPrices[giftName]) {
+          unitCoins = defaultPrices[giftName];
+          resolvedGiftId = `live-${giftName.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;
         }
       }
+      if (!Number.isSafeInteger(unitCoins) || unitCoins <= 0) {
+        return error('Selected gift is invalid or unavailable.', 400);
+      }
+
+      const calc = calculateMultiRecipientGift(unitCoins, quantity, 1);
+      const idempRef = idempotencyKey ? db.collection('ppWalletIdempotency').doc(`live_gift_${user.uid}_${idempotencyKey}`) : null;
       const result = await db.runTransaction(async (tx) => {
+        if (idempRef) {
+          const prevIdemp = await tx.get(idempRef);
+          if (prevIdemp.exists) return prevIdemp.data()!.response;
+        }
         const [liveSnap, senderSnap] = await Promise.all([tx.get(liveRef), tx.get(senderRef)]);
         if (!liveSnap.exists || liveSnap.data()?.status !== 'live') throw new Error('This live has ended.');
         if (!senderSnap.exists) throw new Error('Account profile not found.');
         const liveData = liveSnap.data()!;
-        const hostUid = String(liveData.ownerUid || '');
+        const pkSessionId = String(liveData.cohostSessionId || '');
+        const pkSessionRef = pkSessionId ? db.collection('ppLivePkSessions').doc(pkSessionId) : null;
+        const pkSessionSnap = pkSessionRef ? await tx.get(pkSessionRef) : null;
+        const pkSession = pkSessionSnap && pkSessionSnap.exists && pkSessionSnap.data()?.status !== 'ended' ? pkSessionSnap.data()! : null;
+
+        let hostUid = String(liveData.ownerUid || '');
+        if (pkSession && body.targetHostUid) {
+          const requestedTarget = String(body.targetHostUid);
+          if (requestedTarget === String(pkSession.leftUid) || requestedTarget === String(pkSession.rightUid)) {
+            hostUid = requestedTarget;
+          }
+        }
+        if (!hostUid) throw new Error('Live host account is unavailable.');
+        if (hostUid === user.uid) throw new Error('You cannot send a gift to yourself.');
         const sender = senderSnap.data() || {};
-        const balance = Math.max(0, Number(sender.coinBalance ?? sender.coinsBalance ?? sender.walletCoins ?? 0));
-        if (balance < unitCoins) throw new Error('Not enough Coins. Please top up your Gifting Wallet.');
-        const hostDiamonds = Math.floor(unitCoins * 0.6);
-        const appCoins = unitCoins - hostDiamonds;
-        const hostRef = hostUid ? db.collection('ppUsers').doc(hostUid) : null;
-        const hostSnap = hostRef ? await tx.get(hostRef) : null;
-        tx.update(senderRef, {
-          coinBalance: balance - unitCoins,
-          totalCoinsGifted: Number(sender.totalCoinsGifted || 0) + unitCoins,
-          updatedAt: new Date(),
+        const balance = Math.max(0, Math.floor(Number(sender.coinBalance ?? sender.coinsBalance ?? sender.walletCoins ?? 0)));
+        if (balance < calc.totalCoins) {
+          throw new Error(`Insufficient Gifting Wallet balance. Required: ${calc.totalCoins.toLocaleString()} Coins, available: ${balance.toLocaleString()} Coins.`);
+        }
+        const newBalance = balance - calc.totalCoins;
+        const hostRef = db.collection('ppUsers').doc(hostUid);
+        const senderBoosterInvRef = pkSession && pkSession.status === 'pk_active'
+          ? db.collection('ppPkBoosterInventory').doc(user.uid)
+          : null;
+        const [hostSnap, senderBoosterInvSnap] = await Promise.all([
+          tx.get(hostRef),
+          senderBoosterInvRef ? tx.get(senderBoosterInvRef) : Promise.resolve(null),
+        ]);
+        const now = new Date();
+        const senderName = String(sender.displayName || user.name || 'Member');
+        const senderPhoto = String(sender.photoURL || user.picture || '');
+        const hostData = hostSnap.exists ? hostSnap.data() || {} : {};
+        const hostPrevDiamonds = Math.max(0, Math.floor(Number(hostData.earningDiamonds ?? hostData.diamondsBalance ?? 0)));
+        const hostNewDiamonds = hostPrevDiamonds + calc.totalRecipientDiamonds;
+        const hostName = String(hostData.displayName || liveData.hostName || 'Host');
+
+        const levelOutcome = applyQualifyingGiftSpendInTx(tx, db, {
+          uid: user.uid,
+          displayName: senderName,
+          photoURL: senderPhoto,
+          senderData: sender,
+          coinsSpent: calc.totalCoins,
+          roomType: 'live',
+          roomId: body.liveId!,
+          levelConfig,
+          now,
         });
-        if (hostRef && hostSnap?.exists) {
-          const hp = hostSnap.data() || {};
+
+        tx.update(senderRef, {
+          coinBalance: newBalance,
+          totalGiftsSent: Math.max(0, Math.floor(Number(sender.totalGiftsSent || 0))) + calc.comboQuantity,
+          ...levelOutcome.senderLevelPatch,
+          updatedAt: now,
+        });
+        if (hostSnap.exists) {
           tx.update(hostRef, {
-            earningDiamonds: Math.max(0, Number(hp.earningDiamonds ?? hp.diamondsBalance ?? 0)) + hostDiamonds,
-            updatedAt: new Date(),
+            earningDiamonds: hostNewDiamonds,
+            totalGiftsReceived: Math.max(0, Math.floor(Number(hostData.totalGiftsReceived || 0))) + calc.comboQuantity,
+            updatedAt: now,
           });
         }
+
+        const ledgerRef = db.collection('ppAppGiftLedger').doc();
         const giftEventRef = liveRef.collection('gifts').doc();
         tx.set(giftEventRef, {
           senderUid: user.uid,
-          senderName: sender.displayName || user.name || 'Member',
-          giftName: resolvedName,
-          coins: unitCoins,
-          hostDiamonds,
-          appCoins,
-          createdAt: new Date(),
-        });
-        tx.set(db.collection('ppWalletTransactions').doc(), {
-          uid: user.uid,
-          type: 'gift_sent',
-          coinDelta: -unitCoins,
-          diamondDelta: 0,
-          giftName: resolvedName,
+          senderName,
+          senderPhoto,
+          senderLevel: levelOutcome.newLevel,
           recipientUid: hostUid,
-          createdAt: new Date(),
+          recipientName: hostName,
+          giftId: resolvedGiftId,
+          giftName: resolvedName,
+          unitCoins: calc.unitCoins,
+          comboQuantity: calc.comboQuantity,
+          coins: calc.totalCoins,
+          totalCoins: calc.totalCoins,
+          recipientDiamonds: calc.totalRecipientDiamonds,
+          hostDiamonds: calc.totalRecipientDiamonds,
+          platformCommission: calc.totalPlatformCommission,
+          appCoins: calc.totalPlatformCommission,
+          imageUrl,
+          animationUrl,
+          ledgerId: ledgerRef.id,
+          createdAt: now,
         });
-        if (hostUid) {
-          tx.set(db.collection('ppWalletTransactions').doc(), {
-            uid: hostUid,
-            type: 'gift_received',
-            coinDelta: 0,
-            diamondDelta: hostDiamonds,
-            giftName: resolvedName,
-            senderUid: user.uid,
-            createdAt: new Date(),
+
+        // Update live 1v1 PK scores, 3X multipliers, top gifters & 50,000-Coin Gifter Milestone Booster atomically.
+        // Financial wallet split (60% recipient Diamonds / 40% platform commission) is strictly unaffected by PK multipliers.
+        let pkMultiplierApplied = 1;
+        let pkScoreAdded = 0;
+        let gifterBoosterAwarded = false;
+        let gifterMatchActualCoins = 0;
+        let gifterMilestoneTarget = DEFAULT_PK_CONFIG.gifterMilestoneCoins;
+
+        if (pkSession && pkSessionRef) {
+          const targetSide: PkSide = hostUid === String(pkSession.leftUid) ? 'left' : 'right';
+          const pkCfg = normalizePkConfig(pkSession.configSnapshot || DEFAULT_PK_CONFIG);
+          gifterMilestoneTarget = pkCfg.gifterMilestoneCoins;
+          const pkStartedAtMs = Number(pkSession.pkStartedAtMs || pkSession.pkStartedAt?.toMillis?.() || 0);
+          const pkEndsAtMs = Number(pkSession.pkEndsAtMs || pkSession.pkEndsAt?.toMillis?.() || 0);
+          const nowMs = now.getTime();
+          const multRes = resolveSideMultiplier({
+            nowMs,
+            pkStartedAtMs,
+            pkEndsAtMs,
+            status: String(pkSession.status || ''),
+            side: targetSide,
+            leftBooster: (pkSession.leftBooster || null) as PkActiveBoosterState | null,
+            rightBooster: (pkSession.rightBooster || null) as PkActiveBoosterState | null,
+            config: pkCfg,
           });
-          tx.set(db.collection('ppAppGiftLedger').doc(), {
-            liveId: body.liveId,
+
+          const latestGift: Record<string, any> = {
+            id: giftEventRef.id,
             senderUid: user.uid,
-            recipientUid: hostUid,
+            senderName,
+            senderPhoto,
             giftName: resolvedName,
-            coins: unitCoins,
-            hostDiamonds,
-            appCoins,
-            createdAt: new Date(),
-          });
+            comboQuantity: calc.comboQuantity,
+            totalCoins: calc.totalCoins,
+            targetSide,
+            targetHostName: hostName,
+            imageUrl,
+            effectiveMultiplier: multRes.acceptingScore ? multRes.effectiveMultiplier : 1,
+            pkScoreAdded: multRes.acceptingScore ? calc.totalCoins * multRes.effectiveMultiplier : 0,
+            createdAtMs: nowMs,
+          };
+
+          if (multRes.acceptingScore) {
+            pkMultiplierApplied = multRes.effectiveMultiplier;
+            const pkGiftCalc = calculatePkGiftScore(calc.totalCoins, multRes.effectiveMultiplier, pkCfg);
+            pkScoreAdded = pkGiftCalc.multipliedScore;
+
+            const listKey = targetSide === 'left' ? 'leftTopGifters' : 'rightTopGifters';
+            const scoreKey = targetSide === 'left' ? 'leftScore' : 'rightScore';
+            const baseScoreKey = targetSide === 'left' ? 'leftBaseScore' : 'rightBaseScore';
+            const giftCoinsKey = targetSide === 'left' ? 'leftGiftCoins' : 'rightGiftCoins';
+            const giftScoreKey = targetSide === 'left' ? 'leftGiftScore' : 'rightGiftScore';
+            const bonus3xKey = targetSide === 'left' ? 'leftBonus3xScore' : 'rightBonus3xScore';
+
+            const prevList: any[] = Array.isArray(pkSession[listKey]) ? [...pkSession[listKey]] : [];
+            const idx = prevList.findIndex((g: any) => g.uid === user.uid);
+            if (idx >= 0) {
+              prevList[idx] = { ...prevList[idx], name: senderName, photoURL: senderPhoto, coins: Number(prevList[idx].coins || 0) + calc.totalCoins };
+            } else {
+              prevList.push({ uid: user.uid, name: senderName, photoURL: senderPhoto, coins: calc.totalCoins });
+            }
+            prevList.sort((a, b) => Number(b.coins || 0) - Number(a.coins || 0));
+
+            const gifterCoinsMap: Record<string, number> = { ...(pkSession.gifterMatchCoins || {}) };
+            const prevGifterActualCoins = Math.max(0, Math.floor(Number(gifterCoinsMap[user.uid] || 0)));
+            const awardedUids: string[] = Array.isArray(pkSession.gifterMilestoneAwardedUids)
+              ? [...pkSession.gifterMilestoneAwardedUids]
+              : [];
+            const milestoneCheck = shouldAwardGifterMilestoneBooster({
+              previousActualGiftCoinsInMatch: prevGifterActualCoins,
+              addedActualGiftCoins: calc.totalCoins,
+              alreadyAwardedInMatch: awardedUids.includes(user.uid),
+              config: pkCfg,
+            });
+            gifterMatchActualCoins = milestoneCheck.newCumulativeActualCoins;
+            gifterCoinsMap[user.uid] = gifterMatchActualCoins;
+
+            if (milestoneCheck.eligible && senderBoosterInvRef) {
+              gifterBoosterAwarded = true;
+              awardedUids.push(user.uid);
+              const prevInv = senderBoosterInvSnap?.exists ? senderBoosterInvSnap.data() || {} : {};
+              const nextGifterCount = Math.max(0, Math.floor(Number(prevInv.gifterMilestoneBoosters || 0))) + 1;
+              const prevHist = Array.isArray(prevInv.history) ? prevInv.history : [];
+              const matchId = String(pkSession.matchId || '');
+              const histEntry = {
+                id: `gm_${matchId || pkSessionId}_${user.uid}`,
+                boosterType: 'gifter_milestone',
+                action: 'earned',
+                matchId,
+                sessionId: pkSessionId,
+                detail: `Spent ${gifterMatchActualCoins.toLocaleString()} actual gift Coins in a single PK match (>= ${pkCfg.gifterMilestoneCoins.toLocaleString()})`,
+                createdAtMs: nowMs,
+              };
+              tx.set(senderBoosterInvRef, {
+                uid: user.uid,
+                displayName: senderName,
+                hostWinBoosters: Math.max(0, Math.floor(Number(prevInv.hostWinBoosters || 0))),
+                gifterMilestoneBoosters: nextGifterCount,
+                totalGifterBoostersEarned: Math.max(0, Math.floor(Number(prevInv.totalGifterBoostersEarned || 0))) + 1,
+                history: [histEntry, ...prevHist].slice(0, 50),
+                updatedAt: now,
+              }, { merge: true });
+
+              tx.set(db.collection('ppPkBoosterEvents').doc(), {
+                uid: user.uid,
+                displayName: senderName,
+                boosterType: 'gifter_milestone',
+                action: 'earned',
+                matchId,
+                sessionId: pkSessionId,
+                cumulativeActualCoins: gifterMatchActualCoins,
+                milestoneCoins: pkCfg.gifterMilestoneCoins,
+                createdAt: now,
+                createdAtMs: nowMs,
+              });
+
+              tx.set(db.collection('ppUserNotifications').doc(), {
+                uid: user.uid,
+                type: 'pk_gifter_booster_earned',
+                title: '3X Gifter Milestone Booster Unlocked!',
+                message: `You gifted ${gifterMatchActualCoins.toLocaleString()} Coins in a PK battle and unlocked a 30-second 3X Lightning Glove Booster in your Gift Drawer!`,
+                relatedId: matchId || pkSessionId,
+                read: false,
+                createdAt: now,
+              });
+            }
+
+            const pkPatch: Record<string, any> = {
+              [scoreKey]: Math.max(0, Math.floor(Number(pkSession[scoreKey] || 0))) + pkGiftCalc.multipliedScore,
+              [baseScoreKey]: Math.max(0, Math.floor(Number(pkSession[baseScoreKey] || 0))) + pkGiftCalc.baseScore,
+              [giftCoinsKey]: Math.max(0, Math.floor(Number(pkSession[giftCoinsKey] || 0))) + pkGiftCalc.actualCoins,
+              [giftScoreKey]: Math.max(0, Math.floor(Number(pkSession[giftScoreKey] || 0))) + pkGiftCalc.multipliedScore,
+              [bonus3xKey]: Math.max(0, Math.floor(Number(pkSession[bonus3xKey] || 0))) + pkGiftCalc.bonus3xScore,
+              [listKey]: prevList.slice(0, 10),
+              gifterMatchCoins: gifterCoinsMap,
+              gifterMilestoneAwardedUids: awardedUids,
+              latestGift,
+              updatedAt: now,
+            };
+            tx.update(pkSessionRef, pkPatch);
+
+            const matchId = String(pkSession.matchId || '');
+            if (matchId) {
+              const matchRef = db.collection('ppPkMatches').doc(matchId);
+              tx.set(matchRef, pkPatch, { merge: true });
+              tx.set(matchRef.collection('scoreEvents').doc(), {
+                type: 'gift',
+                uid: user.uid,
+                senderName,
+                recipientUid: hostUid,
+                side: targetSide,
+                giftId: resolvedGiftId,
+                giftName: resolvedName,
+                comboQuantity: calc.comboQuantity,
+                actualCoinsSpent: calc.totalCoins,
+                baseScore: pkGiftCalc.baseScore,
+                effectiveMultiplier: multRes.effectiveMultiplier,
+                multiplierSources: multRes.sources,
+                multipliedScore: pkGiftCalc.multipliedScore,
+                bonus3xScore: pkGiftCalc.bonus3xScore,
+                recipientDiamonds: calc.totalRecipientDiamonds,
+                platformCommission: calc.totalPlatformCommission,
+                ledgerId: ledgerRef.id,
+                createdAt: now,
+                createdAtMs: nowMs,
+              });
+            }
+          } else {
+            tx.update(pkSessionRef, { latestGift, updatedAt: now });
+          }
         }
-        return { id: giftEventRef.id, coinBalance: balance - unitCoins, hostDiamonds, appCoins };
+
+        const senderTxRef = db.collection('ppWalletTransactions').doc();
+        tx.set(senderTxRef, {
+          transactionId: senderTxRef.id,
+          uid: user.uid,
+          walletType: 'gifting',
+          type: calc.comboQuantity > 1 ? 'combo_gift_sent' : 'gift_sent',
+          amount: calc.totalCoins,
+          coinDelta: -calc.totalCoins,
+          diamondDelta: 0,
+          previousBalance: balance,
+          newBalance,
+          status: 'completed',
+          qualifyingSpend: true,
+          giftId: resolvedGiftId,
+          giftName: resolvedName,
+          unitCoins: calc.unitCoins,
+          comboQuantity: calc.comboQuantity,
+          recipientCount: 1,
+          recipientUid: hostUid,
+          liveId: body.liveId,
+          relatedId: ledgerRef.id,
+          description: `Sent ${resolvedName} x${calc.comboQuantity} to ${hostName} (-${calc.totalCoins.toLocaleString()} Coins)`,
+          note: `Sent ${resolvedName} x${calc.comboQuantity} to ${hostName}`,
+          createdAt: now,
+        });
+        const hostTxRef = db.collection('ppWalletTransactions').doc();
+        tx.set(hostTxRef, {
+          transactionId: hostTxRef.id,
+          uid: hostUid,
+          walletType: 'earning',
+          type: 'gift_received',
+          amount: calc.totalRecipientDiamonds,
+          coinDelta: 0,
+          diamondDelta: calc.totalRecipientDiamonds,
+          previousBalance: hostPrevDiamonds,
+          newBalance: hostNewDiamonds,
+          status: 'completed',
+          giftId: resolvedGiftId,
+          giftName: resolvedName,
+          unitCoins: calc.unitCoins,
+          comboQuantity: calc.comboQuantity,
+          recipientCount: 1,
+          senderUid: user.uid,
+          liveId: body.liveId,
+          relatedId: ledgerRef.id,
+          description: `Received ${resolvedName} x${calc.comboQuantity} from ${senderName} (+${calc.totalRecipientDiamonds.toLocaleString()} Diamonds, 60% share)`,
+          note: `Received ${resolvedName} x${calc.comboQuantity} from ${senderName}`,
+          createdAt: now,
+        });
+        tx.set(ledgerRef, {
+          transactionId: ledgerRef.id,
+          roomType: 'live',
+          liveId: body.liveId,
+          pkSessionId: pkSessionId || null,
+          senderUid: user.uid,
+          senderName,
+          recipientUid: hostUid,
+          recipientUids: [hostUid],
+          recipients: [{ uid: hostUid, name: hostName, diamonds: calc.totalRecipientDiamonds, coins: calc.totalCoins }],
+          giftId: resolvedGiftId,
+          giftName: resolvedName,
+          unitCoins: calc.unitCoins,
+          comboQuantity: calc.comboQuantity,
+          recipientCount: 1,
+          isCombo: calc.comboQuantity > 1,
+          isMultiRecipient: false,
+          coins: calc.totalCoins,
+          totalCoins: calc.totalCoins,
+          recipientDiamonds: calc.totalRecipientDiamonds,
+          hostDiamonds: calc.totalRecipientDiamonds,
+          platformCommission: calc.totalPlatformCommission,
+          appCoins: calc.totalPlatformCommission,
+          createdAt: now,
+        });
+        const responsePayload = {
+          id: giftEventRef.id,
+          transactionId: ledgerRef.id,
+          recipientUid: hostUid,
+          recipientName: hostName,
+          coinBalance: newBalance,
+          unitCoins: calc.unitCoins,
+          comboQuantity: calc.comboQuantity,
+          totalCoins: calc.totalCoins,
+          recipientDiamonds: calc.totalRecipientDiamonds,
+          hostDiamonds: calc.totalRecipientDiamonds,
+          platformCommission: calc.totalPlatformCommission,
+          appCoins: calc.totalPlatformCommission,
+          leveledUp: levelOutcome.leveledUp,
+          previousLevel: levelOutcome.previousLevel,
+          newLevel: levelOutcome.newLevel,
+          levelProgress: levelOutcome.levelProgress,
+          levelUpEvent: levelOutcome.levelUpEvent,
+          pkMultiplier: pkMultiplierApplied,
+          pkScoreAdded,
+          gifterBoosterAwarded,
+          gifterMatchActualCoins,
+          gifterMilestoneTarget,
+        };
+        if (idempRef) {
+          tx.set(idempRef, { uid: user.uid, createdAt: now, response: responsePayload });
+        }
+        return responsePayload;
       });
       return json({ sent: true, ...result });
     } catch (e) { return error(e instanceof Error ? e.message : 'Could not send gift.', 400); }
@@ -1440,12 +3723,13 @@ export const handler = router({
       const room = snap.data()!;
       const ownerUid = String(room.ownerUid);
       const callerUid = String(ctx.query?.uid || '').trim();
-      const [events, gifts, hostSnap, modUids, callerBlock] = await Promise.all([
+      const [events, gifts, hostSnap, modUids, callerBlock, roomEventsSnap] = await Promise.all([
         ref.collection('joinEvents').orderBy('joinedAt', 'desc').limit(1).get(),
         ref.collection('gifts').orderBy('createdAt', 'desc').limit(5).get(),
         db.collection('ppUsers').doc(ownerUid).get(),
         getHostModeratorUidSet(db, ownerUid),
         callerUid && callerUid !== ownerUid ? getActiveHostBlock(db, ownerUid, callerUid) : Promise.resolve(null),
+        ref.collection('roomEvents').orderBy('createdAtMs', 'desc').limit(5).get().catch(() => ({ docs: [] as any[] })),
       ]);
       const latestEntry = events.empty
         ? null
@@ -1455,16 +3739,37 @@ export const handler = router({
             isModerator: modUids.has(String(events.docs[0].data()?.uid || '')),
           };
       const latestGifts = gifts.docs.map(d => ({ id:d.id, ...d.data(), createdAt:d.data().createdAt?.toDate?.()?.toISOString?.() || null }));
+      const recentLevelUps = (roomEventsSnap.docs || [])
+        .map((d: any) => ({
+          id: d.id,
+          ...d.data(),
+          createdAt: d.data().createdAt?.toDate?.()?.toISOString?.() || null,
+        }))
+        .filter((ev: any) => ev.type === 'level_up');
       const hostProfile = hostSnap.data() || {};
       const members = Array.isArray(room.members) ? room.members : [];
       const hostMember = members.find((m: any) => m.isHost || m.uid === ownerUid);
       const kickedUids = Array.isArray(room.kickedUids) ? room.kickedUids.map(String) : [];
-      const enrichedMembers = members
-        .filter((m: any) => !m.isHost && m.uid !== ownerUid)
-        .map((m: any) => ({
+
+      // Keep seated/active member avatars and levels fresh from persistent ppUsers
+      const nonHostMembers = members.filter((m: any) => !m.isHost && m.uid !== ownerUid);
+      const memberProfileMap = new Map<string, any>();
+      const memberUidsToFetch = nonHostMembers.map((m: any) => String(m.uid || '')).filter(Boolean).slice(0, 30);
+      if (memberUidsToFetch.length) {
+        const snaps = await db.getAll(...memberUidsToFetch.map((u: string) => db.collection('ppUsers').doc(u)));
+        snaps.forEach((s: any) => { if (s.exists) memberProfileMap.set(s.id, s.data() || {}); });
+      }
+      const enrichedMembers = nonHostMembers.map((m: any) => {
+        const mp = memberProfileMap.get(String(m.uid || '')) || {};
+        return {
           ...m,
+          name: String(mp.displayName || m.name || 'Member'),
+          photoURL: String(mp.photoURL || m.photoURL || ''),
+          level: Number(mp.level || mp.userLevel || m.level || 1),
+          vipLabel: String(mp.vipLabel || mp.vipLevel || m.vipLabel || ''),
           isModerator: modUids.has(String(m.uid)),
-        }));
+        };
+      });
       return json({
         members: enrichedMembers,
         viewerCount: Math.max(1, members.length),
@@ -1474,6 +3779,7 @@ export const handler = router({
         music: room.music || null,
         latestEntry,
         latestGifts,
+        recentLevelUps,
         latestNotice: room.latestNotice || null,
         moderatorUids: [...modUids],
         kickedUids,
@@ -1599,6 +3905,9 @@ export const handler = router({
       });
       if (body.kickSeat && isHost && targetUid !== room.ownerUid) {
         const target = members.find((m: any) => m.uid === targetUid);
+        if (room.music?.controllerUid === targetUid) {
+          updates.music = null;
+        }
         updates.latestNotice = {
           id: randomUUID(),
           type: 'remove_seat',
@@ -1645,35 +3954,108 @@ export const handler = router({
       const user = await verifiedUser(ctx);
       const body = (ctx.body || {}) as {
         roomId?: string;
-        action?: 'play' | 'pause' | 'stop';
+        action?: 'play' | 'pause' | 'stop' | 'release';
+        positionSec?: number;
+        sourceType?: 'catalog' | 'local' | 'rtc';
         track?: { id?: string; title?: string; artist?: string; artwork?: string; previewUrl?: string };
       };
       if (!body.roomId) return error('Party room is required.', 400);
       const { db } = await services();
       const ref = db.collection('ppPartyRooms').doc(body.roomId);
-      const snap = await ref.get();
-      if (!snap.exists || snap.data()?.status !== 'active') return error('Party room is not active.', 404);
-      const room = snap.data()!;
-      if (room.ownerUid !== user.uid) return error('Only the room host can control party stage music.', 403);
-      if (body.action === 'stop' || !body.track?.previewUrl) {
-        await ref.update({ music: null });
-        return json({ music: null });
-      }
-      const url = String(body.track.previewUrl || '').trim();
-      if (!url.startsWith('https://')) return error('Invalid track audio URL.', 400);
-      const musicState = {
-        id: String(body.track.id || randomUUID()),
-        title: String(body.track.title || 'Party Track').slice(0, 120),
-        artist: String(body.track.artist || 'Artist').slice(0, 100),
-        artwork: String(body.track.artwork || '').slice(0, 400),
-        previewUrl: url.slice(0, 500),
-        playing: body.action !== 'pause',
-        updatedAt: Date.now(),
-        startedBy: user.uid,
-      };
-      await ref.update({ music: musicState });
-      return json({ music: musicState });
-    } catch (e) { return error(e instanceof Error ? e.message : 'Could not update room music.', 500); }
+      const userProfileSnap = await db.collection('ppUsers').doc(user.uid).get();
+      const userProfile = userProfileSnap.data() || {};
+
+      const outcome = await db.runTransaction(async (tx) => {
+        const snap = await tx.get(ref);
+        if (!snap.exists || snap.data()?.status !== 'active') throw new Error('Party room is not active.');
+        const room = snap.data()!;
+        const members = Array.isArray(room.members) ? room.members : [];
+        const isHost = String(room.ownerUid) === user.uid;
+        const myMember = members.find((m: any) => String(m?.uid || '') === user.uid);
+        const mySeat = isHost ? 0 : (myMember?.seat ?? null);
+
+        // Strict server-side authorization: ONLY Host or Seated Guests may control room music. Viewers are denied.
+        if (!isHost && mySeat === null) {
+          const err: any = new Error('Only the room host or seated guests can control party music.');
+          err.statusCode = 403;
+          throw err;
+        }
+
+        const prevMusic = room.music || null;
+        const prevVersion = Number(prevMusic?.version || 0);
+        const controllerName = String(userProfile.displayName || myMember?.name || user.name || 'Host');
+        const nowMs = Date.now();
+
+        if (body.action === 'stop' || body.action === 'release') {
+          const canStop =
+            isHost ||
+            !prevMusic?.controllerUid ||
+            prevMusic.controllerUid === user.uid;
+          if (!canStop) {
+            const err: any = new Error('Another seated speaker currently controls room music. Play a track to take over.');
+            err.statusCode = 409;
+            throw err;
+          }
+          const updates: Record<string, any> = { music: null };
+          if (prevMusic && body.action === 'stop') {
+            updates.latestNotice = {
+              id: randomUUID(),
+              type: 'music_stopped',
+              text: `${controllerName} stopped room music.`,
+              createdAt: nowMs,
+            };
+          }
+          tx.update(ref, updates);
+          return { music: null, handedOver: false };
+        }
+
+        const sourceType = body.sourceType === 'local' || body.sourceType === 'rtc' ? body.sourceType : 'catalog';
+        const rawUrl = String(body.track?.previewUrl || prevMusic?.previewUrl || '').trim();
+        if (sourceType === 'catalog' && !rawUrl.startsWith('https://')) {
+          throw new Error('Choose a valid song track.');
+        }
+
+        const handedOver = Boolean(
+          prevMusic?.controllerUid &&
+          prevMusic.controllerUid !== user.uid &&
+          prevMusic.playing,
+        );
+        const isPause = body.action === 'pause';
+        const musicState = {
+          id: String(body.track?.id || prevMusic?.id || randomUUID()),
+          title: String(body.track?.title || prevMusic?.title || 'Party Music').slice(0, 120),
+          artist: String(body.track?.artist || prevMusic?.artist || controllerName).slice(0, 100),
+          artwork: String(body.track?.artwork || prevMusic?.artwork || '').slice(0, 400),
+          previewUrl: sourceType === 'catalog' ? rawUrl.slice(0, 500) : '',
+          sourceType,
+          playing: !isPause,
+          version: prevVersion + 1,
+          controllerUid: user.uid,
+          controllerName,
+          controllerSeat: mySeat,
+          startedAt: nowMs,
+          positionSec: Math.max(0, Number(body.positionSec || 0)),
+          updatedAt: nowMs,
+          startedBy: user.uid,
+        };
+
+        const updates: Record<string, any> = { music: musicState };
+        if (handedOver) {
+          updates.latestNotice = {
+            id: randomUUID(),
+            type: 'music_handover',
+            text: `${controllerName} took over room music: ${musicState.title}`,
+            createdAt: nowMs,
+          };
+        }
+        tx.update(ref, updates);
+        return { music: musicState, handedOver };
+      });
+
+      return json(outcome);
+    } catch (e: any) {
+      return error(e instanceof Error ? e.message : 'Could not update room music.', Number(e?.statusCode) || 500);
+    }
   }],
   'POST /api/party/room/seat': [async (ctx) => {
     try {
@@ -1741,10 +4123,24 @@ export const handler = router({
       const user = await verifiedUser(ctx);
       const body = (ctx.body || {}) as { roomId?: string };
       if (!body.roomId) return error('Party room is required.', 400);
-      const { db } = await services(); const ref = db.collection('ppPartyRooms').doc(body.roomId); const snap = await ref.get();
+      const { db } = await services();
+      const ref = db.collection('ppPartyRooms').doc(body.roomId);
+      const snap = await ref.get();
       if (!snap.exists) return error('Party room not found.', 404);
-      const members = (snap.data()?.members || []).map((m: any) => m.uid === user.uid ? { ...m, seat: null, micOn: false } : m);
-      await ref.update({ members }); return json({ leftSeat: true });
+      const room = snap.data() || {};
+      const members = (room.members || []).map((m: any) => m.uid === user.uid ? { ...m, seat: null, micOn: false } : m);
+      const updates: Record<string, any> = { members };
+      if (room.music?.controllerUid === user.uid) {
+        updates.music = null;
+        updates.latestNotice = {
+          id: randomUUID(),
+          type: 'music_stopped',
+          text: `${room.music?.controllerName || 'Speaker'} stepped off stage and stopped room music.`,
+          createdAt: Date.now(),
+        };
+      }
+      await ref.update(updates);
+      return json({ leftSeat: true });
     } catch (e) { return error(e instanceof Error ? e.message : 'Could not leave seat.', 500); }
   }],
   'POST /api/party/room/comment': [async (ctx) => {
@@ -1975,43 +4371,109 @@ export const handler = router({
         });
       }
       const profile = (await db.collection('ppUsers').doc(user.uid).get()).data() || {};
-      const coinBalance = Math.max(0, Number(profile.coinBalance ?? profile.coinsBalance ?? profile.walletCoins ?? 0));
-      const earningDiamonds = Math.max(0, Number(profile.earningDiamonds ?? profile.diamondsBalance ?? profile.walletDiamonds ?? 0));
+      const coinBalance = Math.max(0, Math.floor(Number(profile.coinBalance ?? profile.coinsBalance ?? profile.walletCoins ?? 0)));
+      const earningDiamonds = Math.max(0, Math.floor(Number(profile.earningDiamonds ?? profile.diamondsBalance ?? profile.walletDiamonds ?? 0)));
       const kycStatus = String(profile.kycStatus || (profile.verifiedTag ? 'approved' : 'none'));
       const verifiedTag = Boolean(profile.verifiedTag || kycStatus === 'approved');
-      const [transactionsSnap, withdrawsSnap] = await Promise.all([
-        db.collection('ppWalletTransactions').where('uid', '==', user.uid).limit(60).get(),
-        db.collection('ppWithdrawRequests').where('uid', '==', user.uid).limit(30).get(),
+      const [transactionsSnap, withdrawsSnap, notificationsSnap, withdrawConfig] = await Promise.all([
+        db.collection('ppWalletTransactions').where('uid', '==', user.uid).limit(120).get(),
+        db.collection('ppWithdrawRequests').where('uid', '==', user.uid).limit(40).get(),
+        db.collection('ppUserNotifications').where('uid', '==', user.uid).limit(30).get(),
+        getWithdrawConfig(db),
       ]);
-      const transactions = transactionsSnap.docs
-        .map(d => ({
-          id: d.id,
-          ...d.data(),
-          createdAt: d.data().createdAt?.toDate?.()?.toISOString?.() || null,
-        }))
+      const allTransactions = transactionsSnap.docs
+        .map(d => {
+          const x = d.data() || {};
+          const coinDelta = Math.trunc(Number(x.coinDelta || 0));
+          const diamondDelta = Math.trunc(Number(x.diamondDelta || 0));
+          const inferredWalletType =
+            x.walletType === 'gifting' || x.walletType === 'earning'
+              ? x.walletType
+              : diamondDelta !== 0 && coinDelta === 0
+              ? 'earning'
+              : 'gifting';
+          return {
+            id: d.id,
+            ...x,
+            walletType: inferredWalletType,
+            coinDelta,
+            diamondDelta,
+            status: String(x.status || 'completed'),
+            description: String(x.description || x.note || x.type || 'Transaction'),
+            createdAt: x.createdAt?.toDate?.()?.toISOString?.() || null,
+          };
+        })
+        .sort((a: any, b: any) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || ''));
+
+      const giftingTransactions = allTransactions
+        .filter((tx: any) => tx.walletType === 'gifting' || (tx.walletType !== 'earning' && tx.coinDelta !== 0))
+        .slice(0, 40);
+      const earningTransactions = allTransactions
+        .filter((tx: any) => tx.walletType === 'earning' || (tx.walletType !== 'gifting' && tx.diamondDelta !== 0))
+        .slice(0, 40);
+      const transactions = allTransactions.slice(0, 40);
+
+      const withdrawRequests = withdrawsSnap.docs
+        .map(d => {
+          const x = d.data() || {};
+          return {
+            id: d.id,
+            ...x,
+            status: String(x.status || 'pending'),
+            refunded: Boolean(x.refunded),
+            reason: String(x.reason || x.rejectionReason || ''),
+            paymentReference: String(x.paymentReference || ''),
+            statusHistory: Array.isArray(x.statusHistory)
+              ? x.statusHistory.map((h: any) => ({
+                  ...h,
+                  at: h?.at?.toDate?.()?.toISOString?.() || (typeof h?.at === 'string' ? h.at : null),
+                }))
+              : [],
+            createdAt: x.createdAt?.toDate?.()?.toISOString?.() || null,
+            updatedAt: x.updatedAt?.toDate?.()?.toISOString?.() || null,
+            reviewedAt: x.reviewedAt?.toDate?.()?.toISOString?.() || null,
+          };
+        })
         .sort((a: any, b: any) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || ''))
         .slice(0, 30);
-      const withdrawRequests = withdrawsSnap.docs
-        .map(d => ({
-          id: d.id,
-          ...d.data(),
-          createdAt: d.data().createdAt?.toDate?.()?.toISOString?.() || null,
-        }))
+
+      const notifications = notificationsSnap.docs
+        .map(d => {
+          const x = d.data() || {};
+          return {
+            id: d.id,
+            type: String(x.type || 'info'),
+            title: String(x.title || 'Wallet Update'),
+            message: String(x.message || ''),
+            relatedId: String(x.relatedId || ''),
+            read: Boolean(x.read),
+            createdAt: x.createdAt?.toDate?.()?.toISOString?.() || null,
+          };
+        })
         .sort((a: any, b: any) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || ''))
-        .slice(0, 20);
+        .slice(0, 15);
+
       return json({
         coinBalance,
         earningDiamonds,
         kycStatus,
         verifiedTag,
-        minWithdrawDiamonds: 10000,
-        diamondsPerPkr: 10,
+        minWithdrawDiamonds: withdrawConfig.minWithdrawDiamonds,
+        withdrawDiamondsPerPkr: withdrawConfig.withdrawDiamondsPerPkr,
+        diamondsPerPkr: withdrawConfig.withdrawDiamondsPerPkr,
+        withdrawEnabled: withdrawConfig.withdrawEnabled,
+        withdrawRateLabel: withdrawConfig.withdrawRateLabel,
+        exchangeRateLabel: '1 Diamond = 1 Coin',
         coinsPerPkr: 10,
         hostSharePercent: 60,
         appSharePercent: 40,
+        allowedCombos: ALLOWED_GIFT_COMBOS,
         testCreditGranted,
         transactions,
+        giftingTransactions,
+        earningTransactions,
         withdrawRequests,
+        notifications,
       });
     } catch (e) { return error(e instanceof Error ? e.message : 'Could not load wallet.', 500); }
   }],
@@ -2073,17 +4535,35 @@ export const handler = router({
   'POST /api/party/room/gift': [async (ctx) => {
     try {
       const user = await verifiedUser(ctx);
-      const body = (ctx.body || {}) as { roomId?:string; giftId?:string; recipientUids?:string[]; quantity?:number };
-      const recipientUids = Array.isArray(body.recipientUids) ? [...new Set(body.recipientUids.map(String))] : [];
-      const quantity = Math.floor(Number(body.quantity || 1));
-      if (!body.roomId || !body.giftId || !recipientUids.length || recipientUids.length > 17) return error('Choose a gift and at least one recipient.', 400);
-      if (![1, 2, 10, 20].includes(quantity)) return error('Choose a valid gift combo: 1, 2, 10 or 20.', 400);
+      const body = (ctx.body || {}) as { roomId?:string; giftId?:string; recipientUids?:string[]; quantity?:number; idempotencyKey?:string };
+      const recipientUids = Array.isArray(body.recipientUids)
+        ? [...new Set(body.recipientUids.map((u) => String(u || '').trim()).filter(Boolean))]
+        : [];
+      const idempotencyKey = sanitizeIdempotencyKey(body.idempotencyKey);
+      if (!body.roomId || !body.giftId || !recipientUids.length || recipientUids.length > 17) {
+        return error('Choose a gift and at least one recipient (max 17).', 400);
+      }
+      if (recipientUids.includes(user.uid)) {
+        return error('You cannot include yourself as a gift recipient.', 400);
+      }
+      let quantity: number;
+      try {
+        quantity = normalizeComboQuantity(body.quantity ?? 1);
+      } catch (qErr) {
+        return error(qErr instanceof Error ? qErr.message : 'Invalid gift combo.', 400);
+      }
       const { db } = await services();
       await enforceUserAccess(db, user, ctx, 'wallet');
+      const levelConfig = await getLevelConfig(db);
       const roomRef = db.collection('ppPartyRooms').doc(body.roomId);
       const senderRef = db.collection('ppUsers').doc(user.uid);
       const giftRef = db.collection('ppGiftCatalog').doc(body.giftId);
+      const idempRef = idempotencyKey ? db.collection('ppWalletIdempotency').doc(`party_gift_${user.uid}_${idempotencyKey}`) : null;
       const result = await db.runTransaction(async tx => {
+        if (idempRef) {
+          const prevIdemp = await tx.get(idempRef);
+          if (prevIdemp.exists) return prevIdemp.data()!.response;
+        }
         const [roomSnap, senderSnap, giftSnap] = await Promise.all([tx.get(roomRef), tx.get(senderRef), tx.get(giftRef)]);
         if (!roomSnap.exists || roomSnap.data()?.status !== 'active') throw new Error('Party is not active.');
         if (!senderSnap.exists) throw new Error('Your account profile is missing.');
@@ -2092,52 +4572,236 @@ export const handler = router({
         const gift = giftSnap.data()!;
         const members = Array.isArray(room.members) ? room.members : [];
         const validUids = new Set([String(room.ownerUid), ...members.map((m:any) => String(m.uid))]);
-        if (recipientUids.some(uid => !validUids.has(uid))) throw new Error('One or more recipients are no longer in this room.');
+        if (recipientUids.some(uid => !validUids.has(uid))) {
+          throw new Error('One or more recipients are no longer in this room.');
+        }
         const sender = senderSnap.data()!;
-        const balance = Math.max(0, Number(sender.coinBalance ?? sender.coinsBalance ?? sender.walletCoins ?? 0));
-        const unitCoins = Math.max(0, Math.floor(Number(gift.coins ?? gift.coinValue ?? 0)));
-        if (!unitCoins) throw new Error('Gift coin price is invalid.');
-        const totalCoins = unitCoins * recipientUids.length * quantity;
-        if (balance < totalCoins) throw new Error('Not enough Coins. Please load your wallet.');
+        const balance = Math.max(0, Math.floor(Number(sender.coinBalance ?? sender.coinsBalance ?? sender.walletCoins ?? 0)));
+        const unitCoins = Math.floor(Number(gift.coins ?? gift.coinValue ?? 0));
+        if (!Number.isSafeInteger(unitCoins) || unitCoins <= 0) throw new Error('Gift coin price is invalid.');
+
+        const calc = calculateMultiRecipientGift(unitCoins, quantity, recipientUids.length);
+        if (balance < calc.totalCoins) {
+          throw new Error(`Insufficient Gifting Wallet balance. Required: ${calc.totalCoins.toLocaleString()} Coins, available: ${balance.toLocaleString()} Coins.`);
+        }
+        const newBalance = balance - calc.totalCoins;
         const recipientRefs = recipientUids.map(uid => db.collection('ppUsers').doc(uid));
         const recipientSnaps = await Promise.all(recipientRefs.map(ref => tx.get(ref)));
+        const now = new Date();
         const senderName = String(sender.displayName || user.name || 'Member');
+        const senderPhoto = String(sender.photoURL || user.picture || '');
         const giftName = String(gift.name || 'Gift');
+
+        const levelOutcome = applyQualifyingGiftSpendInTx(tx, db, {
+          uid: user.uid,
+          displayName: senderName,
+          photoURL: senderPhoto,
+          senderData: sender,
+          coinsSpent: calc.totalCoins,
+          roomType: 'party',
+          roomId: body.roomId!,
+          levelConfig,
+          now,
+        });
+
         const senderUpdates:any = {
-          coinBalance: balance - totalCoins,
-          totalCoinsGifted: Number(sender.totalCoinsGifted || 0) + totalCoins,
-          updatedAt: new Date(),
+          coinBalance: newBalance,
+          totalGiftsSent: Math.max(0, Math.floor(Number(sender.totalGiftsSent || 0))) + recipientUids.length * calc.comboQuantity,
+          ...levelOutcome.senderLevelPatch,
+          updatedAt: now,
         };
         const roomUpdates:any = {};
-        let hostGiftCoins = Number(room.hostGiftCoins || 0);
-        let nextMembers = [...members];
+        let hostGiftCoins = Math.max(0, Math.floor(Number(room.hostGiftCoins || 0)));
+        let nextMembers = members.map((m: any) =>
+          String(m.uid) === user.uid ? { ...m, level: levelOutcome.newLevel } : m
+        );
+        if (String(room.ownerUid) === user.uid) {
+          roomUpdates.hostLevel = levelOutcome.newLevel;
+        }
+
+        const ledgerRef = db.collection('ppAppGiftLedger').doc();
         const giftEvents:any[] = [];
+        const recipientSummary: Array<{ uid: string; name: string; coins: number; diamonds: number; commission: number }> = [];
+
         recipientUids.forEach((uid, index) => {
           const member = members.find((m:any) => String(m.uid) === uid);
           const recipientName = uid === String(room.ownerUid) ? String(room.hostName || 'Host') : String(member?.name || 'Member');
           const recipientProfile = recipientSnaps[index].data() || {};
-          const diamondsPerGift = Math.floor(unitCoins * 0.6);
-          const totalDiamonds = diamondsPerGift * quantity;
-          if (recipientSnaps[index].exists) tx.update(recipientRefs[index], { earningDiamonds: Math.max(0, Number(recipientProfile.earningDiamonds ?? recipientProfile.diamondsBalance ?? 0)) + totalDiamonds });
-          if (uid === String(room.ownerUid)) hostGiftCoins += unitCoins * quantity;
-          else nextMembers = nextMembers.map((m:any) => String(m.uid) === uid ? { ...m, giftCoins:Number(m.giftCoins || 0) + unitCoins * quantity } : m);
-          for (let comboIndex = 0; comboIndex < quantity; comboIndex++) {
-            const eventRef = roomRef.collection('gifts').doc();
-            const event = { senderUid:user.uid, senderName, recipientUid:uid, recipientName, giftId:body.giftId, giftName, coins:unitCoins, comboIndex:comboIndex + 1, comboQuantity:quantity, hostDiamonds:diamondsPerGift, appCoins:unitCoins-diamondsPerGift, imageUrl:gift.imageUrl || gift.pngUrl || '', animationUrl:gift.animationUrl || gift.webmUrl || '', createdAt:new Date() };
-            tx.set(eventRef,event);
-            tx.set(db.collection('ppWalletTransactions').doc(), { uid:user.uid, type:'gift_sent', coinDelta:-unitCoins, giftId:body.giftId, giftName, recipientUid:uid, createdAt:new Date() });
-            tx.set(db.collection('ppWalletTransactions').doc(), { uid, type:'gift_received', coinDelta:0, diamondDelta:diamondsPerGift, giftId:body.giftId, giftName, senderUid:user.uid, createdAt:new Date() });
-            tx.set(db.collection('ppAppGiftLedger').doc(), { roomId:body.roomId, senderUid:user.uid, recipientUid:uid, giftId:body.giftId, coins:unitCoins, hostDiamonds:diamondsPerGift, appCoins:unitCoins-diamondsPerGift, createdAt:new Date() });
-            giftEvents.push({ id:eventRef.id, ...event });
+          const recPrevDiamonds = Math.max(0, Math.floor(Number(recipientProfile.earningDiamonds ?? recipientProfile.diamondsBalance ?? 0)));
+          const recNewDiamonds = recPrevDiamonds + calc.perRecipientDiamonds;
+
+          if (recipientSnaps[index].exists) {
+            tx.update(recipientRefs[index], {
+              earningDiamonds: recNewDiamonds,
+              totalGiftsReceived: Math.max(0, Math.floor(Number(recipientProfile.totalGiftsReceived || 0))) + calc.comboQuantity,
+              updatedAt: now,
+            });
           }
+          if (uid === String(room.ownerUid)) {
+            hostGiftCoins += calc.perRecipientCoins;
+          } else {
+            nextMembers = nextMembers.map((m:any) =>
+              String(m.uid) === uid ? { ...m, giftCoins: Math.max(0, Math.floor(Number(m.giftCoins || 0))) + calc.perRecipientCoins } : m
+            );
+          }
+
+          const eventRef = roomRef.collection('gifts').doc();
+          const event = {
+            senderUid: user.uid,
+            senderName,
+            senderLevel: levelOutcome.newLevel,
+            recipientUid: uid,
+            recipientName,
+            giftId: body.giftId,
+            giftName,
+            unitCoins: calc.unitCoins,
+            comboIndex: calc.comboQuantity,
+            comboQuantity: calc.comboQuantity,
+            coins: calc.perRecipientCoins,
+            totalCoins: calc.perRecipientCoins,
+            recipientDiamonds: calc.perRecipientDiamonds,
+            hostDiamonds: calc.perRecipientDiamonds,
+            platformCommission: calc.perRecipientCommission,
+            appCoins: calc.perRecipientCommission,
+            imageUrl: gift.imageUrl || gift.pngUrl || '',
+            animationUrl: gift.animationUrl || gift.webmUrl || '',
+            ledgerId: ledgerRef.id,
+            createdAt: now,
+          };
+          tx.set(eventRef, event);
+          giftEvents.push({ id: eventRef.id, ...event });
+
+          const rTxRef = db.collection('ppWalletTransactions').doc();
+          tx.set(rTxRef, {
+            transactionId: rTxRef.id,
+            uid,
+            walletType: 'earning',
+            type: 'gift_received',
+            amount: calc.perRecipientDiamonds,
+            coinDelta: 0,
+            diamondDelta: calc.perRecipientDiamonds,
+            previousBalance: recPrevDiamonds,
+            newBalance: recNewDiamonds,
+            status: 'completed',
+            giftId: body.giftId,
+            giftName,
+            unitCoins: calc.unitCoins,
+            comboQuantity: calc.comboQuantity,
+            recipientCount: recipientUids.length,
+            senderUid: user.uid,
+            roomId: body.roomId,
+            relatedId: ledgerRef.id,
+            description: `Received ${giftName} x${calc.comboQuantity} from ${senderName} (+${calc.perRecipientDiamonds.toLocaleString()} Diamonds, 60% share)`,
+            note: `Received ${giftName} x${calc.comboQuantity} from ${senderName}`,
+            createdAt: now,
+          });
+
+          recipientSummary.push({
+            uid,
+            name: recipientName,
+            coins: calc.perRecipientCoins,
+            diamonds: calc.perRecipientDiamonds,
+            commission: calc.perRecipientCommission,
+          });
         });
-        if (hostGiftCoins !== Number(room.hostGiftCoins || 0)) roomUpdates.hostGiftCoins = hostGiftCoins;
+
+        const senderTxRef = db.collection('ppWalletTransactions').doc();
+        const senderTxType = recipientUids.length > 1 ? 'multi_gift_sent' : calc.comboQuantity > 1 ? 'combo_gift_sent' : 'gift_sent';
+        const recipientLabel = recipientSummary.length === 1 ? recipientSummary[0].name : `${recipientSummary.length} recipients`;
+        tx.set(senderTxRef, {
+          transactionId: senderTxRef.id,
+          uid: user.uid,
+          walletType: 'gifting',
+          type: senderTxType,
+          amount: calc.totalCoins,
+          coinDelta: -calc.totalCoins,
+          diamondDelta: 0,
+          previousBalance: balance,
+          newBalance,
+          status: 'completed',
+          qualifyingSpend: true,
+          giftId: body.giftId,
+          giftName,
+          unitCoins: calc.unitCoins,
+          comboQuantity: calc.comboQuantity,
+          recipientCount: recipientUids.length,
+          recipientUids,
+          roomId: body.roomId,
+          relatedId: ledgerRef.id,
+          description: `Sent ${giftName} x${calc.comboQuantity} to ${recipientLabel} (-${calc.totalCoins.toLocaleString()} Coins)`,
+          note: `Sent ${giftName} x${calc.comboQuantity} to ${recipientLabel}`,
+          createdAt: now,
+        });
+
+        tx.set(ledgerRef, {
+          transactionId: ledgerRef.id,
+          roomType: 'party',
+          roomId: body.roomId,
+          senderUid: user.uid,
+          senderName,
+          recipientUid: recipientUids[0],
+          recipientUids,
+          recipients: recipientSummary,
+          giftId: body.giftId,
+          giftName,
+          unitCoins: calc.unitCoins,
+          comboQuantity: calc.comboQuantity,
+          recipientCount: recipientUids.length,
+          isCombo: calc.comboQuantity > 1,
+          isMultiRecipient: recipientUids.length > 1,
+          coins: calc.totalCoins,
+          totalCoins: calc.totalCoins,
+          recipientDiamonds: calc.totalRecipientDiamonds,
+          hostDiamonds: calc.totalRecipientDiamonds,
+          platformCommission: calc.totalPlatformCommission,
+          appCoins: calc.totalPlatformCommission,
+          createdAt: now,
+        });
+
+        if (hostGiftCoins !== Math.max(0, Math.floor(Number(room.hostGiftCoins || 0)))) roomUpdates.hostGiftCoins = hostGiftCoins;
         if (nextMembers.length) roomUpdates.members = nextMembers;
         tx.update(senderRef, senderUpdates);
         if (Object.keys(roomUpdates).length) tx.update(roomRef, roomUpdates);
-        return { coinBalance:balance-totalCoins, gifts:giftEvents };
+
+        const responsePayload = {
+          transactionId: ledgerRef.id,
+          coinBalance: newBalance,
+          unitCoins: calc.unitCoins,
+          comboQuantity: calc.comboQuantity,
+          recipientCount: recipientUids.length,
+          totalCoins: calc.totalCoins,
+          totalRecipientDiamonds: calc.totalRecipientDiamonds,
+          totalPlatformCommission: calc.totalPlatformCommission,
+          gifts: giftEvents,
+          leveledUp: levelOutcome.leveledUp,
+          previousLevel: levelOutcome.previousLevel,
+          newLevel: levelOutcome.newLevel,
+          levelProgress: levelOutcome.levelProgress,
+          levelUpEvent: levelOutcome.levelUpEvent,
+        };
+        if (idempRef) {
+          tx.set(idempRef, { uid: user.uid, createdAt: now, response: responsePayload });
+        }
+        return responsePayload;
       });
-      return json({ sent:true, coinBalance:result.coinBalance, gifts:result.gifts, gift:result.gifts[0] });
+      return json({
+        sent: true,
+        transactionId: result.transactionId,
+        coinBalance: result.coinBalance,
+        unitCoins: result.unitCoins,
+        comboQuantity: result.comboQuantity,
+        recipientCount: result.recipientCount,
+        totalCoins: result.totalCoins,
+        totalRecipientDiamonds: result.totalRecipientDiamonds,
+        totalPlatformCommission: result.totalPlatformCommission,
+        gifts: result.gifts,
+        gift: result.gifts[0],
+        leveledUp: result.leveledUp,
+        previousLevel: result.previousLevel,
+        newLevel: result.newLevel,
+        levelProgress: result.levelProgress,
+        levelUpEvent: result.levelUpEvent,
+      });
     } catch (e) { return error(e instanceof Error ? e.message : 'Could not send gift.', 400); }
   }],
   'GET /api/party/room/profile/:uid': [async (ctx) => {
@@ -2197,10 +4861,21 @@ export const handler = router({
       if (!body.ownerUid || body.ownerUid === user.uid) return error('A valid member is required.', 400);
       const { db } = await services();
       const ref = db.collection('ppReelFollows').doc(user.uid + '_' + body.ownerUid);
-      const snap = await ref.get();
-      if (snap.exists) { await ref.delete(); return json({ following: false }); }
+      const reverseRef = db.collection('ppReelFollows').doc(body.ownerUid + '_' + user.uid);
+      const [snap, reverseSnap] = await Promise.all([ref.get(), reverseRef.get()]);
+      const followsMe = reverseSnap.exists;
+      if (snap.exists) {
+        await ref.delete();
+        return json({ following: false, followsMe, isFriend: false, relationship: 'none' });
+      }
       await ref.set({ followerUid: user.uid, followingUid: body.ownerUid, createdAt: new Date() });
-      return json({ following: true });
+      const isFriend = followsMe;
+      return json({
+        following: true,
+        followsMe,
+        isFriend,
+        relationship: isFriend ? 'friends' : 'following',
+      });
     } catch (e) { return error(e instanceof Error ? e.message : 'Could not follow member.', 500); }
   }],
   'POST /api/party/room/kick': [async (ctx) => {
@@ -2222,7 +4897,9 @@ export const handler = router({
       if (isMod && modUids.has(body.targetUid)) return error('Moderators cannot remove other moderators.', 403);
       const members = (room.members || []).filter((m: any) => m.uid !== body.targetUid);
       const kickedUids = [...new Set([...(Array.isArray(room.kickedUids) ? room.kickedUids : []), body.targetUid])];
-      await ref.update({ members, kickedUids });
+      const kickUpdates: Record<string, any> = { members, kickedUids };
+      if (room.music?.controllerUid === body.targetUid) kickUpdates.music = null;
+      await ref.update(kickUpdates);
       return json({ removed: true, members: members.filter((m: any) => !m.isHost) });
     } catch (e) { return error(e instanceof Error ? e.message : 'Could not remove member.', 500); }
   }],
@@ -2324,11 +5001,15 @@ export const handler = router({
       }
 
       const notice = { id: randomUUID(), type: action, targetUid, text: noticeText, createdAt: nowMs };
-      await roomRef.update({
+      const modUpdates: Record<string, any> = {
         members: nextMembers,
         kickedUids: [...kickedSet],
         latestNotice: notice,
-      });
+      };
+      if (room.music?.controllerUid === targetUid) {
+        modUpdates.music = null;
+      }
+      await roomRef.update(modUpdates);
 
       await logPartyModerationAction(db, roomId, ownerUid, {
         action,
@@ -2665,38 +5346,321 @@ export const handler = router({
   'POST /api/people/search': [async (ctx) => {
     try {
       const user = await verifiedUser(ctx);
-      const body = (ctx.body || {}) as { query?: string };
+      const body = (ctx.body || {}) as { query?: string; filter?: string; includeSelf?: boolean; limit?: number };
       const query = String(body.query || '').trim().toLowerCase();
-      if (query.length < 2) return json({ users: [] });
+      const filter = String(body.filter || 'all').trim().toLowerCase();
+      const maxResults = Math.max(20, Math.min(500, Number(body.limit || 500)));
       const { db } = await services();
-      const snap = await db.collection('ppUsers').limit(1000).get();
-      const users = snap.docs.filter(d => d.id !== user.uid)
-        .map(d => ({ uid:d.id, ...d.data() }))
+      const resolveAvatar = (uid: string, p: any) => {
+        if (p?.photoStorage === 'firestore') {
+          const ver = String(p.photoVersion || '').trim();
+          return `/api/profile/media/${uid}/avatar${ver ? `?v=${encodeURIComponent(ver)}` : ''}`;
+        }
+        return String(p?.photoURL || '');
+      };
+      const resolveCover = (uid: string, p: any) => {
+        if (p?.coverStorage === 'firestore') {
+          const ver = String(p.coverVersion || '').trim();
+          return `/api/profile/media/${uid}/cover${ver ? `?v=${encodeURIComponent(ver)}` : ''}`;
+        }
+        return String(p?.coverURL || '');
+      };
+      const [snap, myFollowingSnap, myFollowersSnap, myChatsSnap, outReqSnap, inReqSnap] = await Promise.all([
+        db.collection('ppUsers').limit(1000).get(),
+        db.collection('ppReelFollows').where('followerUid', '==', user.uid).limit(1000).get(),
+        db.collection('ppReelFollows').where('followingUid', '==', user.uid).limit(1000).get(),
+        db.collection('ppChats').where('participants', 'array-contains', user.uid).limit(200).get(),
+        db.collection('ppMessageRequests').where('fromUid', '==', user.uid).where('status', '==', 'pending').limit(200).get(),
+        db.collection('ppMessageRequests').where('toUid', '==', user.uid).where('status', '==', 'pending').limit(200).get(),
+      ]);
+      const followingSet = new Set(myFollowingSnap.docs.map(d => String(d.data().followingUid || '')).filter(Boolean));
+      const followerSet = new Set(myFollowersSnap.docs.map(d => String(d.data().followerUid || '')).filter(Boolean));
+      const chatPartnerSet = new Set<string>();
+      myChatsSnap.docs.forEach(d => {
+        const parts = Array.isArray(d.data().participants) ? d.data().participants : [];
+        parts.filter((id: string) => id && id !== user.uid).forEach((id: string) => chatPartnerSet.add(String(id)));
+      });
+      const outReqByUid = new Map<string, string>();
+      outReqSnap.docs.forEach(d => {
+        const toUid = String(d.data().toUid || '');
+        if (toUid) outReqByUid.set(toUid, d.id);
+      });
+      const inReqByUid = new Map<string, string>();
+      inReqSnap.docs.forEach(d => {
+        const fromUid = String(d.data().fromUid || '');
+        if (fromUid) inReqByUid.set(fromUid, d.id);
+      });
+
+      const allActive = snap.docs
+        .filter(d => body.includeSelf ? true : d.id !== user.uid)
+        .map(d => ({ uid: d.id, ...(d.data() as Record<string, any>) }))
         .filter((p: any) => String(p.accountStatus || 'active').toLowerCase() === 'active')
-        .filter((p: any) => [p.displayName,p.username,p.publicId,p.uniqueId].some(v => String(v || '').toLowerCase().includes(query)))
-        .slice(0,40)
-        .map((p: any) => ({ uid:p.uid, displayName:p.displayName || p.username || 'Pardais Member', username:p.username || '', photoURL:p.photoURL || '', publicId:p.publicId || p.uniqueId || '', level:Number(p.level || p.userLevel || 1), vipLabel:p.vipLabel || p.vipLevel || '', verifiedTag:Boolean(p.verifiedTag || p.kycStatus === 'approved') }));
-      return json({ users });
+        .map((p: any) => {
+          const isFollowing = followingSet.has(p.uid);
+          const followsMe = followerSet.has(p.uid);
+          const isFriend = isFollowing && followsMe;
+          const relationship = isFriend ? 'friends' : isFollowing ? 'following' : 'none';
+          const inReqId = inReqByUid.get(p.uid) || '';
+          const outReqId = outReqByUid.get(p.uid) || '';
+          const chatStatus = chatPartnerSet.has(p.uid)
+            ? 'chat'
+            : inReqId
+              ? 'pending_incoming'
+              : outReqId
+                ? 'pending_outgoing'
+                : 'none';
+          return {
+            uid: p.uid,
+            displayName: String(p.displayName || p.username || 'Pardais Member'),
+            username: String(p.username || ''),
+            photoURL: resolveAvatar(p.uid, p),
+            coverURL: resolveCover(p.uid, p),
+            bio: String(p.bio || '').slice(0, 220),
+            publicId: String(p.publicId || p.uniqueId || ''),
+            level: Number(p.level || p.userLevel || 1),
+            vipLabel: String(p.vipLabel || p.vipLevel || '').trim(),
+            verifiedTag: Boolean(p.verifiedTag || p.kycStatus === 'approved'),
+            isFollowing,
+            followsMe,
+            isFriend,
+            relationship,
+            chatStatus,
+            requestId: inReqId || outReqId || '',
+          };
+        });
+
+      const totalCount = allActive.length;
+      const friendsCount = allActive.filter(u => u.relationship === 'friends').length;
+      const followingCount = allActive.filter(u => u.isFollowing).length;
+
+      let filtered = allActive;
+      if (query) {
+        filtered = filtered.filter(u =>
+          [u.displayName, u.username, u.publicId, u.uid].some(v => String(v || '').toLowerCase().includes(query))
+        );
+      }
+      if (filter === 'friends') {
+        filtered = filtered.filter(u => u.relationship === 'friends');
+      } else if (filter === 'following') {
+        filtered = filtered.filter(u => u.isFollowing);
+      }
+
+      filtered.sort((a, b) => {
+        if (query) {
+          const aStarts = a.displayName.toLowerCase().startsWith(query) || a.username.toLowerCase().startsWith(query) ? 1 : 0;
+          const bStarts = b.displayName.toLowerCase().startsWith(query) || b.username.toLowerCase().startsWith(query) ? 1 : 0;
+          if (aStarts !== bStarts) return bStarts - aStarts;
+        }
+        const rank = (u: typeof a) => (u.isFriend ? 3 : u.isFollowing ? 2 : u.followsMe ? 1 : 0);
+        const rDiff = rank(b) - rank(a);
+        if (rDiff !== 0) return rDiff;
+        if (b.level !== a.level) return b.level - a.level;
+        return a.displayName.localeCompare(b.displayName);
+      });
+
+      return json({
+        users: filtered.slice(0, maxResults),
+        totalCount,
+        friendsCount,
+        followingCount,
+      });
     } catch (e) { return error(e instanceof Error ? e.message : 'Could not search members.', 500); }
+  }],
+  'POST /api/people/profile': [async (ctx) => {
+    try {
+      const user = await verifiedUser(ctx);
+      const body = (ctx.body || {}) as { uid?: string };
+      const targetUid = String(body.uid || '').trim();
+      if (!targetUid) return error('Member ID is required.', 400);
+      const { db } = await services();
+      const userSnap = await db.collection('ppUsers').doc(targetUid).get();
+      if (!userSnap.exists) return error('Member profile not found.', 404);
+      const p: any = userSnap.data() || {};
+      const resolveAvatar = (uid: string, data: any) => {
+        if (data?.photoStorage === 'firestore') {
+          const ver = String(data.photoVersion || '').trim();
+          return `/api/profile/media/${uid}/avatar${ver ? `?v=${encodeURIComponent(ver)}` : ''}`;
+        }
+        return String(data?.photoURL || '');
+      };
+      const resolveCover = (uid: string, data: any) => {
+        if (data?.coverStorage === 'firestore') {
+          const ver = String(data.coverVersion || '').trim();
+          return `/api/profile/media/${uid}/cover${ver ? `?v=${encodeURIComponent(ver)}` : ''}`;
+        }
+        return String(data?.coverURL || '');
+      };
+
+      const chatId = [user.uid, targetUid].sort().join('_');
+      const [
+        iFollowSnap,
+        followsMeSnap,
+        targetFollowersSnap,
+        targetFollowingSnap,
+        reelsSnap,
+        chatSnap,
+        outReqSnap,
+        inReqSnap,
+      ] = await Promise.all([
+        db.collection('ppReelFollows').doc(`${user.uid}_${targetUid}`).get(),
+        db.collection('ppReelFollows').doc(`${targetUid}_${user.uid}`).get(),
+        db.collection('ppReelFollows').where('followingUid', '==', targetUid).limit(1000).get(),
+        db.collection('ppReelFollows').where('followerUid', '==', targetUid).limit(1000).get(),
+        db.collection('ppReels').where('ownerUid', '==', targetUid).limit(100).get(),
+        targetUid !== user.uid ? db.collection('ppChats').doc(chatId).get() : Promise.resolve(null),
+        targetUid !== user.uid ? db.collection('ppMessageRequests').doc(`${user.uid}_${targetUid}`).get() : Promise.resolve(null),
+        targetUid !== user.uid ? db.collection('ppMessageRequests').doc(`${targetUid}_${user.uid}`).get() : Promise.resolve(null),
+      ]);
+
+      const targetFollowerUids = new Set(targetFollowersSnap.docs.map(d => String(d.data().followerUid || '')).filter(Boolean));
+      const targetFollowingUids = new Set(targetFollowingSnap.docs.map(d => String(d.data().followingUid || '')).filter(Boolean));
+      let friendsCount = 0;
+      targetFollowingUids.forEach(uid => { if (targetFollowerUids.has(uid)) friendsCount += 1; });
+
+      const isFollowing = targetUid !== user.uid && iFollowSnap.exists;
+      const followsMe = targetUid !== user.uid && followsMeSnap.exists;
+      const isFriend = isFollowing && followsMe;
+      const relationship = isFriend ? 'friends' : isFollowing ? 'following' : 'none';
+
+      const hasChat = Boolean(chatSnap && chatSnap.exists);
+      const hasInReq = Boolean(inReqSnap && inReqSnap.exists && inReqSnap.data()?.status === 'pending');
+      const hasOutReq = Boolean(outReqSnap && outReqSnap.exists && outReqSnap.data()?.status === 'pending');
+      const chatStatus = hasChat
+        ? 'chat'
+        : hasInReq
+          ? 'pending_incoming'
+          : hasOutReq
+            ? 'pending_outgoing'
+            : 'none';
+      const requestId = hasInReq ? `${targetUid}_${user.uid}` : hasOutReq ? `${user.uid}_${targetUid}` : '';
+
+      const publicReelDocs = reelsSnap.docs
+        .filter(d => {
+          const x = d.data();
+          return x.status === 'published' && (targetUid === user.uid || x.privacy === 'Public');
+        })
+        .sort((a, b) => {
+          const at = a.data().createdAt?.toDate?.()?.getTime?.() || 0;
+          const bt = b.data().createdAt?.toDate?.()?.getTime?.() || 0;
+          return bt - at;
+        });
+
+      const reels = await Promise.all(
+        publicReelDocs.slice(0, 60).map(async d => {
+          const x = d.data();
+          let videoUrl = '';
+          if (x.objectKey && String(x.objectKey).startsWith('reels/')) {
+            try {
+              videoUrl = await signedR2GetUrl(String(x.objectKey));
+            } catch {
+              videoUrl = `/api/reels/play/${d.id}`;
+            }
+          } else if (x.videoUrl) {
+            videoUrl = String(x.videoUrl);
+          }
+          return {
+            id: d.id,
+            caption: String(x.caption || ''),
+            videoUrl,
+            likesCount: Number(x.likesCount || 0),
+            commentsCount: Number(x.commentsCount || 0),
+            viewsCount: Number(x.viewsCount || 0),
+            privacy: String(x.privacy || 'Public'),
+            createdAt: x.createdAt?.toDate?.()?.toISOString?.() || null,
+          };
+        })
+      );
+
+      const totalLikes = reels.reduce((sum, r) => sum + Number(r.likesCount || 0), 0);
+
+      return json({
+        profile: {
+          uid: targetUid,
+          displayName: String(p.displayName || p.username || 'Pardais Member'),
+          username: String(p.username || ''),
+          publicId: String(p.publicId || p.uniqueId || targetUid.slice(0, 8)),
+          photoURL: resolveAvatar(targetUid, p),
+          coverURL: resolveCover(targetUid, p),
+          bio: String(p.bio || ''),
+          level: Number(p.level || p.userLevel || 1),
+          vipLabel: String(p.vipLabel || p.vipLevel || '').trim(),
+          verifiedTag: Boolean(p.verifiedTag || p.kycStatus === 'approved'),
+          agencyName: String(p.agencyName || ''),
+          followersCount: targetFollowerUids.size,
+          followingCount: targetFollowingUids.size,
+          friendsCount,
+          reelsCount: reels.length,
+          totalLikes,
+          isFollowing,
+          followsMe,
+          isFriend,
+          relationship,
+          chatStatus,
+          requestId,
+          isSelf: targetUid === user.uid,
+        },
+        reels,
+      });
+    } catch (e) { return error(e instanceof Error ? e.message : 'Could not load member profile.', 500); }
   }],
   'POST /api/chat/inbox': [async (ctx) => {
     try {
       const user = await verifiedUser(ctx); const { db } = await services();
-      const [chatSnap,incomingSnap,outgoingSnap]=await Promise.all([
-        db.collection('ppChats').where('participants','array-contains',user.uid).limit(100).get(),
-        db.collection('ppMessageRequests').where('toUid','==',user.uid).where('status','==','pending').limit(100).get(),
-        db.collection('ppMessageRequests').where('fromUid','==',user.uid).where('status','==','pending').limit(100).get()
+      const [chatSnap, incomingSnap, outgoingSnap, myFollowingSnap, myFollowersSnap] = await Promise.all([
+        db.collection('ppChats').where('participants', 'array-contains', user.uid).limit(100).get(),
+        db.collection('ppMessageRequests').where('toUid', '==', user.uid).where('status', '==', 'pending').limit(100).get(),
+        db.collection('ppMessageRequests').where('fromUid', '==', user.uid).where('status', '==', 'pending').limit(100).get(),
+        db.collection('ppReelFollows').where('followerUid', '==', user.uid).limit(1000).get(),
+        db.collection('ppReelFollows').where('followingUid', '==', user.uid).limit(1000).get(),
       ]);
-      const ids=new Set<string>();
-      chatSnap.docs.forEach(d=>(d.data().participants||[]).filter((id:string)=>id!==user.uid).forEach((id:string)=>ids.add(id)));
-      [...incomingSnap.docs,...outgoingSnap.docs].forEach(d=>{const x=d.data();ids.add(x.fromUid===user.uid?x.toUid:x.fromUid);});
-      const profiles=await Promise.all([...ids].map(uid=>db.collection('ppUsers').doc(uid).get()));
-      const map=new Map(profiles.map(p=>[p.id,p.data()||{}]));
-      const person=(uid:string)=>{const p:any=map.get(uid)||{};return {uid,displayName:p.displayName||p.username||'Pardais Member',username:p.username||'',photoURL:p.photoURL||'',publicId:p.publicId||p.uniqueId||'',level:Number(p.level||p.userLevel||1),vipLabel:p.vipLabel||p.vipLevel||'',verifiedTag:Boolean(p.verifiedTag||p.kycStatus==='approved')};};
-      const chats=await Promise.all(chatSnap.docs.map(async d=>{const x=d.data();const other=(x.participants||[]).find((id:string)=>id!==user.uid);const last=await d.ref.collection('messages').orderBy('createdAt','desc').limit(1).get();const m=last.empty?null:last.docs[0].data();return {...person(other),lastMessage:m?.text||''};}));
-      const requests=[...incomingSnap.docs.map(d=>({x:d.data(),id:d.id,direction:'incoming'})),...outgoingSnap.docs.map(d=>({x:d.data(),id:d.id,direction:'outgoing'}))].map(v=>({...person(v.direction==='incoming'?v.x.fromUid:v.x.toUid),requestId:v.id,direction:v.direction,lastMessage:v.x.firstMessage||''}));
-      return json({chats,requests});
-    } catch(e){return error(e instanceof Error?e.message:'Could not load inbox.',500);}
+      const followingSet = new Set(myFollowingSnap.docs.map(d => String(d.data().followingUid || '')).filter(Boolean));
+      const followerSet = new Set(myFollowersSnap.docs.map(d => String(d.data().followerUid || '')).filter(Boolean));
+      const ids = new Set<string>();
+      chatSnap.docs.forEach(d => (d.data().participants || []).filter((id: string) => id !== user.uid).forEach((id: string) => ids.add(id)));
+      [...incomingSnap.docs, ...outgoingSnap.docs].forEach(d => { const x = d.data(); ids.add(x.fromUid === user.uid ? x.toUid : x.fromUid); });
+      const profiles = await Promise.all([...ids].map(uid => db.collection('ppUsers').doc(uid).get()));
+      const map = new Map(profiles.map(p => [p.id, p.data() || {}]));
+      const person = (uid: string) => {
+        const p: any = map.get(uid) || {};
+        const photoURL = p.photoStorage === 'firestore'
+          ? `/api/profile/media/${uid}/avatar${p.photoVersion ? `?v=${encodeURIComponent(String(p.photoVersion))}` : ''}`
+          : String(p.photoURL || '');
+        const isFollowing = followingSet.has(uid);
+        const followsMe = followerSet.has(uid);
+        const isFriend = isFollowing && followsMe;
+        return {
+          uid,
+          displayName: p.displayName || p.username || 'Pardais Member',
+          username: p.username || '',
+          photoURL,
+          publicId: p.publicId || p.uniqueId || '',
+          level: Number(p.level || p.userLevel || 1),
+          vipLabel: String(p.vipLabel || p.vipLevel || '').trim(),
+          verifiedTag: Boolean(p.verifiedTag || p.kycStatus === 'approved'),
+          isFollowing,
+          followsMe,
+          isFriend,
+          relationship: isFriend ? 'friends' : isFollowing ? 'following' : 'none',
+        };
+      };
+      const chats = await Promise.all(chatSnap.docs.map(async d => {
+        const x = d.data();
+        const other = (x.participants || []).find((id: string) => id !== user.uid);
+        const last = await d.ref.collection('messages').orderBy('createdAt', 'desc').limit(1).get();
+        const m = last.empty ? null : last.docs[0].data();
+        return { ...person(other), lastMessage: m?.text || '' };
+      }));
+      const requests = [
+        ...incomingSnap.docs.map(d => ({ x: d.data(), id: d.id, direction: 'incoming' as const })),
+        ...outgoingSnap.docs.map(d => ({ x: d.data(), id: d.id, direction: 'outgoing' as const })),
+      ].map(v => ({
+        ...person(v.direction === 'incoming' ? v.x.fromUid : v.x.toUid),
+        requestId: v.id,
+        direction: v.direction,
+        lastMessage: v.x.firstMessage || '',
+      }));
+      return json({ chats, requests });
+    } catch (e) { return error(e instanceof Error ? e.message : 'Could not load inbox.', 500); }
   }],
   'POST /api/chat/request': [async (ctx) => {
     try {
@@ -2786,8 +5750,18 @@ export const handler = router({
       const ref = db.collection('ppPartyRooms').doc(body.roomId);
       const snap = await ref.get();
       if (!snap.exists) return json({ left: true });
-      if (snap.data()?.ownerUid === user.uid) await ref.update({ status: 'ended', endedAt: new Date() });
-      else await ref.update({ members: (snap.data()?.members || []).filter((m: any) => m.uid !== user.uid) });
+      const room = snap.data() || {};
+      if (room.ownerUid === user.uid) {
+        await ref.update({ status: 'ended', endedAt: new Date(), music: null });
+      } else {
+        const leaveUpdates: Record<string, any> = {
+          members: (room.members || []).filter((m: any) => m.uid !== user.uid),
+        };
+        if (room.music?.controllerUid === user.uid) {
+          leaveUpdates.music = null;
+        }
+        await ref.update(leaveUpdates);
+      }
       return json({ left: true });
     } catch (e) { return error(e instanceof Error ? e.message : 'Could not leave party room.', 500); }
   }],
@@ -2878,44 +5852,99 @@ export const handler = router({
   'POST /api/wallet/convert': [async (ctx) => {
     try {
       const user = await verifiedUser(ctx);
-      const body = (ctx.body || {}) as { diamonds?: number };
-      const diamonds = Math.floor(Number(body.diamonds || 0));
-      if (!Number.isFinite(diamonds) || diamonds < 100) {
-        return error('Enter at least 100 Diamonds to convert to Gifting Coins.', 400);
+      const body = (ctx.body || {}) as { diamonds?: number; idempotencyKey?: string };
+      const rawDiamonds = Number(body.diamonds ?? 0);
+      if (!Number.isSafeInteger(rawDiamonds) || rawDiamonds < 100) {
+        return error('Enter a whole number of at least 100 Diamonds to exchange into Gifting Coins.', 400);
       }
+      const diamonds = rawDiamonds;
+      const idempotencyKey = sanitizeIdempotencyKey(body.idempotencyKey);
       const { db } = await services();
       await enforceUserAccess(db, user, ctx, 'wallet');
       const userRef = db.collection('ppUsers').doc(user.uid);
+      const idempRef = idempotencyKey ? db.collection('ppWalletIdempotency').doc(`convert_${user.uid}_${idempotencyKey}`) : null;
       const result = await db.runTransaction(async (tx) => {
+        if (idempRef) {
+          const prevIdemp = await tx.get(idempRef);
+          if (prevIdemp.exists) return prevIdemp.data()!.response;
+        }
         const snap = await tx.get(userRef);
         if (!snap.exists) throw new Error('Account profile not found.');
         const p = snap.data() || {};
-        const currentDiamonds = Math.max(0, Number(p.earningDiamonds ?? p.diamondsBalance ?? p.walletDiamonds ?? 0));
-        const currentCoins = Math.max(0, Number(p.coinBalance ?? p.coinsBalance ?? p.walletCoins ?? 0));
+        const currentDiamonds = Math.max(0, Math.floor(Number(p.earningDiamonds ?? p.diamondsBalance ?? p.walletDiamonds ?? 0)));
+        const currentCoins = Math.max(0, Math.floor(Number(p.coinBalance ?? p.coinsBalance ?? p.walletCoins ?? 0)));
         if (currentDiamonds < diamonds) {
-          throw new Error('Not enough Earning Diamonds to convert.');
+          throw new Error(`Not enough Earning Diamonds to exchange. Available: ${currentDiamonds.toLocaleString()} Diamonds.`);
         }
+        // Fixed 1 Diamond = 1 Coin exchange rate. Strictly NEVER counts as qualifying gift spend or increases user level.
         const coinsAdded = diamonds;
         const nextDiamonds = currentDiamonds - diamonds;
         const nextCoins = currentCoins + coinsAdded;
         const now = new Date();
+        const exchangeId = `ex_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
+
         tx.set(userRef, {
           earningDiamonds: nextDiamonds,
           coinBalance: nextCoins,
           updatedAt: now,
         }, { merge: true });
-        tx.set(db.collection('ppWalletTransactions').doc(), {
+
+        const earningTxRef = db.collection('ppWalletTransactions').doc();
+        tx.set(earningTxRef, {
+          transactionId: earningTxRef.id,
           uid: user.uid,
-          type: 'diamond_to_coin',
-          coinDelta: coinsAdded,
+          walletType: 'earning',
+          type: 'diamond_exchange_out',
+          amount: diamonds,
+          coinDelta: 0,
           diamondDelta: -diamonds,
-          note: `Converted ${diamonds.toLocaleString()} Diamonds to ${coinsAdded.toLocaleString()} Gifting Coins`,
+          previousBalance: currentDiamonds,
+          newBalance: nextDiamonds,
+          status: 'completed',
+          qualifyingSpend: false,
+          relatedId: exchangeId,
+          description: `Exchanged ${diamonds.toLocaleString()} Diamonds into ${coinsAdded.toLocaleString()} Gifting Coins (1:1)`,
+          note: `Exchanged ${diamonds.toLocaleString()} Diamonds → ${coinsAdded.toLocaleString()} Coins`,
           createdAt: now,
         });
-        return { converted: true, diamondsConverted: diamonds, coinsAdded, coinBalance: nextCoins, earningDiamonds: nextDiamonds };
+
+        const giftingTxRef = db.collection('ppWalletTransactions').doc();
+        tx.set(giftingTxRef, {
+          transactionId: giftingTxRef.id,
+          uid: user.uid,
+          walletType: 'gifting',
+          type: 'diamond_exchange_in',
+          amount: coinsAdded,
+          coinDelta: coinsAdded,
+          diamondDelta: 0,
+          previousBalance: currentCoins,
+          newBalance: nextCoins,
+          status: 'completed',
+          qualifyingSpend: false,
+          relatedId: exchangeId,
+          description: `Received +${coinsAdded.toLocaleString()} Gifting Coins from Diamond exchange (1:1)`,
+          note: `Received +${coinsAdded.toLocaleString()} Coins from Diamond exchange`,
+          createdAt: now,
+        });
+
+        const responsePayload = {
+          converted: true,
+          exchangeId,
+          diamondsConverted: diamonds,
+          coinsAdded,
+          previousDiamonds: currentDiamonds,
+          previousCoins: currentCoins,
+          coinBalance: nextCoins,
+          earningDiamonds: nextDiamonds,
+          qualifyingSpend: false,
+        };
+        if (idempRef) {
+          tx.set(idempRef, { uid: user.uid, createdAt: now, response: responsePayload });
+        }
+        return responsePayload;
       });
       return json(result);
-    } catch (e) { return error(e instanceof Error ? e.message : 'Could not convert Diamonds.', 400); }
+    } catch (e) { return error(e instanceof Error ? e.message : 'Could not exchange Diamonds.', 400); }
   }],
   'POST /api/wallet/withdraw': [async (ctx) => {
     try {
@@ -2926,77 +5955,217 @@ export const handler = router({
         accountTitle?: string;
         accountNumber?: string;
         bankName?: string;
+        idempotencyKey?: string;
       };
-      const diamonds = Math.floor(Number(body.diamonds || 0));
-      const method = String(body.method || '').trim();
+      const rawDiamonds = Number(body.diamonds ?? 0);
+      const methodRaw = String(body.method || '').trim();
       const accountTitle = String(body.accountTitle || '').trim().slice(0, 100);
       const accountNumber = String(body.accountNumber || '').trim().slice(0, 48);
       const bankName = String(body.bankName || '').trim().slice(0, 80);
+      const idempotencyKey = sanitizeIdempotencyKey(body.idempotencyKey);
       const allowedMethods = new Set(['Easypaisa', 'JazzCash', 'Bank Transfer', 'Bank Account']);
-      if (!Number.isFinite(diamonds) || diamonds < 10000) {
-        return error('Minimum withdrawal is 10,000 Diamonds (Rs. 1,000).', 400);
-      }
-      if (!allowedMethods.has(method)) {
+      if (!allowedMethods.has(methodRaw)) {
         return error('Choose Easypaisa, JazzCash, or Bank Transfer.', 400);
       }
+      const method = methodRaw === 'Bank Account' ? 'Bank Transfer' : methodRaw;
       if (!accountTitle || !accountNumber) {
         return error('Enter your account holder name and payout number / IBAN.', 400);
       }
-      if ((method === 'Bank Transfer' || method === 'Bank Account') && !bankName) {
+      if (method === 'Bank Transfer' && !bankName) {
         return error('Enter your Bank Name for bank transfer withdrawal.', 400);
       }
-      const pkrAmount = Math.floor(diamonds / 10);
+
       const { db } = await services();
       await enforceUserAccess(db, user, ctx, 'wallet');
+      const withdrawConfig = await getWithdrawConfig(db);
+      if (!withdrawConfig.withdrawEnabled) {
+        return error('Withdrawals are temporarily disabled by Super Admin.', 400);
+      }
+      if (!Number.isSafeInteger(rawDiamonds) || rawDiamonds < withdrawConfig.minWithdrawDiamonds) {
+        const minPkr = calculateWithdrawalPkr(withdrawConfig.minWithdrawDiamonds, withdrawConfig.withdrawDiamondsPerPkr);
+        return error(
+          `Minimum withdrawal is ${withdrawConfig.minWithdrawDiamonds.toLocaleString()} Diamonds (Rs. ${minPkr.toLocaleString()} at ${withdrawConfig.withdrawRateLabel}).`,
+          400
+        );
+      }
+      const diamonds = rawDiamonds;
+      const pkrAmount = calculateWithdrawalPkr(diamonds, withdrawConfig.withdrawDiamondsPerPkr);
+      if (pkrAmount <= 0) {
+        return error('Withdrawal amount is too small for the configured payout rate.', 400);
+      }
+
       const userRef = db.collection('ppUsers').doc(user.uid);
+      const idempRef = idempotencyKey ? db.collection('ppWalletIdempotency').doc(`withdraw_${user.uid}_${idempotencyKey}`) : null;
       const result = await db.runTransaction(async (tx) => {
+        if (idempRef) {
+          const prevIdemp = await tx.get(idempRef);
+          if (prevIdemp.exists) return prevIdemp.data()!.response;
+        }
         const snap = await tx.get(userRef);
         if (!snap.exists) throw new Error('Account profile not found.');
         const p = snap.data() || {};
-        const currentDiamonds = Math.max(0, Number(p.earningDiamonds ?? p.diamondsBalance ?? p.walletDiamonds ?? 0));
+        const currentDiamonds = Math.max(0, Math.floor(Number(p.earningDiamonds ?? p.diamondsBalance ?? p.walletDiamonds ?? 0)));
         if (currentDiamonds < diamonds) {
-          throw new Error('Insufficient Earning Diamonds for this withdrawal.');
+          throw new Error(`Insufficient Earning Diamonds for this withdrawal. Available: ${currentDiamonds.toLocaleString()} Diamonds.`);
         }
         const nextDiamonds = currentDiamonds - diamonds;
         const now = new Date();
         const reqRef = db.collection('ppWithdrawRequests').doc();
+        const publicId = String(p.publicId || p.uniqueId || user.uid.slice(0, 8).toUpperCase());
+        const username = String(p.username || '');
+        const displayName = String(p.displayName || user.name || 'Member');
+        const email = String(user.email || p.email || '');
+
         tx.set(userRef, { earningDiamonds: nextDiamonds, updatedAt: now }, { merge: true });
         tx.set(reqRef, {
           uid: user.uid,
-          displayName: String(p.displayName || user.name || 'Member'),
-          email: String(user.email || p.email || ''),
+          publicId,
+          username,
+          displayName,
+          email,
           diamonds,
           pkrAmount,
-          method: method === 'Bank Account' ? 'Bank Transfer' : method,
+          withdrawDiamondsPerPkr: withdrawConfig.withdrawDiamondsPerPkr,
+          method,
           accountTitle,
           accountNumber,
           bankName,
           kycStatus: String(p.kycStatus || (p.verifiedTag ? 'approved' : 'none')),
           status: 'pending',
+          refunded: false,
+          reason: '',
+          paymentReference: '',
+          statusHistory: [
+            {
+              status: 'pending',
+              previousStatus: null,
+              actorUid: user.uid,
+              actorEmail: email,
+              at: now,
+              note: `Submitted withdrawal request (${diamonds.toLocaleString()} Diamonds = Rs. ${pkrAmount.toLocaleString()}) via ${method}`,
+            },
+          ],
           createdAt: now,
           updatedAt: now,
         });
-        tx.set(db.collection('ppWalletTransactions').doc(), {
+
+        const txRef = db.collection('ppWalletTransactions').doc();
+        tx.set(txRef, {
+          transactionId: txRef.id,
           uid: user.uid,
-          type: 'withdraw_request',
+          walletType: 'earning',
+          type: 'withdraw_reserve',
+          amount: diamonds,
           coinDelta: 0,
           diamondDelta: -diamonds,
+          previousBalance: currentDiamonds,
+          newBalance: nextDiamonds,
           pkrAmount,
           method,
+          relatedId: reqRef.id,
+          status: 'pending',
+          description: `Withdrawal requested: ${diamonds.toLocaleString()} Diamonds (Rs. ${pkrAmount.toLocaleString()}) via ${method}`,
           note: `Withdrawal request: Rs. ${pkrAmount.toLocaleString()} via ${method}`,
           createdAt: now,
         });
-        return {
+
+        const responsePayload = {
           submitted: true,
           requestId: reqRef.id,
           diamonds,
           pkrAmount,
+          withdrawDiamondsPerPkr: withdrawConfig.withdrawDiamondsPerPkr,
           earningDiamonds: nextDiamonds,
+          previousDiamonds: currentDiamonds,
           status: 'pending',
         };
+        if (idempRef) {
+          tx.set(idempRef, { uid: user.uid, createdAt: now, response: responsePayload });
+        }
+        return responsePayload;
       });
       return json(result);
     } catch (e) { return error(e instanceof Error ? e.message : 'Could not submit withdrawal request.', 400); }
+  }],
+  'POST /api/wallet/withdraw/cancel': [async (ctx) => {
+    try {
+      const user = await verifiedUser(ctx);
+      const body = (ctx.body || {}) as { requestId?: string };
+      const requestId = String(body.requestId || '').trim();
+      if (!requestId) return error('Withdrawal request ID is required.', 400);
+      const { db } = await services();
+      await enforceUserAccess(db, user, ctx, 'wallet');
+      const reqRef = db.collection('ppWithdrawRequests').doc(requestId);
+      const userRef = db.collection('ppUsers').doc(user.uid);
+      const result = await db.runTransaction(async (tx) => {
+        const [reqSnap, userSnap] = await Promise.all([tx.get(reqRef), tx.get(userRef)]);
+        if (!reqSnap.exists) throw new Error('Withdrawal request not found.');
+        const r = reqSnap.data() || {};
+        if (String(r.uid || '') !== user.uid) throw new Error('You can only cancel your own withdrawal request.');
+        if (String(r.status || '') !== 'pending') {
+          throw new Error(`Only pending requests can be cancelled (current status: ${String(r.status || 'unknown')}).`);
+        }
+        const transition = validateWithdrawTransition(r.status, 'cancelled');
+        const diamonds = Math.max(0, Math.floor(Number(r.diamonds || 0)));
+        const now = new Date();
+        const curDiamonds = userSnap.exists ? Math.max(0, Math.floor(Number(userSnap.data()?.earningDiamonds ?? 0))) : 0;
+        let nextDiamonds = curDiamonds;
+        const alreadyRefunded = Boolean(r.refunded);
+
+        if (transition.shouldRefund && !alreadyRefunded && diamonds > 0) {
+          nextDiamonds = curDiamonds + diamonds;
+          tx.set(userRef, { earningDiamonds: nextDiamonds, updatedAt: now }, { merge: true });
+          const txRef = db.collection('ppWalletTransactions').doc();
+          tx.set(txRef, {
+            transactionId: txRef.id,
+            uid: user.uid,
+            walletType: 'earning',
+            type: 'withdraw_reversal',
+            amount: diamonds,
+            coinDelta: 0,
+            diamondDelta: diamonds,
+            previousBalance: curDiamonds,
+            newBalance: nextDiamonds,
+            relatedId: requestId,
+            status: 'completed',
+            description: `Withdrawal cancelled by user — restored +${diamonds.toLocaleString()} Diamonds`,
+            note: `Withdrawal cancelled — restored +${diamonds.toLocaleString()} Diamonds`,
+            createdAt: now,
+          });
+        }
+
+        const history = Array.isArray(r.statusHistory) ? [...r.statusHistory] : [];
+        history.push({
+          status: 'cancelled',
+          previousStatus: transition.prevStatus,
+          actorUid: user.uid,
+          actorEmail: String(user.email || ''),
+          at: now,
+          note: 'Cancelled by user before review',
+        });
+
+        tx.set(reqRef, {
+          status: 'cancelled',
+          refunded: true,
+          reason: 'Cancelled by user',
+          statusHistory: history,
+          updatedAt: now,
+        }, { merge: true });
+
+        tx.set(db.collection('ppUserNotifications').doc(), {
+          uid: user.uid,
+          type: 'withdrawal_cancelled',
+          title: 'Withdrawal Cancelled',
+          message: `Your withdrawal request for ${diamonds.toLocaleString()} Diamonds was cancelled and restored to your Earning Wallet.`,
+          relatedId: requestId,
+          read: false,
+          createdAt: now,
+        });
+
+        return { cancelled: true, requestId, status: 'cancelled', refundedDiamonds: alreadyRefunded ? 0 : diamonds, earningDiamonds: nextDiamonds };
+      });
+      return json(result);
+    } catch (e) { return error(e instanceof Error ? e.message : 'Could not cancel withdrawal request.', 400); }
   }],
   'POST /api/kyc/status': [async (ctx) => {
     try {
@@ -3416,6 +6585,6 @@ export const handler = router({
   ...createSuperAdminRoutes({
     verifiedUser,
     services,
-    databaseId: DATABASE_ID,
+    databaseId: resolveDatabaseId(adminProjectId),
   }),
 });

@@ -38,8 +38,18 @@
         },
         "photoKey": {
           "type": "string",
-          "description": "Optional object storage key for avatar image.",
+          "description": "Optional legacy object storage key for avatar image.",
           "maxLength": 512
+        },
+        "photoVersion": {
+          "type": "string",
+          "description": "Version token for the current Firestore-persisted profile avatar.",
+          "maxLength": 64
+        },
+        "photoStorage": {
+          "type": "string",
+          "description": "Storage provider for the profile avatar (e.g. firestore).",
+          "maxLength": 32
         },
         "coverURL": {
           "type": "string",
@@ -48,8 +58,18 @@
         },
         "coverKey": {
           "type": "string",
-          "description": "Optional object storage key for cover image.",
+          "description": "Optional legacy object storage key for cover image.",
           "maxLength": 512
+        },
+        "coverVersion": {
+          "type": "string",
+          "description": "Version token for the current Firestore-persisted profile cover.",
+          "maxLength": 64
+        },
+        "coverStorage": {
+          "type": "string",
+          "description": "Storage provider for the profile cover (e.g. firestore).",
+          "maxLength": 32
         },
         "bio": {
           "type": "string",
@@ -158,7 +178,8 @@
         "method": { "type": "string", "enum": ["Easypaisa", "JazzCash", "Bank Transfer"] },
         "accountTitle": { "type": "string" },
         "accountNumber": { "type": "string" },
-        "status": { "type": "string", "enum": ["pending", "approved", "paid", "rejected"] },
+        "status": { "type": "string", "enum": ["pending", "under_review", "approved", "processing", "paid", "rejected", "cancelled"] },
+        "refunded": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "diamonds", "pkrAmount", "method", "status", "createdAt"]
@@ -318,12 +339,275 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["adminEmail", "action", "createdAt"]
+    },
+    "AdCampaign": {
+      "title": "AdCampaign",
+      "description": "Persistent Super Admin managed advertising campaign with preserved impressions and clicks.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "title": { "type": "string" },
+        "subtitle": { "type": "string" },
+        "mediaUrl": { "type": "string" },
+        "targetUrl": { "type": "string" },
+        "placement": { "type": "string" },
+        "priority": { "type": "number" },
+        "active": { "type": "boolean" },
+        "impressions": { "type": "number" },
+        "clicks": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "title", "placement", "active", "createdAt"]
+    },
+    "LevelHistoryEvent": {
+      "title": "LevelHistoryEvent",
+      "description": "Server-authoritative level-up history record created when qualifying gift spending unlocks a higher level.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "uid": { "type": "string" },
+        "displayName": { "type": "string" },
+        "previousLevel": { "type": "number" },
+        "newLevel": { "type": "number" },
+        "totalQualifyingCoinsSpent": { "type": "number" },
+        "roomType": { "type": "string", "enum": ["party", "live"] },
+        "roomId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "uid", "previousLevel", "newLevel", "createdAt"]
+    },
+    "WalletIdempotency": {
+      "title": "WalletIdempotency",
+      "description": "Server-authoritative idempotency guard preventing duplicate coin adjustments or double gift charges.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["createdAt"]
+    },
+    "LiveStream": {
+      "title": "LiveStream",
+      "description": "Server-authoritative live video broadcast session and subcollections.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string" },
+        "title": { "type": "string" },
+        "status": { "type": "string", "enum": ["live", "ended"] },
+        "viewers": { "type": "number" },
+        "startedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "title", "status", "startedAt"]
+    },
+    "AppGiftLedger": {
+      "title": "AppGiftLedger",
+      "description": "Server-authoritative gift transaction ledger recording exact integer 60% recipient Diamonds and 40% platform commission.",
+      "type": "object",
+      "properties": {
+        "transactionId": { "type": "string" },
+        "roomType": { "type": "string", "enum": ["party", "live"] },
+        "senderUid": { "type": "string" },
+        "recipientCount": { "type": "number" },
+        "comboQuantity": { "type": "number" },
+        "totalCoins": { "type": "number" },
+        "recipientDiamonds": { "type": "number" },
+        "platformCommission": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["transactionId", "senderUid", "totalCoins", "recipientDiamonds", "platformCommission", "createdAt"]
+    },
+    "UserNotification": {
+      "title": "UserNotification",
+      "description": "Server-authoritative wallet and withdrawal status notification for a user.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "type": { "type": "string" },
+        "title": { "type": "string" },
+        "message": { "type": "string" },
+        "relatedId": { "type": "string" },
+        "read": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "type", "title", "message", "createdAt"]
+    },
+    "LiveCohostInvite": {
+      "title": "LiveCohostInvite",
+      "description": "Server-authoritative 1 vs 1 co-host invitation between two active solo live hosts.",
+      "type": "object",
+      "properties": {
+        "fromLiveId": { "type": "string" },
+        "fromUid": { "type": "string" },
+        "toLiveId": { "type": "string" },
+        "toUid": { "type": "string" },
+        "status": { "type": "string", "enum": ["pending", "accepted", "declined", "cancelled"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["fromLiveId", "fromUid", "toLiveId", "toUid", "status", "createdAt"]
+    },
+    "LivePkSession": {
+      "title": "LivePkSession",
+      "description": "Server-authoritative 1 vs 1 Co-Host and 5-Minute PK Match session state, real gift scores, and top gifters.",
+      "type": "object",
+      "properties": {
+        "channel": { "type": "string" },
+        "status": { "type": "string", "enum": ["cohost", "pk_pending", "pk_active", "pk_ended", "ended"] },
+        "leftLiveId": { "type": "string" },
+        "leftUid": { "type": "string" },
+        "rightLiveId": { "type": "string" },
+        "rightUid": { "type": "string" },
+        "leftScore": { "type": "number" },
+        "rightScore": { "type": "number" },
+        "pkDurationSec": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["channel", "status", "leftLiveId", "leftUid", "rightLiveId", "rightUid", "createdAt"]
+    },
+    "PkMatch": {
+      "title": "PkMatch",
+      "description": "Permanent server-authoritative 1 vs 1 PK match record with separated base gift Coins, Double Tap events, floating hearts, 3X bonus score, boosters, and result.",
+      "type": "object",
+      "properties": {
+        "matchId": { "type": "string" },
+        "sessionId": { "type": "string" },
+        "status": { "type": "string", "enum": ["pk_active", "pk_ended", "cancelled"] },
+        "leftUid": { "type": "string" },
+        "rightUid": { "type": "string" },
+        "leftScore": { "type": "number" },
+        "rightScore": { "type": "number" },
+        "leftGiftCoins": { "type": "number" },
+        "rightGiftCoins": { "type": "number" },
+        "leftDoubleTapEvents": { "type": "number" },
+        "rightDoubleTapEvents": { "type": "number" },
+        "leftDoubleTapScore": { "type": "number" },
+        "rightDoubleTapScore": { "type": "number" },
+        "leftFloatingHearts": { "type": "number" },
+        "rightFloatingHearts": { "type": "number" },
+        "leftBonus3xScore": { "type": "number" },
+        "rightBonus3xScore": { "type": "number" },
+        "winnerSide": { "type": "string" },
+        "hostWinBoosterAwarded": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["matchId", "sessionId", "status", "leftUid", "rightUid", "createdAt"]
+    },
+    "PkBoosterInventory": {
+      "title": "PkBoosterInventory",
+      "description": "Persistent user inventory separating Host Win Boosters and Gifter Milestone Boosters with activation history.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "hostWinBoosters": { "type": "number" },
+        "gifterMilestoneBoosters": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "hostWinBoosters", "gifterMilestoneBoosters"]
+    },
+    "PkBoosterEvent": {
+      "title": "PkBoosterEvent",
+      "description": "Immutable audit record of every PK booster earned or activated.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "boosterType": { "type": "string", "enum": ["host_win", "gifter_milestone"] },
+        "action": { "type": "string", "enum": ["earned", "activated"] },
+        "matchId": { "type": "string" },
+        "sessionId": { "type": "string" },
+        "targetSide": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "boosterType", "action", "createdAt"]
+    },
+    "PkStats": {
+      "title": "PkStats",
+      "description": "Permanent per-host PK winning streak and lifetime W/L/D statistics.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "currentStreak": { "type": "number" },
+        "highestStreak": { "type": "number" },
+        "totalWins": { "type": "number" },
+        "totalLosses": { "type": "number" },
+        "totalDraws": { "type": "number" },
+        "totalMatches": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "currentStreak", "highestStreak"]
+    },
+    "PkMatchHistory": {
+      "title": "PkMatchHistory",
+      "description": "Per-host permanent PK match history entry for profile and Super Admin inspection.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "matchId": { "type": "string" },
+        "opponentUid": { "type": "string" },
+        "opponentName": { "type": "string" },
+        "outcome": { "type": "string", "enum": ["win", "loss", "draw", "cancelled"] },
+        "myScore": { "type": "number" },
+        "opponentScore": { "type": "number" },
+        "hostWinBoosterAwarded": { "type": "boolean" },
+        "streakAfter": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "matchId", "outcome", "createdAt"]
+    },
+    "UserMedia": {
+      "title": "UserMedia",
+      "description": "Permanent Firestore-stored compressed profile avatar and cover image data (non-PII), owned strictly by uid.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["avatar", "cover"],
+          "description": "Whether this media document stores the profile avatar or cover banner."
+        },
+        "contentType": {
+          "type": "string",
+          "enum": ["image/jpeg", "image/png", "image/webp"],
+          "description": "MIME type of the compressed image."
+        },
+        "dataUrl": {
+          "type": "string",
+          "description": "Compressed image data URL stored directly in Firestore.",
+          "minLength": 32,
+          "maxLength": 750000
+        },
+        "version": {
+          "type": "string",
+          "description": "Monotonic cache-busting version identifier updated only when the user changes the photo.",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "byteLength": {
+          "type": "number",
+          "description": "Decoded image size in bytes."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the last user-initiated photo change."
+        }
+      },
+      "required": ["uid", "kind", "contentType", "dataUrl", "version", "updatedAt"]
     }
   },
   "firestore": {
     "/ppUsers/{userId}": {
       "schema": { "$ref": "#/entities/UserProfile" },
       "description": "Owner-isolated Pardais Party member profile document containing PII."
+    },
+    "/ppUserMedia/{mediaId}": {
+      "schema": { "$ref": "#/entities/UserMedia" },
+      "description": "Permanent Firestore-stored profile avatar ({uid}_avatar) and cover banner ({uid}_cover) images."
     },
     "/hostModerators/{hostId}/members/{moderatorId}": {
       "schema": { "$ref": "#/entities/HostModerator" },
@@ -335,7 +619,23 @@
     },
     "/ppPartyRooms/{roomId}": {
       "schema": { "$ref": "#/entities/PartyRoom" },
-      "description": "Server-authoritative live Party Room documents and subcollections (comments, joinEvents, gifts, moderationLogs)."
+      "description": "Server-authoritative live Party Room documents and subcollections (comments, joinEvents, gifts, roomEvents, moderationLogs)."
+    },
+    "/ppLiveStreams/{liveId}": {
+      "schema": { "$ref": "#/entities/LiveStream" },
+      "description": "Server-authoritative live video broadcast documents and subcollections (comments, joinEvents, gifts, roomEvents)."
+    },
+    "/ppAds/{adId}": {
+      "schema": { "$ref": "#/entities/AdCampaign" },
+      "description": "Server-authoritative persistent advertising campaigns and metrics."
+    },
+    "/ppLevelHistory/{eventId}": {
+      "schema": { "$ref": "#/entities/LevelHistoryEvent" },
+      "description": "Server-authoritative global level-up progression log."
+    },
+    "/ppWalletIdempotency/{key}": {
+      "schema": { "$ref": "#/entities/WalletIdempotency" },
+      "description": "Server-authoritative idempotency tokens for atomic coin adjustments and gifts."
     },
     "/ppDailyCheckins/{userId}": {
       "schema": { "$ref": "#/entities/DailyCheckin" },
@@ -371,7 +671,7 @@
     },
     "/ppAdminConfig/{configKey}": {
       "schema": { "$ref": "#/entities/AdminConfig" },
-      "description": "Server-authoritative global app settings, public API config, and about info."
+      "description": "Server-authoritative global app settings, public API config, 100-level progression config, and about info."
     },
     "/ppStoreCatalog/{itemId}": {
       "schema": { "$ref": "#/entities/StoreCatalogItem" },
@@ -388,6 +688,42 @@
     "/ppAdminAuditLogs/{logId}": {
       "schema": { "$ref": "#/entities/AdminAuditLog" },
       "description": "Server-authoritative Super Admin audit log."
+    },
+    "/ppAppGiftLedger/{ledgerId}": {
+      "schema": { "$ref": "#/entities/AppGiftLedger" },
+      "description": "Server-authoritative gift revenue split ledger (60% recipient Diamonds / 40% platform commission)."
+    },
+    "/ppUserNotifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/UserNotification" },
+      "description": "Server-authoritative wallet and withdrawal status notifications."
+    },
+    "/ppLiveCohostInvites/{inviteId}": {
+      "schema": { "$ref": "#/entities/LiveCohostInvite" },
+      "description": "Server-authoritative 1 vs 1 live co-host invitations between solo hosts."
+    },
+    "/ppLivePkSessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/LivePkSession" },
+      "description": "Server-authoritative 1 vs 1 live co-host and 5-minute PK match sessions."
+    },
+    "/ppPkMatches/{matchId}": {
+      "schema": { "$ref": "#/entities/PkMatch" },
+      "description": "Server-authoritative permanent PK battle matches and scoreEvents subcollection."
+    },
+    "/ppPkBoosterInventory/{userId}": {
+      "schema": { "$ref": "#/entities/PkBoosterInventory" },
+      "description": "Server-authoritative persistent Host Win and Gifter Milestone booster inventories."
+    },
+    "/ppPkBoosterEvents/{eventId}": {
+      "schema": { "$ref": "#/entities/PkBoosterEvent" },
+      "description": "Server-authoritative PK booster earned and activation audit trail."
+    },
+    "/ppPkStats/{userId}": {
+      "schema": { "$ref": "#/entities/PkStats" },
+      "description": "Server-authoritative host PK winning streak and W/L/D statistics."
+    },
+    "/ppPkMatchHistory/{recordId}": {
+      "schema": { "$ref": "#/entities/PkMatchHistory" },
+      "description": "Server-authoritative per-host PK match history records."
     }
   }
 }

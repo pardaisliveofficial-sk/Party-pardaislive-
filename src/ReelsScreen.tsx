@@ -93,10 +93,12 @@ export default function ReelsScreen({
   notify,
   onBack,
   onVisitProfile,
+  onOpenGlobalSearch,
 }: {
   notify: (message: string) => void;
   onBack: () => void;
   onVisitProfile?: (profile: any) => void;
+  onOpenGlobalSearch?: () => void;
 }) {
   const [reels, setReels] = useState<Reel[]>([]);
   const [loadingFeed, setLoadingFeed] = useState(true);
@@ -777,9 +779,9 @@ export default function ReelsScreen({
                 <button
                   type="button"
                   className="tt-top-icon-btn"
-                  onClick={() => setSearchOpen(true)}
-                  aria-label="Search reels"
-                  title="Search"
+                  onClick={() => (onOpenGlobalSearch ? onOpenGlobalSearch() : setSearchOpen(true))}
+                  aria-label="Global Search"
+                  title="Search members"
                 >
                   <Search size={21} strokeWidth={2.2} />
                 </button>
@@ -1514,7 +1516,7 @@ export default function ReelsScreen({
 
       {/* Upload / Create Reel Sheet */}
       {uploadOpen && (
-        <div className="tt-sheet-backdrop" onClick={closeUpload}>
+        <div className="tt-sheet-backdrop tt-upload-backdrop" onClick={closeUpload}>
           <section
             className="tt-sheet tt-upload-sheet"
             onClick={(e) => e.stopPropagation()}
@@ -1604,7 +1606,9 @@ export default function ReelsScreen({
                   Private
                 </button>
               </div>
+            </div>
 
+            <div className="tt-upload-footer">
               {statusText && <p className="tt-upload-status">{statusText}</p>}
               {uploadState === 'uploading' && (
                 <div className="tt-upload-bar">
