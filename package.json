@@ -1,7 +1,7 @@
 {
   "name": "vite-react-app",
   "private": true,
-  "version": "1.0.6",
+  "version": "0.0.1",
   "type": "module",
   "engines": {
     "node": ">=20.0.0"
@@ -11,11 +11,7 @@
     "build": "vite build",
     "preview": "vite preview",
     "start": "node server.ts",
-    "lint": "tsc --noEmit",
-    "cap:sync": "npm run build && cap sync android",
-    "cap:android": "cap add android",
-    "cap:open": "cap open android",
-    "android:prepare": "node scripts/prepare-android.mjs"
+    "lint": "tsc --noEmit"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.900.0",
@@ -29,11 +25,7 @@
     "lucide-react": "^0.469.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
-    "tsx": "^4.23.15",
-    "@capacitor/core": "^7.4.3",
-    "@capacitor/app": "^7.0.2",
-    "@capacitor/status-bar": "^7.0.2",
-    "@capacitor/splash-screen": "^7.0.2"
+    "tsx": "^4.23.15"
   },
   "devDependencies": {
     "@firebase/eslint-plugin-security-rules": "^0.0.2",
@@ -46,8 +38,6 @@
     "tailwindcss": "^3.4.0",
     "typescript": "^5.7.0",
     "vite": "^8.0.0",
-    "vite-plugin-pwa": "^2.0.0",
-    "@capacitor/cli": "^7.4.3",
-    "@capacitor/android": "^7.4.3"
+    "vite-plugin-pwa": "^2.0.0"
   }
 }
