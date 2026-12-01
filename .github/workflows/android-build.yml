@@ -26,14 +26,14 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-          cache: 'npm'
+          # No npm cache: this repository currently has bun.lock, not package-lock.json.
 
       - name: Validate required source files
         run: |
           set -euo pipefail
           for file in package.json index.html src/main.tsx src/App.tsx vite.config.ts capacitor.config.ts; do
             if [ ! -s "$file" ]; then
-              echo "::error file=$file::Required source file is missing or empty. Restore the complete application source before building."
+              echo "::error file=$file::Required source file is missing or empty. Restore the original complete source before building Android."
               exit 1
             fi
           done
@@ -53,8 +53,8 @@ jobs:
       - name: Sync Capacitor Android project
         run: npx cap sync android
 
-      - name: Set Android release version
-        run: node scripts/set-android-version.mjs
+      - name: Apply Android version and permissions
+        run: node scripts/prepare-android.mjs
 
       - name: Setup Java JDK 21
         uses: actions/setup-java@v4
@@ -113,16 +113,11 @@ jobs:
 
       - name: Build signed Release APK and AAB
         if: steps.signing.outputs.available == 'true'
-        env:
-          RELEASE_STORE_FILE: ${{ env.RELEASE_STORE_FILE }}
-          RELEASE_STORE_PASSWORD: ${{ env.RELEASE_STORE_PASSWORD }}
-          RELEASE_KEY_ALIAS: ${{ env.RELEASE_KEY_ALIAS }}
-          RELEASE_KEY_PASSWORD: ${{ env.RELEASE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
           cd android
           ./gradlew assembleRelease bundleRelease \
-            -Pandroid.injected.signing.store.file="$RELEASE_STORE_FILE" \
+            -Pandroid.injected.signing.store.file="$GITHUB_WORKSPACE/android/app/release-custom.keystore" \
             -Pandroid.injected.signing.store.password="$RELEASE_STORE_PASSWORD" \
             -Pandroid.injected.signing.key.alias="$RELEASE_KEY_ALIAS" \
             -Pandroid.injected.signing.key.password="$RELEASE_KEY_PASSWORD"

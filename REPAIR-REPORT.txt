@@ -1,0 +1,37 @@
+Pardais Party repository repair report
+App release target: 1.0.6 (versionCode 8)
+Package ID: com.pardaisparty.app
+Frontend: https://pardaisparty.soulverseapps.com
+
+Files changed:
+1. package.json
+   - version set to 1.0.6
+   - start script uses tsx server.ts (Node does not reliably execute this TS server via node server.ts)
+   - tsx added
+   - Capacitor 7.4.3 core/CLI/android and required plugins added
+   - Node engine raised to >=22.12.0
+2. server.ts
+   - Express HTTP server added
+   - mounts backend/index.ts handler through backend/httpRouter.ts
+   - listens on Railway PORT / 0.0.0.0
+   - CORS allows Pardais Party frontend and optional CORS_ORIGINS
+   - health endpoint /api/_healthcheck is provided by backend route
+3. railway.json
+   - valid JSON retained
+   - healthcheckPath /api/_healthcheck added
+   - npm run start retained
+4. vite.config.ts
+   - Vite React config added
+5. .github/workflows/android-build.yml
+   - removed npm cache setting because no package-lock.json is present (the previous workflow failed at setup-node)
+   - Node 22, Java 21, Capacitor sync, Android version/permissions, debug APK and optional signed release APK/AAB
+   - uses existing scripts/prepare-android.mjs
+
+IMPORTANT SOURCE LIMITATION:
+The uploaded repository itself contains 60 zero-byte files. Most importantly:
+- src/App.tsx is empty, but src/main.tsx imports it as the default App component.
+- server.ts was empty (now restored).
+- vite.config.ts was empty (now restored).
+- several UI components, hooks, CSS files, images, gift media, icons and security_spec.md are also zero bytes.
+The original App.tsx and other missing content cannot be reconstructed from this ZIP without guessing. Therefore the Railway server startup path has been implemented, but neither the frontend production build nor Android APK/AAB build has been executed/verified. The Android workflow intentionally checks src/App.tsx and stops clearly until the original non-empty app source is restored.
+No credentials or signing keystore were added. Signed APK/AAB require GitHub Actions signing secrets.
