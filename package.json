@@ -11,9 +11,7 @@
     "build": "vite build",
     "preview": "vite preview",
     "start": "tsx server.ts",
-    "lint": "tsc --noEmit",
-    "android:assets": "capacitor-assets generate --android --iconBackgroundColor \"#09090d\" --iconBackgroundColorDark \"#09090d\" --splashBackgroundColor \"#09090d\" --splashBackgroundColorDark \"#09090d\"",
-    "android:prepare": "node scripts/prepare-android.mjs"
+    "lint": "tsc --noEmit"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.900.0",
@@ -47,7 +45,6 @@
     "vite": "^8.0.0",
     "vite-plugin-pwa": "^2.0.0",
     "@capacitor/cli": "^7.4.3",
-    "@capacitor/android": "^7.4.3",
-    "@capacitor/assets": "^3.0.5"
+    "@capacitor/android": "^7.4.3"
   }
 }

@@ -3,11 +3,11 @@ import { Capacitor } from '@capacitor/core';
 import { FirebaseAuthentication } from '@capacitor-firebase/authentication';
 import {
   GoogleAuthProvider,
+  signInWithCredential,
   getAuth,
   setPersistence,
   browserLocalPersistence,
   signInWithPopup,
-  signInWithCredential,
   type User,
 } from 'firebase/auth';
 import {
@@ -93,22 +93,27 @@ const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
 export async function signInWithGoogle() {
-  // Android/iOS must use the native Google account flow. Firebase popup/redirect
-  // inside a Capacitor WebView can lose OAuth session state (missing initial state).
+  await setPersistence(auth, browserLocalPersistence);
+
+  // Android/iOS: use the native Google account picker instead of WebView
+  // redirect/popup, then exchange the returned Google tokens with the
+  // Firebase JavaScript SDK used by the app's Firestore/profile code.
   if (Capacitor.isNativePlatform()) {
     const nativeResult = await FirebaseAuthentication.signInWithGoogle({
       skipNativeAuth: true,
-      useCredentialManager: true,
     });
     const idToken = nativeResult.credential?.idToken;
+    const accessToken = nativeResult.credential?.accessToken;
+
     if (!idToken) {
-      throw new Error('Google did not return an ID token. Check Android SHA-1/SHA-256 and the Firebase Android app configuration.');
+      throw new Error('Google sign-in did not return an ID token. Check Firebase Android OAuth fingerprints and Google provider settings.');
     }
-    const firebaseCredential = GoogleAuthProvider.credential(idToken);
-    return signInWithCredential(auth, firebaseCredential);
+
+    const credential = GoogleAuthProvider.credential(idToken, accessToken ?? undefined);
+    return signInWithCredential(auth, credential);
   }
 
-  await setPersistence(auth, browserLocalPersistence);
+  // Browser: retain the existing web popup flow.
   return signInWithPopup(auth, googleProvider);
 }
 

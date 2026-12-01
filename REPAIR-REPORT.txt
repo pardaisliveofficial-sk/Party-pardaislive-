@@ -1,5 +1,5 @@
 Pardais Party complete source package
-Release target: 1.0.7
+Release target: 1.0.6
 Android versionCode: 8
 Package ID: com.pardaisparty.app
 Frontend URL: https://pardaisparty.soulverseapps.com
@@ -12,7 +12,7 @@ Source basis:
 
 Integration changes:
 1. package.json
-   - version changed to 1.0.7
+   - version changed to 1.0.6
    - start script set to tsx server.ts
    - Capacitor 7.4.3 runtime/Android/CLI dependencies and app/statusbar/splash plugins added
    - Node engine set to >=22.12.0
@@ -33,7 +33,7 @@ Integration changes:
    - /health healthcheck
 7. bun.lock removed because package dependencies were updated for Capacitor and the repository build is standardized on npm; retaining the old Bun lock would leave its dependency graph stale.
 8. scripts/prepare-android.mjs added
-   - sets Android versionName 1.0.7 and versionCode 9
+   - sets Android versionName 1.0.6 and versionCode 8
    - adds internet/camera/microphone/audio/Bluetooth Connect manifest permissions
 9. .github/workflows/android-build.yml added
    - Node 22; no npm cache because no package-lock.json exists
