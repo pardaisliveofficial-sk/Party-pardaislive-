@@ -7,7 +7,7 @@
 - Next release version: `1.0.7`
 - Android versionCode: `8`
 
-The supplied Play Console screenshot showed version 1.0.6 / versionCode 7 being rejected because target API 35 is below the required API 36. This source is prepared for version 1.0.7 / versionCode 8 and target API 36.
+The installed Play Store version shown in the supplied screenshot is 1.0.5. This source is prepared for the next version name 1.0.6 and versionCode 8.
 
 ## Android project generation
 Requires Node.js 20+, Java 21, Android Studio and Android SDK. From this project directory:
@@ -29,7 +29,7 @@ npx cap sync android
 npm run android:prepare
 ```
 
-The `android:prepare` script sets `versionName "1.0.7"`, `versionCode 8`, `minSdkVersion 24`, `compileSdkVersion 36`, and `targetSdkVersion 36`, and ensures the Internet, Camera, Microphone and audio-settings permissions exist in the Android manifest.
+The `android:prepare` script sets `versionName "1.0.7"`, `versionCode 8`, and ensures the Internet, Camera, Microphone and audio-settings permissions exist in the Android manifest.
 
 ## Build
 In Android Studio, use Build > Build Bundle(s) / APK(s) > Build APK(s) for a test APK. For Google Play, use Build > Generate Signed Bundle / APK > Android App Bundle (AAB), and sign with the same upload/release key used for the existing Play Store app.

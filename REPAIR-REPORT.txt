@@ -1,26 +1,33 @@
-Pardais Party source update report
-Release target: 1.0.7
+Pardais Party — Android-only release configuration update
+Release version: 1.0.7
 Android versionCode: 8
-Android minSdkVersion: 24
-Android compileSdkVersion: 36
-Android targetSdkVersion: 36
 Package ID: com.pardaisparty.app
 Frontend URL: https://pardaisparty.soulverseapps.com
 API URL: https://api.pardaisparty.soulverseapps.com
 
-Changes in this update:
-1. Preserved the approved 100-level progression with a 100,000,000 qualifying-Coin target (PKR 1 Crore at 1,000 Coins = PKR 100).
-2. Preserved backend and app fallback level milestones: L10 600k, L20 2m, L30 6m, L50 20m, L70 44m, L90 76m, L100 100m Coins.
-3. Updated Android release version to 1.0.7 and versionCode 8 (the previous uploaded bundle was 1.0.6 / code 7).
-4. Updated Android preparation to enforce minSdkVersion 24, compileSdkVersion 36 and targetSdkVersion 36.
-5. Updated GitHub Actions artifact labels and release metadata to 1.0.7 / code 8.
-6. Kept the existing applicationId, Firebase configuration, app functionality and level-economy implementation unchanged except for the requested release/build configuration.
+Source basis:
+- Started from the user-uploaded Pardais-party--main (2).zip.
+- Existing application source, user/account logic, Firebase configuration, API configuration,
+  video/Reels logic, uploaded media references, level economy and all non-Android application
+  data logic have been preserved byte-for-byte.
 
-Build and release status:
-- Source/configuration update completed.
-- Android AAB build, signing, Play Console upload and physical-device QA have NOT been performed in this environment.
-- A signed Play Store AAB still requires the same upload/release signing key used by the existing app. Do not change applicationId or signing key.
-- The generated Android project is created by Capacitor during CI. The workflow runs npm install, npm run build, Capacitor sync, then scripts/prepare-android.mjs before Gradle builds.
-- The prepare script now explicitly sets the generated android/variables.gradle SDK values to min 24 / compile 36 / target 36. Confirm the resulting AAB in Play Console reports target API 36.
-- A previously saved Firestore document ppAdminConfig/levelConfig takes precedence over code defaults. Verify the saved admin configuration still matches the approved milestones before release.
-- Google Play approval remains subject to Play Console's current policy checks and any other warnings shown for the release.
+Changes:
+- Android versionName: 1.0.7
+- Android versionCode: 8
+- Android minSdkVersion: 24
+- Android compileSdkVersion: 36
+- Android targetSdkVersion: 36
+- Android build workflow artifact labels/version metadata aligned to versionCode 8.
+
+Explicitly not changed:
+- src/App.tsx
+- backend/levelEconomy.ts
+- Firebase project/configuration, Firestore rules, API endpoints, R2 configuration
+- Account, profile, wallet, Reels/video upload/playback application logic
+- Existing user data or remote production storage
+
+Build status:
+- ZIP integrity and source-diff checks are performed on this package.
+- A signed Android APK/AAB build and production-device QA have not been run here.
+- Use the same existing application ID and the same existing Play signing/upload key.
+- Do not run any database reset, migration, seed, or storage cleanup as part of this Android update.

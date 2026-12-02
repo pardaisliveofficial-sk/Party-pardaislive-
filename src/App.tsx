@@ -166,15 +166,14 @@ const LEVEL_TIERS = [
 
 const LEVEL_COIN_ROWS = (() => {
   const stepForLevel = (level: number) => {
-    if (level <= 1) return 0; // Level 1 is the free starting level.
-    if (level <= 7) return 66667;
-    if (level <= 10) return 66666;
-    if (level <= 20) return 140000;
-    if (level <= 30) return 400000;
-    if (level <= 50) return 700000;
-    if (level <= 70) return 1200000;
-    if (level <= 90) return 1600000;
-    return 2400000;
+    if (level <= 1) return 0;
+    if (level <= 10) return Math.round(10000 + (level - 2) * 10000);
+    if (level <= 20) return Math.round(100000 + (level - 11) * 15000);
+    if (level <= 35) return Math.round(250000 + (level - 21) * 25000);
+    if (level <= 50) return Math.round(650000 + (level - 36) * 45000);
+    if (level <= 70) return Math.round(1400000 + (level - 51) * 80000);
+    if (level <= 85) return Math.round(3100000 + (level - 71) * 140000);
+    return Math.round(5200000 + (level - 86) * 240000);
   };
   let runningTotal = 0;
   return Array.from({ length: 100 }, (_, index) => {
@@ -192,7 +191,7 @@ const LEVEL_COIN_ROWS = (() => {
       badge,
     };
   });
-})();;
+})();
 
 const getLevelTier = (level: number) => {
   if (level === 0) return LEVEL_TIERS[0];
