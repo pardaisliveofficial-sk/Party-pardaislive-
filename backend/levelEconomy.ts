@@ -67,22 +67,23 @@ function interpolateSegment(count: number, startStep: number, endStep: number, r
  * - Levels 76–100: higher premium pinnacle
  */
 export function buildDefaultLevelRows(): LevelRow[] {
+  // Level 1 is the free starting level in the existing app data model.
+  // Levels 2-10 together reach 600,000 Coins (PKR 60,000).
+  // The remaining bands preserve the approved 100,000,000-Coin / PKR 1-Crore target.
   const steps: number[] = [
-    0, // Level 1 (starting level)
-    // Levels 2–10 (9 levels): 1,000 -> 15,000 Coins per level
-    1000, 1500, 2000, 3000, 4500, 6000, 8000, 11000, 15000,
-    // Levels 11–25 (15 levels): 18,000 -> 65,000 Coins per level
-    ...interpolateSegment(15, 18000, 65000, 1000),
-    // Levels 26–50 (25 levels): 75,000 -> 280,000 Coins per level
-    ...interpolateSegment(25, 75000, 280000, 5000),
-    // Levels 51–75 (25 levels): 320,000 -> 1,100,000 Coins per level
-    ...interpolateSegment(25, 320000, 1100000, 10000),
-    // Levels 76–100 (25 levels): 1,250,000 -> 4,500,000 Coins per level
-    ...interpolateSegment(25, 1250000, 4500000, 25000),
+    0, // Level 1 starting level
+    ...Array(6).fill(66_667), // Levels 2-7
+    ...Array(3).fill(66_666), // Levels 8-10; Levels 1-10 total = 600,000
+    ...Array(10).fill(140_000), // Levels 11-20; cumulative = 2,000,000
+    ...Array(10).fill(400_000), // Levels 21-30; cumulative = 6,000,000
+    ...Array(20).fill(700_000), // Levels 31-50; cumulative = 20,000,000
+    ...Array(20).fill(1_200_000), // Levels 51-70; cumulative = 44,000,000
+    ...Array(20).fill(1_600_000), // Levels 71-90; cumulative = 76,000,000
+    ...Array(10).fill(2_400_000), // Levels 91-100; cumulative = 100,000,000
   ];
 
   let cumulative = 0;
-  return steps.slice(0, 100).map((stepCoins, idx) => {
+  return steps.map((stepCoins, idx) => {
     const level = idx + 1;
     cumulative += stepCoins;
     return {

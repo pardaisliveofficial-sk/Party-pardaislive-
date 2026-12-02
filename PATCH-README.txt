@@ -1,6 +1,6 @@
 Pardais Party Android CI patch
 Version: 1.0.6
-Version code: 8
+Version code: 7
 Package ID: com.pardaisparty.app
 
 Extract these two files into the ROOT of the existing GitHub repository, preserving folders:

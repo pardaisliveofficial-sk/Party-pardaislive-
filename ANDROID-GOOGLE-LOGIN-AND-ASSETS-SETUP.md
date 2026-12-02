@@ -31,4 +31,4 @@ The workflow performs these steps and builds a debug APK. A signed release APK/A
 
 ## Release
 
-Version: `1.0.7`; versionCode: `9`; package: `com.pardaisparty.app`.
+Version: `1.0.6`; versionCode: `7`; package: `com.pardaisparty.app`.
