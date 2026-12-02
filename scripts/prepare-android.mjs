@@ -1,8 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-const APP_VERSION = '1.0.7';
-const VERSION_CODE = 8;
+const APP_VERSION = '1.0.8';
+const VERSION_CODE = 10;
 const MIN_SDK = 24;
 const COMPILE_SDK = 36;
 const TARGET_SDK = 36;

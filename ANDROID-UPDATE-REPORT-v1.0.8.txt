@@ -1,0 +1,24 @@
+PARDAIS PARTY ANDROID UPDATE
+Version: 1.0.8
+Version code: 10
+Package ID: com.pardaisparty.app
+Firebase project preserved: gen-lang-client-0468444352
+
+Changes in this update
+1. Aligned package.json, Android preparation scripts, GitHub Actions build labels and release documentation to version 1.0.8 / versionCode 10.
+2. Updated Android Google sign-in error handling to log the actual native/Firebase error code and show more useful guidance for OAuth, SHA fingerprint and provider configuration failures.
+3. Added GitHub Actions support for a repository Actions secret named GOOGLE_SERVICES_JSON. When configured, the workflow writes it to android/app/google-services.json after generating the Android project and before Capacitor sync.
+4. Preserved the existing Firebase web configuration, package ID, API URL, app logic and data model.
+
+Required external Firebase setup (cannot be completed from this ZIP)
+- Confirm Android app com.pardaisparty.app is registered in Firebase project gen-lang-client-0468444352.
+- Enable Google in Firebase Authentication.
+- Add the Play Console App signing SHA-1 and SHA-256 fingerprints to the Firebase Android app.
+- Download the refreshed google-services.json and add its full JSON contents as GitHub Actions repository secret GOOGLE_SERVICES_JSON.
+- Rebuild and install the new release from the Closed Testing track to verify Play Store sign-in.
+
+Validation status
+- Source-level version references aligned.
+- JavaScript/JSON syntax checks are run on the edited files.
+- This environment does not contain the generated android/ project, google-services.json, release keystore or Play App Signing credentials.
+- A signed AAB build and real-device/Play-installed Google sign-in test have NOT been completed here. Do not treat this ZIP as proof that the external Firebase OAuth configuration is already fixed.
