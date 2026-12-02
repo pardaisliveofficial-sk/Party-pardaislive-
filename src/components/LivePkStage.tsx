@@ -498,7 +498,7 @@ export default function LivePkStage({
               <Crown size={12} className="pp-pk-crown-gold" />
             </div>
             <div className="pp-pk-host-badges">
-              <span className="pp-pk-lv-badge">LV.{session.leftHost?.level || 1}</span>
+              <span className="pp-pk-lv-badge">LV.{Number(session.leftHost?.level ?? 0)}</span>
               {leftStreak > 0 && (
                 <span className="pp-pk-streak-pill" title="Winning Streak">
                   <Flame size={10} fill="currentColor" /> {leftStreak}
@@ -618,7 +618,7 @@ export default function LivePkStage({
                   <Flame size={10} fill="currentColor" /> {rightStreak}
                 </span>
               )}
-              <span className="pp-pk-lv-badge">LV.{session.rightHost?.level || 1}</span>
+              <span className="pp-pk-lv-badge">LV.{Number(session.rightHost?.level ?? 0)}</span>
             </div>
           </div>
 

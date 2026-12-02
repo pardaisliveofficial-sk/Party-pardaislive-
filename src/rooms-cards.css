@@ -618,6 +618,38 @@
   backdrop-filter: blur(6px);
 }
 
+.rm-viewer-eye-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: rgba(10, 7, 20, 0.76);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  color: #f8fafc;
+  font-size: 10.5px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  backdrop-filter: blur(6px);
+  flex-shrink: 0;
+}
+
+.rm-viewer-eye-chip svg {
+  width: 12px;
+  height: 12px;
+  color: #e9d5ff;
+  flex-shrink: 0;
+}
+
+.rm-seated-empty {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: rgba(216, 180, 254, 0.65);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
 .rm-grid-body {
   position: relative;
   z-index: 2;

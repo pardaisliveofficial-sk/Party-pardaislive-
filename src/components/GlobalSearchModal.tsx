@@ -279,7 +279,7 @@ export function GlobalSearchModal({
                   uid: u.uid,
                   username: u.username,
                   name: u.displayName,
-                  level: u.level || 1,
+                  level: Number(u.level ?? 0),
                   vip: u.vipLabel || '',
                   dp: avatarSrc,
                   coverURL: u.coverURL ? resolveMediaUrl(u.coverURL) : '',
@@ -314,7 +314,7 @@ export function GlobalSearchModal({
                       <VerifiedBadge verified={Boolean(u.verifiedTag)} size="xs" />
                     </div>
                     <div className="pp-member-badges">
-                      <span className="pp-lvl-chip">Lv.{u.level || 1}</span>
+                      <span className="pp-lvl-chip">Lv.{Number(u.level ?? 0)}</span>
                       <span className={`pp-vip-chip ${u.vipLabel ? 'has-vip' : ''}`}>
                         <Crown size={10} />
                         {u.vipLabel || 'VIP —'}

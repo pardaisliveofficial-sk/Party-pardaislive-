@@ -1,16 +1,23 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import type { IAgoraRTCClient, IRemoteVideoTrack } from 'agora-rtc-sdk-ng';
 import { createLiveAgoraClient, safeLeaveAgoraClient } from './lib/agoraClient';
 import { api, resolveMediaUrl } from './lib/apiClient';
 import { auth } from './firebase';
 import { useScreenWakeLock } from './lib/wakeLock';
+import { useKeyboardOffset } from './lib/useKeyboardOffset';
 import {
+  ArrowDown,
+  ArrowUp,
   Clock,
   Coins,
+  Eye,
   Gift,
   Heart,
   MicOff,
+  Music2,
   Pencil,
+  Plus,
   Reply,
   Send,
   Share2,
@@ -18,23 +25,36 @@ import {
   Swords,
   Trash2,
   Trophy,
-  Users,
   VideoOff,
+  Volume2,
+  VolumeX,
   X,
   Zap,
 } from 'lucide-react';
 import LivePkStage, { type PkMvpItem, type PkSessionData } from './components/LivePkStage';
 import LiveMemberSheets, { type LiveViewerPerson } from './components/LiveMemberSheets';
+import GiftAnimationPlayer from './components/GiftAnimationPlayer';
+import type { SharedMusicTrack } from './components/RoomMusicDrawer';
 
 type LiveItem = { id: string; hostName?: string; title?: string; ownerUid?: string; host?: any };
 type Props = {
   live: LiveItem;
   onClose: () => void;
+  onOpenWallet?: () => void;
   notify: (message: string) => void;
   onVisitProfile?: (user: { uid: string; displayName?: string; photoURL?: string; username?: string }) => void;
   onOpenChat?: () => void;
 };
-type LiveGiftItem = { id?: string; name: string; coins: number; imageUrl?: string };
+type LiveGiftItem = {
+  id?: string;
+  name: string;
+  coins: number;
+  imageUrl?: string;
+  animationUrl?: string;
+  animationType?: 'webm' | 'svga';
+  opacity?: number;
+  volume?: number;
+};
 
 const FALLBACK_LIVE_GIFTS: LiveGiftItem[] = [
   { id: 'gift-rose', name: 'Rose', coins: 100 },
@@ -47,8 +67,13 @@ const FALLBACK_LIVE_GIFTS: LiveGiftItem[] = [
 
 const COMBO_OPTIONS = [1, 2, 3, 5, 10, 20] as const;
 
-export default function LiveViewerConnected({ live, onClose, notify, onVisitProfile, onOpenChat }: Props) {
+export default function LiveViewerConnected({ live, onClose, onOpenWallet, notify, onVisitProfile, onOpenChat }: Props) {
   useScreenWakeLock(true);
+  const { keyboardOffset, stableHeight } = useKeyboardOffset(true);
+  const commentInputRef = useRef<HTMLInputElement>(null);
+  const commentsListRef = useRef<HTMLDivElement>(null);
+  const commentBlurTimerRef = useRef<number | null>(null);
+  const [commentFocused, setCommentFocused] = useState(false);
   const soloVideoRef = useRef<HTMLDivElement>(null);
   const leftVideoRef = useRef<HTMLDivElement>(null);
   const rightVideoRef = useRef<HTMLDivElement>(null);
@@ -56,6 +81,8 @@ export default function LiveViewerConnected({ live, onClose, notify, onVisitProf
   const remoteVideoMapRef = useRef<Map<number, IRemoteVideoTrack>>(new Map());
   const activeChannelRef = useRef('');
   const switchingChannelRef = useRef(false);
+  const cachedTokenRef = useRef('');
+  const hasLeftRef = useRef(false);
 
   const [errorText, setErrorText] = useState('');
   const [viewers, setViewers] = useState(0);
@@ -69,6 +96,7 @@ export default function LiveViewerConnected({ live, onClose, notify, onVisitProf
   const [following, setFollowing] = useState(false);
   const [giftOpen, setGiftOpen] = useState(false);
   const [giftClosing, setGiftClosing] = useState(false);
+  const [giftSort, setGiftSort] = useState<'asc' | 'desc'>('asc');
   const closeGiftSheet = () => {
     if (giftClosing) return;
     setGiftClosing(true);
@@ -79,10 +107,11 @@ export default function LiveViewerConnected({ live, onClose, notify, onVisitProf
   };
   const [coinBalance, setCoinBalance] = useState(0);
   const [giftCatalog, setGiftCatalog] = useState<LiveGiftItem[]>(FALLBACK_LIVE_GIFTS);
-  const [selectedGift, setSelectedGift] = useState<LiveGiftItem | null>(null);
+  const [selectedGift, setSelectedGift] = useState<LiveGiftItem | null>(FALLBACK_LIVE_GIFTS[0] || null);
   const [selectedCombo, setSelectedCombo] = useState<(typeof COMBO_OPTIONS)[number]>(1);
   const [giftTargetUid, setGiftTargetUid] = useState<string>(live.ownerUid || '');
   const [giftBusy, setGiftBusy] = useState(false);
+  const [activeGiftAnim, setActiveGiftAnim] = useState<(LiveGiftItem & { playKey: number }) | null>(null);
   const [elapsed, setElapsed] = useState(0);
   const [cameraOn, setCameraOn] = useState(true);
   const [micOn, setMicOn] = useState(true);
@@ -94,6 +123,9 @@ export default function LiveViewerConnected({ live, onClose, notify, onVisitProf
   const seenLevelUpIds = useRef<Set<string>>(new Set());
   const [replyTo, setReplyTo] = useState<any>(null);
   const [editing, setEditing] = useState<any>(null);
+  const [liveMusic, setLiveMusic] = useState<SharedMusicTrack | null>(null);
+  const [musicMuted, setMusicMuted] = useState(false);
+  const musicAudioRef = useRef<HTMLAudioElement | null>(null);
 
   // 1v1 Co-Host & PK Viewer State
   const [cohostSession, setCohostSession] = useState<PkSessionData | null>(null);
@@ -170,11 +202,9 @@ export default function LiveViewerConnected({ live, onClose, notify, onVisitProf
         setRemoteTick((t) => t + 1);
       }
     });
-    client.on('user-joined', () => setViewers((v) => v + 1));
     client.on('user-left', (remote) => {
       remoteVideoMapRef.current.delete(Number(remote.uid));
       setRemoteTick((t) => t + 1);
-      setViewers((v) => Math.max(0, v - 1));
     });
   }, []);
 
@@ -232,6 +262,10 @@ export default function LiveViewerConnected({ live, onClose, notify, onVisitProf
             name: String(g.name || 'Gift'),
             coins: Math.max(1, Math.floor(Number(g.coins || 0))),
             imageUrl: String(g.imageUrl || ''),
+            animationUrl: String(g.animationUrl || ''),
+            animationType: g.animationType === 'svga' ? 'svga' : 'webm',
+            opacity: Number.isFinite(Number(g.opacity)) ? Number(g.opacity) : 0.9,
+            volume: Number.isFinite(Number(g.volume)) ? Number(g.volume) : 1,
           }))
         );
       }
@@ -250,13 +284,67 @@ export default function LiveViewerConnected({ live, onClose, notify, onVisitProf
   }, [live.id]);
 
   useEffect(() => {
+    const el = commentsListRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+  }, [comments.length]);
+
+  useEffect(() => {
+    return () => {
+      if (commentBlurTimerRef.current) window.clearTimeout(commentBlurTimerRef.current);
+      if (musicAudioRef.current) {
+        musicAudioRef.current.pause();
+        musicAudioRef.current.removeAttribute('src');
+      }
+    };
+  }, []);
+
+  // Fallback full-song playback on viewer side ONLY when host is not already streaming music over Agora RTC
+  useEffect(() => {
+    const audio = musicAudioRef.current;
+    if (!audio) return;
+    const songUrl = liveMusic?.fullUrl || liveMusic?.previewUrl || '';
+    const shouldPlayFallback = Boolean(
+      liveMusic &&
+        liveMusic.playing !== false &&
+        liveMusic.sourceType === 'catalog' &&
+        !liveMusic.rtcPublished &&
+        songUrl &&
+        !musicMuted,
+    );
+    audio.volume = 0.55;
+    audio.muted = musicMuted || Boolean(liveMusic?.rtcPublished);
+    if (!shouldPlayFallback) {
+      audio.pause();
+      if (!songUrl && audio.src) audio.removeAttribute('src');
+      return;
+    }
+    if (audio.src !== songUrl) {
+      audio.src = songUrl;
+    }
+    void audio.play().catch(() => undefined);
+  }, [
+    liveMusic?.id,
+    liveMusic?.fullUrl,
+    liveMusic?.previewUrl,
+    liveMusic?.playing,
+    liveMusic?.sourceType,
+    liveMusic?.rtcPublished,
+    liveMusic?.version,
+    musicMuted,
+  ]);
+
+  useEffect(() => {
     if (giftOpen) {
       void refreshLiveGiftWallet();
       if (cohostSession && !giftTargetUid) {
         setGiftTargetUid(host.uid || cohostSession.leftUid);
       }
+      if (!selectedGift && giftCatalog.length > 0) {
+        setSelectedGift(giftCatalog[0]);
+      }
     }
-  }, [giftOpen, cohostSession, host.uid, giftTargetUid]);
+  }, [giftOpen, cohostSession, host.uid, giftTargetUid, selectedGift, giftCatalog]);
 
   useEffect(() => {
     if (cohostSession?.status === 'pk_pending') {
@@ -279,6 +367,7 @@ export default function LiveViewerConnected({ live, onClose, notify, onVisitProf
         const user = auth.currentUser;
         if (!user) throw new Error('Please sign in to watch this live.');
         const token = await user.getIdToken();
+        if (token) cachedTokenRef.current = token;
         const response = await api.post('/api/live/join', { firebaseToken: token, liveId: live.id });
         const data = response.data;
         if (cancelled) return;
@@ -289,6 +378,7 @@ export default function LiveViewerConnected({ live, onClose, notify, onVisitProf
         setViewers(data.viewers || 0);
         setFollowing(Boolean(data.following));
         setHeartCount(Number(data.heartCount || 0));
+        if (data.music !== undefined) setLiveMusic(data.music || null);
         if (data.cohostSession) setCohostSession(data.cohostSession);
         if (data.startedAt) {
           const startedAt = Date.parse(data.startedAt);
@@ -330,6 +420,52 @@ export default function LiveViewerConnected({ live, onClose, notify, onVisitProf
     };
   }, [live.id, live.ownerUid, attachViewerListeners, notify]);
 
+  // Keep cached auth token fresh and immediately decrement viewership if viewer closes app/tab
+  useEffect(() => {
+    let alive = true;
+    const refreshToken = () => {
+      void auth.currentUser
+        ?.getIdToken()
+        .then((t) => {
+          if (alive && t) cachedTokenRef.current = t;
+        })
+        .catch(() => undefined);
+    };
+    refreshToken();
+    const timer = window.setInterval(refreshToken, 10 * 60 * 1000);
+    const sendViewerLeave = () => {
+      if (hasLeftRef.current || !cachedTokenRef.current) return;
+      hasLeftRef.current = true;
+      api.postKeepalive('/api/live/leave', {
+        firebaseToken: cachedTokenRef.current,
+        liveId: live.id,
+      });
+    };
+    window.addEventListener('pagehide', sendViewerLeave);
+    window.addEventListener('beforeunload', sendViewerLeave);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+      window.removeEventListener('pagehide', sendViewerLeave);
+      window.removeEventListener('beforeunload', sendViewerLeave);
+    };
+  }, [live.id]);
+
+  const leaveLive = useCallback(async () => {
+    setActiveGiftAnim(null);
+    if (!hasLeftRef.current) {
+      hasLeftRef.current = true;
+      const t = (await auth.currentUser?.getIdToken().catch(() => undefined)) || cachedTokenRef.current;
+      if (t) {
+        api.postKeepalive('/api/live/leave', { firebaseToken: t, liveId: live.id });
+      }
+    }
+    const activeClient = clientRef.current;
+    clientRef.current = null;
+    await safeLeaveAgoraClient(activeClient);
+    onCloseRef.current();
+  }, [live.id]);
+
   useEffect(() => {
     let alive = true;
     let exitStarted = false;
@@ -354,6 +490,7 @@ export default function LiveViewerConnected({ live, onClose, notify, onVisitProf
         if (Array.isArray(d.moderatorUids)) setModeratorUids(d.moderatorUids);
         setHeartCount(Number(d.heartCount || 0));
         setCohostSession(d.cohostSession || null);
+        if (d.music !== undefined) setLiveMusic(d.music || null);
         if (d.startedAt) {
           const start = Date.parse(d.startedAt);
           if (Number.isFinite(start)) started.current = start;
@@ -424,22 +561,28 @@ export default function LiveViewerConnected({ live, onClose, notify, onVisitProf
 
   const sendComment = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!comment.trim() || streamEnded) return;
+    const textToSend = comment.trim();
+    if (!textToSend || streamEnded) return;
+    const activeEditing = editing;
+    const activeReply = replyTo;
+    if (commentBlurTimerRef.current) window.clearTimeout(commentBlurTimerRef.current);
+    commentInputRef.current?.blur();
+    setCommentFocused(false);
+    setComment('');
+    setEditing(null);
+    setReplyTo(null);
     try {
       const token = await firebaseToken();
-      if (editing) {
-        await api.post('/api/live/comment/update', { firebaseToken: token, liveId: live.id, commentId: editing.id, text: comment.trim() });
+      if (activeEditing) {
+        await api.post('/api/live/comment/update', { firebaseToken: token, liveId: live.id, commentId: activeEditing.id, text: textToSend });
       } else {
         await api.post('/api/live/comment', {
           firebaseToken: token,
           liveId: live.id,
-          text: comment.trim(),
-          replyTo: replyTo ? { id: replyTo.id, name: replyTo.name, text: replyTo.text } : null,
+          text: textToSend,
+          replyTo: activeReply ? { id: activeReply.id, name: activeReply.name, text: activeReply.text } : null,
         });
       }
-      setComment('');
-      setEditing(null);
-      setReplyTo(null);
       const r = await api.get('/api/live/comments/' + live.id);
       setComments(r.data.comments || []);
     } catch (e) {
@@ -497,6 +640,9 @@ export default function LiveViewerConnected({ live, onClose, notify, onVisitProf
         setCoinBalance(r.data.coinBalance);
       } else {
         setCoinBalance((prev) => Math.max(0, prev - totalCost));
+      }
+      if (selectedGift.animationUrl && !hasLeftRef.current) {
+        setActiveGiftAnim({ ...selectedGift, playKey: Date.now() });
       }
       if (r.data?.gifterBoosterAwarded) {
         notify('🥊⚡ 50,000 Coins PK Milestone! You unlocked a 30s 3X Gifter Booster in PK Boosters!');
@@ -650,11 +796,18 @@ export default function LiveViewerConnected({ live, onClose, notify, onVisitProf
   const remainingLiveBalance = coinBalance - selectedTotal;
   const currentUid = auth.currentUser?.uid || '';
 
+  const sortedGiftCatalog = [...giftCatalog].sort((a, b) =>
+    giftSort === 'asc' ? a.coins - b.coins : b.coins - a.coins
+  );
+
   return (
     <section
-      className={`live-experience solo-experience solo-viewer-broadcast pp-live-active ${isCohost ? 'is-cohost-mode' : ''}`}
+      className={`live-experience solo-experience solo-viewer-broadcast pp-live-active ${isCohost ? 'is-cohost-mode' : ''} ${commentFocused ? 'is-comment-typing' : ''}`}
+      style={{ height: `${stableHeight}px`, minHeight: `${stableHeight}px`, maxHeight: `${stableHeight}px` }}
       onDoubleClick={handleDoubleTap}
     >
+      <audio ref={musicAudioRef} playsInline />
+
       {/* Video Background: Full-screen Solo OR 50/50 1v1 Split-Screen + PK Stage */}
       {!isCohost ? (
         <div className="solo-camera-backdrop pp-live-video" ref={soloVideoRef}>
@@ -717,13 +870,50 @@ export default function LiveViewerConnected({ live, onClose, notify, onVisitProf
         </div>
       )}
 
-      {/* Lower-50% Party-Style Joining Entry Banner */}
+      {/* Proper Full-Viewport Party-Style Joining Entry Banner */}
       {entry && (
-        <div className={`party-entry-banner pp-live-entry-lower ${Number(entry.level || 1) > 10 ? 'premium' : 'normal'}`}>
-          <span>👋</span>
-          <div><b>{entry.name}</b><small>joined the live · LV.{entry.level || 1}</small></div>
-          <i>JOINED</i>
-        </div>
+        <button
+          type="button"
+          className={'pr-rich-entry-banner pp-live-rich-entry ' + (Number(entry.level ?? 0) > 10 || entry.vipLabel ? 'premium' : '')}
+          onClick={() => {
+            if (!entry.uid) return;
+            setInspectedUser({
+              uid: entry.uid,
+              name: entry.name || 'Member',
+              username: entry.username || '',
+              publicId: entry.publicId || '',
+              photoURL: entry.photoURL || '',
+              level: Number(entry.level ?? 0),
+              vipLabel: entry.vipLabel || '',
+              isModerator: Boolean(entry.isModerator),
+            });
+          }}
+        >
+          <span className="pr-entry-dp">
+            {entry.photoURL ? (
+              <img src={resolveMediaUrl(entry.photoURL)} alt={entry.name || 'Member'} referrerPolicy="no-referrer" />
+            ) : (
+              (entry.name || 'M').slice(0, 1).toUpperCase()
+            )}
+          </span>
+          <div className="pr-entry-copy">
+            <b>
+              Welcome {entry.name || 'Member'}
+              {entry.isModerator && <em className="pr-badge-mod">MOD</em>}
+              <em className="pr-top-lv">LV.{Number(entry.level ?? 0)}</em>
+              {entry.vipLabel && String(entry.vipLabel).toLowerCase() !== 'member' && (
+                <em className="pr-top-vip">
+                  {String(entry.vipLabel).toUpperCase().startsWith('VIP')
+                    ? String(entry.vipLabel).toUpperCase()
+                    : `VIP ${String(entry.vipLabel).toUpperCase()}`}
+                </em>
+              )}
+            </b>
+            <small>
+              joined the live{entry.publicId ? ` · ID ${entry.publicId}` : ''}
+            </small>
+          </div>
+        </button>
       )}
 
       <header className="experience-top solo-host-top">
@@ -741,7 +931,7 @@ export default function LiveViewerConnected({ live, onClose, notify, onVisitProf
                 username: host.username || '',
                 publicId: host.publicId || '',
                 photoURL: host.photoURL || '',
-                level: Number(host.level || 1),
+                level: Number(host.level ?? 0),
                 vipLabel: host.vipLabel || host.vipLevel || '',
                 isHost: true,
               });
@@ -750,7 +940,7 @@ export default function LiveViewerConnected({ live, onClose, notify, onVisitProf
             <img src={resolveMediaUrl(host.photoURL || '') || '/resources/pardais-party-app-icon.png'} alt="" referrerPolicy="no-referrer" />
             <div>
               <b>{host.displayName || host.username || live.hostName || 'Host'} <i>VIP {host.vipLabel || host.vipLevel || '—'}</i></b>
-              <small>ID: {host.publicId || host.username || '—'} · Lv.{host.level || 1}</small>
+              <small>ID: {host.publicId || host.username || '—'} · Lv.{Number(host.level ?? 0)}</small>
             </div>
             <button
               className="pp-follow"
@@ -768,14 +958,14 @@ export default function LiveViewerConnected({ live, onClose, notify, onVisitProf
             </span>
           )}
         </div>
-        <button className="solo-exit-button" onClick={onClose} aria-label="Close live"><X /></button>
+        <button className="solo-exit-button" onClick={() => void leaveLive()} aria-label="Close live"><X /></button>
       </header>
 
       <div className="solo-live-meta">
         <span className="live-pill-red">● {isCohost ? (cohostSession?.status === 'pk_active' ? 'PK LIVE' : '1v1 LIVE') : 'LIVE'}</span>
         <span className="live-hd"><Clock /> {time}</span>
         <button type="button" className="live-viewers live-viewers-btn" onClick={() => setViewersOpen(true)} aria-label="View live viewers">
-          <Users /> {viewers}
+          <Eye size={14} /> {viewers}
         </button>
         <span className="pp-heart-total"><Heart fill="currentColor" /> {heartCount.toLocaleString()}</span>
         <button className="solo-rank-button"><Trophy /> Ranking</button>
@@ -786,251 +976,440 @@ export default function LiveViewerConnected({ live, onClose, notify, onVisitProf
         <div className="solo-live-title-chip"><b>{live.title || 'Pardais Party Live'}</b></div>
       )}
 
-      <div className={`pp-live-comments ${isCohost ? 'is-pk-comments' : ''}`}>
-        {comments.slice(-6).map((c) => {
+      {liveMusic && (
+        <button
+          type="button"
+          className="pr-now-playing-pill pp-live-now-playing"
+          onClick={() => setMusicMuted((m) => !m)}
+          aria-label={musicMuted ? 'Unmute live music' : 'Mute live music'}
+        >
+          <span className={'pr-np-art' + (liveMusic.playing === false ? ' is-paused' : '')}>
+            {liveMusic.artwork ? (
+              <img src={liveMusic.artwork} alt="" referrerPolicy="no-referrer" />
+            ) : (
+              <Music2 size={12} />
+            )}
+          </span>
+          <span className="pr-np-text">{liveMusic.title}</span>
+          {!liveMusic.rtcPublished && (
+            musicMuted ? <VolumeX size={13} /> : <Volume2 size={13} />
+          )}
+          {liveMusic.playing !== false && !musicMuted && (
+            <span className="pr-eq-bars" aria-hidden="true"><i /><i /><i /></span>
+          )}
+        </button>
+      )}
+
+      {/* Unified Party-Style Transparent Live Comments (DP, Name, LV, VIP + Far-Right Actions) */}
+      <div className={`pp-live-comments ${isCohost ? 'is-pk-comments' : ''}`} ref={commentsListRef}>
+        {comments.slice(-30).map((c) => {
           const isOwn = c.uid === currentUid;
           const amMod = Boolean(currentUid && moderatorUids.includes(currentUid));
+          const cIsHost = Boolean(c.isHost || c.uid === String(host.uid || live.ownerUid || ''));
+          const cIsMod = Boolean(!cIsHost && (c.isModerator || moderatorUids.includes(c.uid)));
+          const cVip = String(c.vipLabel || '').trim();
+          const openMember = () => {
+            if (!c.uid) return;
+            setInspectedUser({
+              uid: c.uid,
+              name: c.name || 'Member',
+              username: c.username || '',
+              publicId: c.publicId || '',
+              photoURL: c.photoURL || '',
+              level: Number(c.level ?? 0),
+              vipLabel: cVip,
+              isHost: cIsHost,
+              isModerator: cIsMod,
+            });
+          };
           return (
-            <p key={c.id}>
+            <div className="pp-live-comment-row" key={c.id}>
               <button
                 type="button"
-                className="pp-comment-author-btn"
-                onClick={() => {
-                  if (!c.uid) return;
-                  setInspectedUser({
-                    uid: c.uid,
-                    name: c.name || 'Member',
-                    photoURL: c.photoURL || '',
-                    level: c.level || 1,
-                    isHost: c.uid === String(host.uid || live.ownerUid || ''),
-                    isModerator: moderatorUids.includes(c.uid),
-                  });
-                }}
+                className="pp-live-comment-avatar"
+                onClick={openMember}
+                aria-label={`Open ${c.name || 'Member'}'s profile`}
               >
-                {c.name}
-              </button>{' '}
-              {c.replyTo && <em className="pp-comment-reply-tag">↳ @{c.replyTo.name} </em>}
-              <span>{c.text}</span>
-              <span className="pp-comment-actions">
-                <button type="button" onClick={() => { setReplyTo(c); setEditing(null); }} aria-label="Reply"><Reply /></button>
+                {c.photoURL ? (
+                  <img src={resolveMediaUrl(c.photoURL)} alt={c.name || 'Member'} referrerPolicy="no-referrer" />
+                ) : (
+                  (c.name || 'M').slice(0, 1).toUpperCase()
+                )}
+              </button>
+              <div className="pp-live-comment-body">
+                <div className="pp-live-comment-meta">
+                  {cIsHost && <em className="pr-badge-host">HOST</em>}
+                  {cIsMod && <em className="pr-badge-mod">MOD</em>}
+                  <em className="pr-top-lv">LV.{Number(c.level ?? 0)}</em>
+                  {cVip && <em className="pr-top-vip">{cVip.toUpperCase().startsWith('VIP') ? cVip.toUpperCase() : `VIP ${cVip}`}</em>}
+                  <button type="button" className="pp-live-comment-name" onClick={openMember}>
+                    {c.name || 'Member'}
+                  </button>
+                </div>
+                <div className="pp-live-comment-text">
+                  {c.replyTo && <em className="pp-comment-reply-tag">↳ @{c.replyTo.name} </em>}
+                  <span>{c.text}</span>
+                  {c.edited && <small className="pr-chat-edited"> (edited)</small>}
+                </div>
+              </div>
+              <span className="pp-live-comment-actions">
                 {isOwn && (
-                  <button type="button" onClick={() => { setEditing(c); setComment(c.text); setReplyTo(null); }} aria-label="Edit"><Pencil /></button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditing(c);
+                      setComment(c.text);
+                      setReplyTo(null);
+                      window.setTimeout(() => commentInputRef.current?.focus(), 30);
+                    }}
+                    aria-label="Edit"
+                  >
+                    <Pencil />
+                  </button>
                 )}
                 {(isOwn || amMod) && (
-                  <button type="button" onClick={() => void deleteComment(c)} aria-label="Delete"><Trash2 /></button>
+                  <button type="button" onClick={() => void deleteComment(c)} aria-label="Delete">
+                    <Trash2 />
+                  </button>
                 )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setReplyTo(c);
+                    setEditing(null);
+                    window.setTimeout(() => commentInputRef.current?.focus(), 30);
+                  }}
+                  aria-label="Reply"
+                >
+                  <Reply />
+                </button>
               </span>
-            </p>
+            </div>
           );
         })}
       </div>
 
-      {giftOpen && (
-        <div
-          className={`pp-live-gifts-backdrop ${giftClosing ? 'is-closing' : ''}`}
-          onClick={closeGiftSheet}
-        >
+      {/* Portaled 50%-Height 100vw Edge-to-Edge Gift Bottom Sheet (Identical to Party Room) */}
+      {giftOpen &&
+        typeof document !== 'undefined' &&
+        createPortal(
           <div
-            className={`pp-live-gifts ${giftClosing ? 'is-closing' : ''}`}
-            onClick={(e) => e.stopPropagation()}
-            role="dialog"
-            aria-label="Send a Gift"
+            className={`party-gift-backdrop pp-live-gifts-backdrop ${giftClosing ? 'is-closing' : ''}`}
+            onClick={closeGiftSheet}
           >
-            <div className="party-gift-handle" aria-hidden="true" />
-            <div className="pp-live-gifts-head">
-              <b>{drawerTab === 'boosters' ? 'PK Boosters · 30s 3X Glove' : 'Send a Gift'}</b>
-              <div className="pp-live-gifts-head-right">
-                <span className="pp-live-gift-bal"><Coins size={13} /> {coinBalance.toLocaleString()} Coins</span>
-                <button type="button" className="pp-live-gifts-x" aria-label="Close gifts" onClick={closeGiftSheet}>
-                  <X size={16} />
-                </button>
-              </div>
-            </div>
-
-          {/* Separate Gifts vs PK Boosters Tabs during 1v1 / PK */}
-          {isCohost && cohostSession && (
-            <div className="pp-gift-drawer-tabs">
-              <button
-                type="button"
-                className={drawerTab === 'gifts' ? 'active' : ''}
-                onClick={() => { setDrawerTab('gifts'); setBoosterConfirming(false); }}
-              >
-                <Gift size={13} /> Gifts
-              </button>
-              <button
-                type="button"
-                className={drawerTab === 'boosters' ? 'active' : ''}
-                onClick={() => { setDrawerTab('boosters'); setBoosterConfirming(false); void refreshLiveGiftWallet(); }}
-              >
-                <Zap size={13} /> PK Boosters
-                {gifterBoosters > 0 && <em className="pp-tab-count">{gifterBoosters}</em>}
-              </button>
-            </div>
-          )}
-
-          {drawerTab === 'boosters' && isCohost && cohostSession ? (
-            <div className="pp-viewer-booster-panel">
-              {(() => {
-                const milestoneTarget = Number(cohostSession.pkConfig?.gifterMilestoneCoins ?? 50000);
-                const myMatchCoins = Number(cohostSession.gifterMatchCoins?.[currentUid] || 0);
-                const pct = Math.min(100, Math.round((myMatchCoins / Math.max(1, milestoneTarget)) * 100));
-                const chosenHost = boosterTargetSide === 'left' ? cohostSession.leftHost : cohostSession.rightHost;
-                return (
-                  <>
-                    <div className="pp-milestone-bar-card">
-                      <div className="pp-mb-row">
-                        <span>Match Gift Milestone ({milestoneTarget.toLocaleString()} Coins)</span>
-                        <b>{myMatchCoins.toLocaleString()} / {milestoneTarget.toLocaleString()}</b>
-                      </div>
-                      <div className="pp-mb-track"><i style={{ width: `${pct}%` }} /></div>
-                      <small>Gift {milestoneTarget.toLocaleString()} actual Coins in a single PK match to earn +1 30s 3X Glove Booster!</small>
-                    </div>
-
-                    <div className="pp-booster-card compact">
-                      <div className="pp-booster-glove-icon">🥊⚡</div>
-                      <div className="pp-booster-card-body">
-                        <div className="pp-booster-card-title">
-                          <b>Gifter Milestone 3X Glove</b>
-                          <span className="pp-booster-count-pill">{gifterBoosters} Available</span>
-                        </div>
-                        <p>Select a host below to grant <b>3X PK Score</b> for <b>30 seconds</b>. Wallet costs remain unchanged.</p>
-                      </div>
-                    </div>
-
-                    <div className="pp-pk-gift-target-bar">
-                      <span>Boost Host:</span>
-                      <button
-                        type="button"
-                        className={`pp-pk-target-btn is-left ${boosterTargetSide === 'left' ? 'selected' : ''}`}
-                        onClick={() => { setBoosterTargetSide('left'); setBoosterConfirming(false); }}
-                      >
-                        <img src={cohostSession.leftHost?.photoURL || '/resources/pardais-party-app-icon.png'} alt="" referrerPolicy="no-referrer" />
-                        <b>{cohostSession.leftHost?.displayName}</b>
-                      </button>
-                      <button
-                        type="button"
-                        className={`pp-pk-target-btn is-right ${boosterTargetSide === 'right' ? 'selected' : ''}`}
-                        onClick={() => { setBoosterTargetSide('right'); setBoosterConfirming(false); }}
-                      >
-                        <img src={cohostSession.rightHost?.photoURL || '/resources/pardais-party-app-icon.png'} alt="" referrerPolicy="no-referrer" />
-                        <b>{cohostSession.rightHost?.displayName}</b>
-                      </button>
-                    </div>
-
-                    {boosterConfirming && (
-                      <div className="pp-booster-confirm-box">
-                        <small>
-                          Confirm Booster: Target <b>{chosenHost?.displayName}</b> · Duration <b>30s</b> · Benefit <b>3X PK Score</b>
-                        </small>
-                        <div className="pp-booster-confirm-btns">
-                          <button type="button" className="pp-pk-btn-cancel compact" onClick={() => setBoosterConfirming(false)} disabled={boosterBusy}>
-                            Cancel
-                          </button>
-                          <button type="button" className="pp-pk-btn-send compact" onClick={() => void activateGifterBooster()} disabled={boosterBusy}>
-                            {boosterBusy ? 'Activating…' : 'Confirm & Activate 3X'}
-                          </button>
-                        </div>
-                      </div>
-                    )}
-
-                    <div className="pp-live-gift-footer">
-                      <button type="button" className="pp-live-gift-close" onClick={closeGiftSheet}>Close</button>
-                      <button
-                        type="button"
-                        className="pp-live-gift-send"
-                        disabled={gifterBoosters < 1 || cohostSession.status !== 'pk_active' || boosterBusy || boosterConfirming}
-                        onClick={() => setBoosterConfirming(true)}
-                      >
-                        {cohostSession.status !== 'pk_active'
-                          ? 'Active PK Required'
-                          : gifterBoosters < 1
-                            ? '0 Boosters Available'
-                            : `Use 3X Booster on ${chosenHost?.displayName || 'Host'}`}
-                      </button>
-                    </div>
-                  </>
-                );
-              })()}
-            </div>
-          ) : (
-            <>
-              {/* During 1v1 / PK, let viewer choose which host receives their gift & PK points */}
-              {isCohost && cohostSession && (
-                <div className="pp-pk-gift-target-bar">
-                  <span>Support Host:</span>
+            <section
+              className={`party-gift-drawer pp-live-gifts ${giftClosing ? 'is-closing' : ''}`}
+              onClick={(e) => e.stopPropagation()}
+              role="dialog"
+              aria-label="Send a Gift"
+            >
+              <div className="party-gift-handle" aria-hidden="true" />
+              <div className="party-gift-header-wallet">
+                <div className="party-gift-title-inline">
+                  <Gift size={15} />
+                  <b>{drawerTab === 'boosters' ? 'PK Boosters' : 'Send a Gift'}</b>
+                </div>
+                <div className="party-gift-wallet-inline">
+                  <span>
+                    <Coins size={13} />
+                    <b>{coinBalance.toLocaleString()}</b>
+                  </span>
+                  {onOpenWallet && (
+                    <button
+                      type="button"
+                      className="party-gift-add-btn"
+                      onClick={() => {
+                        setGiftOpen(false);
+                        setGiftClosing(false);
+                        onOpenWallet();
+                      }}
+                    >
+                      <Plus size={12} /> Add Coins
+                    </button>
+                  )}
                   <button
                     type="button"
-                    className={`pp-pk-target-btn is-left ${giftTargetUid === cohostSession.leftUid ? 'selected' : ''}`}
-                    onClick={() => setGiftTargetUid(cohostSession.leftUid)}
+                    className="party-gift-close-btn"
+                    aria-label="Close gifts"
+                    onClick={closeGiftSheet}
                   >
-                    <img src={cohostSession.leftHost?.photoURL || '/resources/pardais-party-app-icon.png'} alt="" referrerPolicy="no-referrer" />
-                    <b>{cohostSession.leftHost?.displayName}</b>
+                    <X size={17} />
+                  </button>
+                </div>
+              </div>
+
+              {/* Separate Gifts vs PK Boosters Tabs during 1v1 / PK */}
+              {isCohost && cohostSession && (
+                <div className="pp-gift-drawer-tabs">
+                  <button
+                    type="button"
+                    className={drawerTab === 'gifts' ? 'active' : ''}
+                    onClick={() => { setDrawerTab('gifts'); setBoosterConfirming(false); }}
+                  >
+                    <Gift size={13} /> Gifts
                   </button>
                   <button
                     type="button"
-                    className={`pp-pk-target-btn is-right ${giftTargetUid === cohostSession.rightUid ? 'selected' : ''}`}
-                    onClick={() => setGiftTargetUid(cohostSession.rightUid)}
+                    className={drawerTab === 'boosters' ? 'active' : ''}
+                    onClick={() => { setDrawerTab('boosters'); setBoosterConfirming(false); void refreshLiveGiftWallet(); }}
                   >
-                    <img src={cohostSession.rightHost?.photoURL || '/resources/pardais-party-app-icon.png'} alt="" referrerPolicy="no-referrer" />
-                    <b>{cohostSession.rightHost?.displayName}</b>
+                    <Zap size={13} /> PK Boosters
+                    {gifterBoosters > 0 && <em className="pp-tab-count">{gifterBoosters}</em>}
                   </button>
                 </div>
               )}
 
-              <div className="pp-combo-pills">
-                {COMBO_OPTIONS.map((qty) => (
-                  <button
-                    type="button"
-                    key={qty}
-                    className={`pp-combo-pill ${selectedCombo === qty ? 'selected' : ''}`}
-                    onClick={() => setSelectedCombo(qty)}
-                  >
-                    x{qty}
-                  </button>
-                ))}
-              </div>
-              <div className="pp-live-gifts-grid">
-                {giftCatalog.slice(0, 16).map((g) => {
-                  const costForCombo = g.coins * selectedCombo;
-                  const unaffordable = costForCombo > coinBalance;
-                  return (
-                    <button
-                      type="button"
-                      key={g.id || g.name}
-                      className={`${selectedGift?.name === g.name ? 'selected' : ''} ${unaffordable ? 'is-unaffordable' : ''}`}
-                      onClick={() => setSelectedGift(g)}
-                    >
-                      {g.imageUrl ? <img src={g.imageUrl} alt={g.name} className="pp-live-gift-img" referrerPolicy="no-referrer" /> : <Gift />}
-                      <span>{g.name}</span>
-                      <small>{g.coins.toLocaleString()} Coins</small>
-                    </button>
-                  );
-                })}
-              </div>
-              <div className="pp-live-gift-footer">
-                <button type="button" className="pp-live-gift-close" onClick={closeGiftSheet}>Close</button>
-                <button
-                  type="button"
-                  className={`pp-live-gift-send ${!canAffordLiveGift ? 'is-dimmed' : ''}`}
-                  disabled={giftBusy}
-                  onClick={() => {
-                    if (!selectedGift) {
-                      notify('Select a gift first.');
-                      return;
-                    }
-                    if (coinBalance <= 0 || selectedTotal > coinBalance) {
-                      notify('Insufficient coins. Please add coins to send this gift.');
-                      return;
-                    }
-                    void sendSelectedGift();
-                  }}
-                >
-                  {giftBusy ? 'Sending…' : selectedGift ? `SEND GIFT${selectedCombo > 1 ? ` ×${selectedCombo}` : ''}` : 'Select a Gift'}
-                </button>
-              </div>
-            </>
-          )}
-          </div>
+              {drawerTab === 'boosters' && isCohost && cohostSession ? (
+                <div className="pp-viewer-booster-panel">
+                  {(() => {
+                    const milestoneTarget = Number(cohostSession.pkConfig?.gifterMilestoneCoins ?? 50000);
+                    const myMatchCoins = Number(cohostSession.gifterMatchCoins?.[currentUid] || 0);
+                    const pct = Math.min(100, Math.round((myMatchCoins / Math.max(1, milestoneTarget)) * 100));
+                    const chosenHost = boosterTargetSide === 'left' ? cohostSession.leftHost : cohostSession.rightHost;
+                    return (
+                      <>
+                        <div className="pp-milestone-bar-card">
+                          <div className="pp-mb-row">
+                            <span>Match Gift Milestone ({milestoneTarget.toLocaleString()} Coins)</span>
+                            <b>{myMatchCoins.toLocaleString()} / {milestoneTarget.toLocaleString()}</b>
+                          </div>
+                          <div className="pp-mb-track"><i style={{ width: `${pct}%` }} /></div>
+                          <small>Gift {milestoneTarget.toLocaleString()} actual Coins in a single PK match to earn +1 30s 3X Glove Booster!</small>
+                        </div>
+
+                        <div className="pp-booster-card compact">
+                          <div className="pp-booster-glove-icon">🥊⚡</div>
+                          <div className="pp-booster-card-body">
+                            <div className="pp-booster-card-title">
+                              <b>Gifter Milestone 3X Glove</b>
+                              <span className="pp-booster-count-pill">{gifterBoosters} Available</span>
+                            </div>
+                            <p>Select a host below to grant <b>3X PK Score</b> for <b>30 seconds</b>. Wallet costs remain unchanged.</p>
+                          </div>
+                        </div>
+
+                        <div className="pp-pk-gift-target-bar">
+                          <span>Boost Host:</span>
+                          <button
+                            type="button"
+                            className={`pp-pk-target-btn is-left ${boosterTargetSide === 'left' ? 'selected' : ''}`}
+                            onClick={() => { setBoosterTargetSide('left'); setBoosterConfirming(false); }}
+                          >
+                            <img src={resolveMediaUrl(cohostSession.leftHost?.photoURL || '') || '/resources/pardais-party-app-icon.png'} alt="" referrerPolicy="no-referrer" />
+                            <b>{cohostSession.leftHost?.displayName}</b>
+                          </button>
+                          <button
+                            type="button"
+                            className={`pp-pk-target-btn is-right ${boosterTargetSide === 'right' ? 'selected' : ''}`}
+                            onClick={() => { setBoosterTargetSide('right'); setBoosterConfirming(false); }}
+                          >
+                            <img src={resolveMediaUrl(cohostSession.rightHost?.photoURL || '') || '/resources/pardais-party-app-icon.png'} alt="" referrerPolicy="no-referrer" />
+                            <b>{cohostSession.rightHost?.displayName}</b>
+                          </button>
+                        </div>
+
+                        {boosterConfirming && (
+                          <div className="pp-booster-confirm-box">
+                            <small>
+                              Confirm Booster: Target <b>{chosenHost?.displayName}</b> · Duration <b>30s</b> · Benefit <b>3X PK Score</b>
+                            </small>
+                            <div className="pp-booster-confirm-btns">
+                              <button type="button" className="pp-pk-btn-cancel compact" onClick={() => setBoosterConfirming(false)} disabled={boosterBusy}>
+                                Cancel
+                              </button>
+                              <button type="button" className="pp-pk-btn-send compact" onClick={() => void activateGifterBooster()} disabled={boosterBusy}>
+                                {boosterBusy ? 'Activating…' : 'Confirm & Activate 3X'}
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        <div className="pp-live-gift-footer">
+                          <button type="button" className="pp-live-gift-close" onClick={closeGiftSheet}>Close</button>
+                          <button
+                            type="button"
+                            className="pp-live-gift-send"
+                            disabled={gifterBoosters < 1 || cohostSession.status !== 'pk_active' || boosterBusy || boosterConfirming}
+                            onClick={() => setBoosterConfirming(true)}
+                          >
+                            {cohostSession.status !== 'pk_active'
+                              ? 'Active PK Required'
+                              : gifterBoosters < 1
+                                ? '0 Boosters Available'
+                                : `Use 3X Booster on ${chosenHost?.displayName || 'Host'}`}
+                          </button>
+                        </div>
+                      </>
+                    );
+                  })()}
+                </div>
+              ) : (
+                <>
+                  <div className="party-gift-top-controls">
+                    {/* Compact Recipient DPs Row (Host DP in Solo, or Left/Right Host DPs in 1v1 PK) */}
+                    <div className="party-gift-recipient-strip">
+                      <div className="party-gift-recipients">
+                        {isCohost && cohostSession ? (
+                          <>
+                            <button
+                              type="button"
+                              className={giftTargetUid === cohostSession.leftUid ? 'selected' : ''}
+                              onClick={() => setGiftTargetUid(cohostSession.leftUid)}
+                              title={cohostSession.leftHost?.displayName || 'Host 1'}
+                            >
+                              <span>
+                                <img
+                                  src={resolveMediaUrl(cohostSession.leftHost?.photoURL || '') || '/resources/pardais-party-app-icon.png'}
+                                  alt=""
+                                  referrerPolicy="no-referrer"
+                                />
+                              </span>
+                              {giftTargetUid === cohostSession.leftUid && <i>✓</i>}
+                            </button>
+                            <button
+                              type="button"
+                              className={giftTargetUid === cohostSession.rightUid ? 'selected' : ''}
+                              onClick={() => setGiftTargetUid(cohostSession.rightUid)}
+                              title={cohostSession.rightHost?.displayName || 'Host 2'}
+                            >
+                              <span>
+                                <img
+                                  src={resolveMediaUrl(cohostSession.rightHost?.photoURL || '') || '/resources/pardais-party-app-icon.png'}
+                                  alt=""
+                                  referrerPolicy="no-referrer"
+                                />
+                              </span>
+                              {giftTargetUid === cohostSession.rightUid && <i>✓</i>}
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            className="selected"
+                            onClick={() => setGiftTargetUid(String(host.uid || live.ownerUid || ''))}
+                            title={host.displayName || live.hostName || 'Host'}
+                          >
+                            <span>
+                              <img
+                                src={resolveMediaUrl(host.photoURL || '') || '/resources/pardais-party-app-icon.png'}
+                                alt=""
+                                referrerPolicy="no-referrer"
+                              />
+                            </span>
+                            <i>✓</i>
+                          </button>
+                        )}
+                      </div>
+                      <span className="pp-live-gift-target-label">
+                        {isCohost && cohostSession
+                          ? (giftTargetUid === cohostSession.rightUid
+                              ? cohostSession.rightHost?.displayName
+                              : cohostSession.leftHost?.displayName) || 'Host'
+                          : host.displayName || host.username || live.hostName || 'Host'}
+                      </span>
+                    </div>
+
+                    {/* Single Compact Tools Row: Combo Pills + Low/High Sort + Send Gift CTA */}
+                    <div className="party-gift-tools-row">
+                      <div className="party-gift-combo-inline" aria-label="Gift combo multiplier">
+                        {COMBO_OPTIONS.map((qty) => (
+                          <button
+                            type="button"
+                            key={qty}
+                            className={`pp-combo-pill ${selectedCombo === qty ? 'selected' : ''}`}
+                            onClick={() => setSelectedCombo(qty)}
+                          >
+                            ×{qty}
+                          </button>
+                        ))}
+                      </div>
+                      <div className="party-gift-sort-row">
+                        <button
+                          type="button"
+                          className={giftSort === 'asc' ? 'selected' : ''}
+                          onClick={() => setGiftSort('asc')}
+                          title="Low to High"
+                        >
+                          <ArrowUp size={11} /> Low
+                        </button>
+                        <button
+                          type="button"
+                          className={giftSort === 'desc' ? 'selected' : ''}
+                          onClick={() => setGiftSort('desc')}
+                          title="High to Low"
+                        >
+                          <ArrowDown size={11} /> High
+                        </button>
+                      </div>
+                      <button
+                        type="button"
+                        className={`party-gift-send-cta ${!canAffordLiveGift ? 'is-dimmed' : ''}`}
+                        disabled={giftBusy}
+                        onClick={() => {
+                          if (!selectedGift) {
+                            notify('Select a gift first.');
+                            return;
+                          }
+                          if (coinBalance <= 0 || selectedTotal > coinBalance) {
+                            notify('Insufficient coins. Please add coins to send this gift.');
+                            return;
+                          }
+                          void sendSelectedGift();
+                        }}
+                      >
+                        {giftBusy
+                          ? 'Sending…'
+                          : selectedGift
+                            ? `Send${selectedCombo > 1 ? ` ×${selectedCombo}` : ''}`
+                            : 'Send'}
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Spacious 30%+ Height Internally Scrollable Gift Catalog Grid */}
+                  <div className="party-gift-grid">
+                    {sortedGiftCatalog.map((g) => {
+                      const costForCombo = g.coins * selectedCombo;
+                      const unaffordable = costForCombo > coinBalance;
+                      const isSelected = selectedGift?.name === g.name && (selectedGift?.id || '') === (g.id || '');
+                      return (
+                        <button
+                          type="button"
+                          key={g.id || g.name}
+                          className={`${isSelected ? 'selected' : ''} ${unaffordable ? 'is-unaffordable' : ''}`}
+                          onClick={() => setSelectedGift(g)}
+                        >
+                          <span className="party-gift-thumb">
+                            {g.imageUrl ? (
+                              <img src={resolveMediaUrl(g.imageUrl)} alt={g.name} referrerPolicy="no-referrer" />
+                            ) : (
+                              '🎁'
+                            )}
+                          </span>
+                          <b>{g.name}</b>
+                          <small>{g.coins.toLocaleString()} 🪙</small>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </>
+              )}
+            </section>
+          </div>,
+          document.body
+        )}
+
+      {activeGiftAnim?.animationUrl && (
+        <div className="party-gift-animation" key={activeGiftAnim.playKey}>
+          <GiftAnimationPlayer
+            animationUrl={activeGiftAnim.animationUrl}
+            animationType={activeGiftAnim.animationType || 'auto'}
+            opacity={activeGiftAnim.opacity ?? 0.9}
+            volume={activeGiftAnim.volume ?? 1}
+            muted={false}
+            onEnded={() => setActiveGiftAnim(null)}
+            onError={() => setActiveGiftAnim(null)}
+          />
         </div>
       )}
 
@@ -1065,46 +1444,87 @@ export default function LiveViewerConnected({ live, onClose, notify, onVisitProf
         </div>
       )}
 
-      {/* Single Flush-Bottom Transparent Viewer Bar (Matches Mockup Screen 4) */}
-      <div className="solo-viewer-control-panel pp-live-single-bar">
-        <form className="pp-live-composer pp-live-composer-inline" onSubmit={sendComment}>
-          <input
-            disabled={streamEnded}
-            value={comment}
-            onChange={(e) => setComment(e.target.value)}
-            placeholder={editing ? 'Edit comment…' : replyTo ? 'Reply to ' + replyTo.name + '…' : 'Say something…'}
-          />
-          <button type="submit" disabled={!comment.trim() || streamEnded} aria-label="Send comment">
-            <Send />
-          </button>
-        </form>
-        <div className="pp-live-inline-tools">
-          <button
-            type="button"
-            className="pp-live-icon-btn is-heart"
-            onClick={() => void sendHeart()}
-            disabled={streamEnded}
-            aria-label="Send heart"
-          >
-            <Heart size={18} fill="currentColor" />
-          </button>
-          <button
-            type="button"
-            className="pp-live-icon-btn is-gift"
-            onClick={() => setGiftOpen((v) => !v)}
-            disabled={streamEnded}
-            aria-label="Send gift"
-          >
-            <Gift size={18} />
-          </button>
-          <button
-            type="button"
-            className="pp-live-icon-btn"
-            onClick={() => void share()}
-            aria-label="Share live"
-          >
-            <Share2 size={17} />
-          </button>
+      {/* Single Flush-Bottom Transparent Viewer Bar (Floats cleanly above soft keyboard when typing while video stage stays locked) */}
+      <div
+        className={`solo-viewer-control-panel pp-live-single-bar ${commentFocused ? 'is-kb-floating' : ''}`}
+        style={commentFocused ? { bottom: `${keyboardOffset}px` } : undefined}
+      >
+        {(replyTo || editing) && (
+          <div className="pp-live-reply-inline">
+            <span>{editing ? 'Editing your comment' : `Replying to @${replyTo.name}`}</span>
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => {
+                setReplyTo(null);
+                setEditing(null);
+                setComment('');
+              }}
+              aria-label="Cancel"
+            >
+              <X size={13} />
+            </button>
+          </div>
+        )}
+        <div className="pp-live-single-bar-row">
+          <form className="pp-live-composer pp-live-composer-inline" onSubmit={sendComment}>
+            <input
+              ref={commentInputRef}
+              disabled={streamEnded}
+              value={comment}
+              onChange={(e) => setComment(e.target.value)}
+              onFocus={() => {
+                if (commentBlurTimerRef.current) window.clearTimeout(commentBlurTimerRef.current);
+                setCommentFocused(true);
+              }}
+              onBlur={() => {
+                if (commentBlurTimerRef.current) window.clearTimeout(commentBlurTimerRef.current);
+                commentBlurTimerRef.current = window.setTimeout(() => setCommentFocused(false), 120);
+              }}
+              placeholder={editing ? 'Edit comment…' : replyTo ? 'Reply to ' + replyTo.name + '…' : 'Say something…'}
+            />
+            <button
+              type="submit"
+              disabled={!comment.trim() || streamEnded}
+              aria-label="Send comment"
+              onMouseDown={(e) => e.preventDefault()}
+            >
+              <Send />
+            </button>
+          </form>
+          {!commentFocused && (
+            <div className="pp-live-inline-tools">
+              <button
+                type="button"
+                className="pp-live-icon-btn is-heart"
+                onClick={() => void sendHeart()}
+                disabled={streamEnded}
+                aria-label="Send heart"
+              >
+                <Heart size={18} fill="currentColor" />
+              </button>
+              <button
+                type="button"
+                className="pp-live-icon-btn is-gift"
+                onClick={() => {
+                  setGiftClosing(false);
+                  setGiftOpen((v) => !v);
+                }}
+                disabled={streamEnded}
+                aria-label="Send gift"
+              >
+                <Gift size={18} />
+              </button>
+              <button
+                type="button"
+                className="pp-live-icon-btn"
+                onClick={() => void share()}
+                aria-label="Share live"
+              >
+                <Share2 size={17} />
+              </button>
+            </div>
+          )}
         </div>
       </div>
     </section>

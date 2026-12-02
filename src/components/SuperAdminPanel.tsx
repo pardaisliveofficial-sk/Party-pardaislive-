@@ -43,6 +43,7 @@ import {
 import { auth } from '../firebase';
 import { api } from '../lib/apiClient';
 import { isSuperAdminEmail } from '../lib/superAdmin';
+import GiftManagementStudio from './GiftManagementStudio';
 
 type AdminTab =
   | 'dashboard'
@@ -111,7 +112,7 @@ export function SuperAdminPanel({ onClose, onConfigUpdated, notify }: Props) {
   const [userDetailLoading, setUserDetailLoading] = useState(false);
   const [banReason, setBanReason] = useState('');
   const [suspendHours, setSuspendHours] = useState('24');
-  const [editLevel, setEditLevel] = useState('1');
+  const [editLevel, setEditLevel] = useState('0');
   const [editVipLevel, setEditVipLevel] = useState('0');
   const [editVipLabel, setEditVipLabel] = useState('');
   const [editVerified, setEditVerified] = useState(false);
@@ -122,9 +123,9 @@ export function SuperAdminPanel({ onClose, onConfigUpdated, notify }: Props) {
   const [diamondAmount, setDiamondAmount] = useState('500');
   const [freeWalletAmount, setFreeWalletAmount] = useState('5000');
 
-  // 100-Level Economy Manager
+  // 0-100 Level Economy Manager
   const [levelRows, setLevelRows] = useState<any[]>([]);
-  const [levelRange, setLevelRange] = useState<'1-25' | '26-50' | '51-75' | '76-100'>('1-25');
+  const [levelRange, setLevelRange] = useState<'0-25' | '26-50' | '51-75' | '76-100'>('0-25');
   const [levelsSaving, setLevelsSaving] = useState(false);
 
   // Ads Manager
@@ -177,8 +178,6 @@ export function SuperAdminPanel({ onClose, onConfigUpdated, notify }: Props) {
 
   // Gifts
   const [gifts, setGifts] = useState<any[]>([]);
-  const [newGift, setNewGift] = useState({ name: '', coins: '500', category: 'Luxury', imageUrl: '' });
-  const [giftCoinEdits, setGiftCoinEdits] = useState<Record<string, string>>({});
 
   // KYC & Withdrawals
   const [kycSubmissions, setKycSubmissions] = useState<any[]>([]);
@@ -319,11 +318,6 @@ export function SuperAdminPanel({ onClose, onConfigUpdated, notify }: Props) {
           const res = await adminPost('/api/super-admin/gifts/list');
           const list = Array.isArray(res.data?.gifts) ? res.data.gifts : [];
           setGifts(list);
-          const editMap: Record<string, string> = {};
-          list.forEach((g: any) => {
-            editMap[g.id] = String(g.coins || 100);
-          });
-          setGiftCoinEdits(editMap);
         } else if (targetTab === 'kyc_payouts') {
           const [kycRes, wdRes] = await Promise.all([
             adminPost('/api/admin/kyc/list'),
@@ -395,7 +389,7 @@ export function SuperAdminPanel({ onClose, onConfigUpdated, notify }: Props) {
     setSelectedUserId(u.uid);
     setInspectorTab('controls');
     setBanReason(u.banReason || '');
-    setEditLevel(String(u.level || 1));
+    setEditLevel(String(Number(u.level ?? 0)));
     setEditVipLevel(String(u.vipLevel || 0));
     setEditVipLabel(u.vipLabel || '');
     setEditVerified(Boolean(u.verifiedTag));
@@ -635,7 +629,7 @@ export function SuperAdminPanel({ onClose, onConfigUpdated, notify }: Props) {
                   <div className="pp-sa-user-metrics">
                     <span>🪙 <b>{Number(selectedUser.coinBalance || 0).toLocaleString()}</b> Coins</span>
                     <span>💎 <b>{Number(selectedUser.earningDiamonds || 0).toLocaleString()}</b> Diamonds</span>
-                    <span>⭐ <b>Lv.{selectedUser.level || 1}</b> · {selectedUser.vipLabel || 'Member'}</span>
+                    <span>⭐ <b>Lv.{Number(selectedUser.level ?? 0)}</b> · {selectedUser.vipLabel || 'Member'}</span>
                     <span>🎁 Spent: <b>{Number(selectedUser.totalQualifyingCoinsSpent || 0).toLocaleString()}</b></span>
                   </div>
 
@@ -804,10 +798,10 @@ export function SuperAdminPanel({ onClose, onConfigUpdated, notify }: Props) {
                         <h5><Crown size={14} /> Level, VIP &amp; Verification</h5>
                         <div className="pp-sa-three-col">
                           <label>
-                            <span>Level (1-100)</span>
+                            <span>Level (0-100)</span>
                             <input
                               type="number"
-                              min={1}
+                              min={0}
                               max={100}
                               className="pp-sa-input"
                               value={editLevel}
@@ -1182,19 +1176,19 @@ export function SuperAdminPanel({ onClose, onConfigUpdated, notify }: Props) {
             </div>
           )}
 
-          {/* ==================== 2B. 100-LEVEL ECONOMY MANAGER ==================== */}
+          {/* ==================== 2B. 0–100 LEVEL ECONOMY MANAGER ==================== */}
           {tab === 'levels' && (
             <div className="pp-sa-section">
               <div className="pp-sa-card">
                 <div className="pp-sa-card-head">
-                  <h4><Medal size={15} /> 100-Level Spending Economy</h4>
-                  <span>100,000 Coins = PKR 10,000</span>
+                  <h4><Medal size={15} /> 0–100 Level Spending Economy</h4>
+                  <span>1,000 Coins = PKR 100 · Lv.100 = 100M Coins</span>
                 </div>
                 <p className="pp-sa-helper-copy">
-                  Only qualifying coin spending (Live &amp; Party gifts) increases user levels. Admin coin credits, free wallet bonuses, and daily check-ins never alter level progress.
+                  Every new user starts at Level 0 (0 Coins). Only qualifying Live &amp; Party gift spending advances levels up to Level 100 (100,000,000 Coins = PKR 10,000,000). Admin credits, free wallet bonuses, and daily check-ins never alter level progress.
                 </p>
                 <div className="pp-sa-filter-row">
-                  {(['1-25', '26-50', '51-75', '76-100'] as const).map((r) => (
+                  {(['0-25', '26-50', '51-75', '76-100'] as const).map((r) => (
                     <button
                       key={r}
                       type="button"
@@ -1219,9 +1213,10 @@ export function SuperAdminPanel({ onClose, onConfigUpdated, notify }: Props) {
                     const end = Number(endStr);
                     let running = 0;
                     const computed = levelRows.map((row: any, idx: number) => {
-                      const step = idx === 0 ? 0 : Math.max(1000, Math.floor(Number(row.stepCoins || 0)));
+                      const lvl = Number(row.level ?? idx);
+                      const step = lvl === 0 ? 0 : Math.max(100, Math.floor(Number(row.stepCoins || 0)));
                       running += step;
-                      return { ...row, stepCoins: step, totalCoins: running, pkrValue: Math.round(running / 10) };
+                      return { ...row, level: lvl, stepCoins: step, totalCoins: running, pkrValue: Math.round(running / 10) };
                     });
                     return computed
                       .filter((r: any) => r.level >= start && r.level <= end)
@@ -1230,15 +1225,15 @@ export function SuperAdminPanel({ onClose, onConfigUpdated, notify }: Props) {
                           <strong>Lv.{r.level}</strong>
                           <input
                             type="number"
-                            min={r.level === 1 ? 0 : 1000}
-                            disabled={r.level === 1}
+                            min={r.level === 0 ? 0 : 100}
+                            disabled={r.level === 0}
                             className="pp-sa-coin-mini-input"
                             style={{ width: '100%' }}
                             value={r.stepCoins}
                             onChange={(e) => {
                               const nextVal = Math.max(0, Math.floor(Number(e.target.value) || 0));
                               setLevelRows((prev) =>
-                                prev.map((item) => (item.level === r.level ? { ...item, stepCoins: nextVal } : item)),
+                                prev.map((item) => (Number(item.level) === r.level ? { ...item, stepCoins: nextVal } : item)),
                               );
                             }}
                           />
@@ -1249,26 +1244,48 @@ export function SuperAdminPanel({ onClose, onConfigUpdated, notify }: Props) {
                   })()}
                 </div>
 
-                <button
-                  type="button"
-                  className="pp-sa-btn is-primary"
-                  disabled={levelsSaving || !levelRows.length}
-                  onClick={async () => {
-                    setLevelsSaving(true);
-                    try {
-                      const res = await adminPost('/api/super-admin/levels/save', { levels: levelRows });
-                      if (Array.isArray(res.data?.levels)) setLevelRows(res.data.levels);
-                      notify('100-Level thresholds saved & synced across the app!');
-                      onConfigUpdated?.();
-                    } catch (e) {
-                      notify(e instanceof Error ? e.message : 'Could not save level thresholds.');
-                    } finally {
-                      setLevelsSaving(false);
-                    }
-                  }}
-                >
-                  <Save size={14} /> {levelsSaving ? 'Saving 100-Level Config…' : 'Save 100-Level Thresholds'}
-                </button>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 10 }}>
+                  <button
+                    type="button"
+                    className="pp-sa-btn is-primary"
+                    disabled={levelsSaving || !levelRows.length}
+                    onClick={async () => {
+                      setLevelsSaving(true);
+                      try {
+                        const res = await adminPost('/api/super-admin/levels/save', { levels: levelRows });
+                        if (Array.isArray(res.data?.levels)) setLevelRows(res.data.levels);
+                        notify('0–100 Level thresholds saved & synced across the app!');
+                        onConfigUpdated?.();
+                      } catch (e) {
+                        notify(e instanceof Error ? e.message : 'Could not save level thresholds.');
+                      } finally {
+                        setLevelsSaving(false);
+                      }
+                    }}
+                  >
+                    <Save size={14} /> {levelsSaving ? 'Saving 0–100 Level Config…' : 'Save 0–100 Level Thresholds'}
+                  </button>
+                  <button
+                    type="button"
+                    className="pp-sa-btn"
+                    disabled={levelsSaving}
+                    onClick={async () => {
+                      setLevelsSaving(true);
+                      try {
+                        const res = await adminPost('/api/super-admin/levels/save', { resetToOfficial: true });
+                        if (Array.isArray(res.data?.levels)) setLevelRows(res.data.levels);
+                        notify('Official 0–100 Level Chart (Lv.0 = 0, Lv.100 = 100M Coins) applied & synced!');
+                        onConfigUpdated?.();
+                      } catch (e) {
+                        notify(e instanceof Error ? e.message : 'Could not reset level chart.');
+                      } finally {
+                        setLevelsSaving(false);
+                      }
+                    }}
+                  >
+                    Load Official 0–100 Chart
+                  </button>
+                </div>
               </div>
             </div>
           )}
@@ -1832,103 +1849,12 @@ export function SuperAdminPanel({ onClose, onConfigUpdated, notify }: Props) {
 
           {/* ==================== 7. GIFT MANAGEMENT ==================== */}
           {tab === 'gifts' && (
-            <div className="pp-sa-section">
-              <form
-                className="pp-sa-card pp-sa-form"
-                onSubmit={async (e) => {
-                  e.preventDefault();
-                  if (!newGift.name.trim()) return;
-                  await adminPost('/api/super-admin/gifts/save', {
-                    ...newGift,
-                    coins: Number(newGift.coins || 100),
-                    active: true,
-                  });
-                  setNewGift({ name: '', coins: '500', category: 'Luxury', imageUrl: '' });
-                  notify('Gift added to live catalog!');
-                  void loadTab('gifts');
-                }}
-              >
-                <h4><Plus size={14} /> Add New Virtual Gift</h4>
-                <div className="pp-sa-btn-grid">
-                  <input
-                    className="pp-sa-input"
-                    value={newGift.name}
-                    onChange={(e) => setNewGift({ ...newGift, name: e.target.value })}
-                    placeholder="Gift Name (e.g. Royal Crown)"
-                    required
-                  />
-                  <input
-                    type="number"
-                    className="pp-sa-input"
-                    value={newGift.coins}
-                    onChange={(e) => setNewGift({ ...newGift, coins: e.target.value })}
-                    placeholder="Coins Cost"
-                  />
-                </div>
-                <input
-                  className="pp-sa-input"
-                  value={newGift.imageUrl}
-                  onChange={(e) => setNewGift({ ...newGift, imageUrl: e.target.value })}
-                  placeholder="Optional Image URL (/resources/gifts/... or https://...)"
-                />
-                <button type="submit" className="pp-sa-btn is-primary">Add Gift</button>
-              </form>
-
-              <div className="pp-sa-list">
-                {gifts.map((g) => (
-                  <div key={g.id} className="pp-sa-item-row pp-sa-gift-row">
-                    <div>
-                      <b>{g.name}</b>
-                      <small>{g.active ? 'ACTIVE' : 'DISABLED'} · Current: 🪙 {g.coins.toLocaleString()}</small>
-                    </div>
-                    <div className="pp-sa-row-actions">
-                      <input
-                        type="number"
-                        className="pp-sa-coin-mini-input"
-                        value={giftCoinEdits[g.id] ?? String(g.coins)}
-                        onChange={(e) => setGiftCoinEdits({ ...giftCoinEdits, [g.id]: e.target.value })}
-                      />
-                      <button
-                        type="button"
-                        className="pp-sa-mini-btn is-success"
-                        onClick={async () => {
-                          await adminPost('/api/super-admin/gifts/save', {
-                            ...g,
-                            coins: Math.max(1, Math.floor(Number(giftCoinEdits[g.id] || g.coins))),
-                          });
-                          notify(`Updated ${g.name} price.`);
-                          void loadTab('gifts');
-                        }}
-                      >
-                        <Check size={13} />
-                      </button>
-                      <button
-                        type="button"
-                        className="pp-sa-mini-btn"
-                        onClick={async () => {
-                          await adminPost('/api/super-admin/gifts/save', { ...g, active: !g.active });
-                          notify(`${g.name} ${g.active ? 'disabled' : 'enabled'}.`);
-                          void loadTab('gifts');
-                        }}
-                      >
-                        {g.active ? 'Off' : 'On'}
-                      </button>
-                      <button
-                        type="button"
-                        className="pp-sa-mini-btn is-danger"
-                        onClick={async () => {
-                          await adminPost('/api/super-admin/gifts/delete', { id: g.id });
-                          notify(`Deleted gift ${g.name}.`);
-                          void loadTab('gifts');
-                        }}
-                      >
-                        <Trash2 size={13} />
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
+            <GiftManagementStudio
+              gifts={gifts}
+              adminPost={adminPost}
+              onReload={() => loadTab('gifts')}
+              notify={notify}
+            />
           )}
 
           {/* ==================== 8. KYC & PAYOUTS ==================== */}

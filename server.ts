@@ -1,8 +1,9 @@
 import express, { type NextFunction, type Request, type Response } from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { handler, uploadReelViaServerProxy } from './backend/index.ts';
+import { handler, uploadReelViaServerProxy, uploadGiftMediaAsAdmin, fetchGiftMediaByParam, verifyRealtimeAuthToken } from './backend/index.ts';
 import { mountRouter } from './backend/httpRouter.ts';
+import { attachRealtimeWebSocketServer, closeRealtimeWebSocketServer } from './backend/realtimeHub.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -41,7 +42,7 @@ async function startServer() {
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Credentials', 'true');
       res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization,X-Device-Id,X-Reel-Key');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization,X-Device-Id,X-Reel-Key,X-Gift-Kind,X-Gift-Filename');
       if (req.method === 'OPTIONS') {
         res.status(204).end();
         return;
@@ -80,6 +81,79 @@ async function startServer() {
       }
     },
   );
+
+  // Super Admin raw binary upload for Gift PNG thumbnails and SVGA / WebM animations
+  app.post(
+    '/api/super-admin/gifts/upload-media',
+    express.raw({
+      type: ['image/png', 'image/webp', 'image/jpeg', 'video/webm', 'application/octet-stream', '*/*'],
+      limit: '22mb',
+    }),
+    async (req: Request, res: Response) => {
+      try {
+        const authHeader = String(req.headers.authorization || '');
+        const kind = String(req.headers['x-gift-kind'] || req.query?.kind || 'animation').trim();
+        const rawFileName = String(req.headers['x-gift-filename'] || req.query?.filename || '').trim();
+        let fileName = rawFileName;
+        try { fileName = decodeURIComponent(rawFileName); } catch { /* ignore */ }
+        const contentType = String(req.headers['content-type'] || 'application/octet-stream');
+        const bodyBuf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+        const result = await uploadGiftMediaAsAdmin({
+          authorizationHeader: authHeader,
+          kind,
+          fileName,
+          contentType,
+          buffer: bodyBuf,
+        });
+        res.status(200).json(result);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Could not upload gift media.';
+        const status = /sign in/i.test(msg) ? 401 : /super admin/i.test(msg) ? 403 : /must be|empty|too large/i.test(msg) ? 400 : 500;
+        res.status(status).json({ error: msg });
+      }
+    },
+  );
+
+  // Public streaming endpoint for Gift PNG thumbnails and SVGA / WebM animations (with Range support)
+  app.get('/api/gifts/media/:mediaId', async (req: Request, res: Response) => {
+    try {
+      const media = await fetchGiftMediaByParam(String(req.params.mediaId || ''));
+      if (!media) {
+        res.status(404).json({ error: 'Gift media not found.' });
+        return;
+      }
+      const total = media.buffer.length;
+      res.setHeader('Content-Type', media.contentType);
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+      res.setHeader('Access-Control-Allow-Origin', '*');
+
+      const rangeHeader = String(req.headers.range || '');
+      if (rangeHeader && rangeHeader.startsWith('bytes=')) {
+        const [startStr, endStr] = rangeHeader.replace(/^bytes=/, '').split('-');
+        const start = startStr ? Math.max(0, parseInt(startStr, 10)) : 0;
+        const end = endStr ? Math.min(total - 1, parseInt(endStr, 10)) : total - 1;
+        if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= total) {
+          res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
+          return;
+        }
+        const chunk = media.buffer.subarray(start, end + 1);
+        res.status(206);
+        res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+        res.setHeader('Content-Length', String(chunk.length));
+        res.end(chunk);
+        return;
+      }
+
+      res.status(200);
+      res.setHeader('Content-Length', String(total));
+      res.end(media.buffer);
+    } catch (err) {
+      console.error('[GiftMedia GET error]:', err);
+      res.status(500).json({ error: 'Could not load gift media.' });
+    }
+  });
 
   app.use(express.json({ limit: '20mb' }));
   app.use(express.urlencoded({ extended: true, limit: '20mb' }));
@@ -168,12 +242,16 @@ async function startServer() {
     console.log(`Pardais Party server listening on http://0.0.0.0:${PORT} (${isProduction ? 'production' : 'development'})`);
   });
 
+  // Attach real-time WebSocket hub for Active Chat, presence, typing, and instant Push Notifications
+  attachRealtimeWebSocketServer(server, verifyRealtimeAuthToken);
+
   // Graceful shutdown for Railway zero-downtime deploys
   let shuttingDown = false;
   const shutdown = (signal: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(`Received ${signal}, shutting down Pardais Party server gracefully...`);
+    closeRealtimeWebSocketServer();
     server.close(() => {
       process.exit(0);
     });

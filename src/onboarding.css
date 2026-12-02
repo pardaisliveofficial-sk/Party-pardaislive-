@@ -18,3 +18,22 @@
 @keyframes entryRise{from{opacity:0;transform:translateY(18px) scale(.985)}to{opacity:1;transform:translateY(0) scale(1)}}@keyframes entryRibbonFlow{from{transform:translateX(-4%) rotate(-12deg)}to{transform:translateX(4%) rotate(-7deg)}}@keyframes ribbonDrift{from{translate:-3% 0}to{translate:3% 10px}}@keyframes particlePulse{0%,100%{opacity:.25;transform:scale(.7)}50%{opacity:1;transform:scale(1.6)}}@keyframes logoGlow{0%,100%{opacity:.45;transform:scale(.9)}50%{opacity:.95;transform:scale(1.12)}}@keyframes logoFloat{0%,100%{transform:translateY(0)}50%{transform:translateY(-7px)}}@keyframes eqPulse{from{height:6px;opacity:.55}to{height:28px;opacity:1}}@keyframes loadingSweep{from{transform:translateX(-10%)}to{transform:translateX(150%)}}@keyframes featureBob{0%,100%{transform:translateY(0)}50%{transform:translateY(-8px)}}
 @media(max-height:740px){.entry-experience{padding-top:calc(12px + env(safe-area-inset-top));padding-bottom:calc(12px + env(safe-area-inset-bottom))}.entry-logo-wrap{width:164px;height:164px}.welcome-logo{width:148px;height:148px}.auth-logo-wrap{width:118px;height:118px}.welcome-orbit-scene{height:185px;margin-top:12px}.welcome-caption{margin:10px 0 15px}.auth-screen{max-height:calc(100dvh - 18px - env(safe-area-inset-top) - env(safe-area-inset-bottom))}.auth-subtitle{margin-bottom:14px}.auth-divider{margin:13px 0}.auth-switch{margin:12px auto}.auth-consents{gap:8px;padding:9px 2px}}
 @media(prefers-reduced-motion:reduce){.entry-experience *,.entry-experience:before,.entry-experience:after{animation:none!important;transition:none!important}}
+.welcome-dots.is-loading i{width:10px;height:10px;background:#ff5a70;box-shadow:0 0 12px #ff3456;animation:welcomeDotWave 1.05s ease-in-out infinite}
+.welcome-dots.is-loading i:nth-child(2){animation-delay:.18s}
+.welcome-dots.is-loading i:nth-child(3){animation-delay:.36s}
+.welcome-loading-slot{min-height:58px}
+.welcome-cta-reveal{animation:entryRise .35s cubic-bezier(.2,.8,.2,1) both}
+@keyframes welcomeDotWave{0%,80%,100%{opacity:.32;transform:scale(.75) translateY(0);box-shadow:0 0 4px #ff345644}40%{opacity:1;transform:scale(1.22) translateY(-4px);box-shadow:0 0 16px #ff3456}}
+.auth-info{margin:0;padding:10px 12px;border:1px solid #2e8b57;border-radius:11px;background:#0e3322;color:#bbf7d0;font-size:13.5px;text-align:left;line-height:1.45}
+.pp-auth-otp-banner{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:11px 14px;border:1px solid #7c3aed66;border-radius:14px;background:rgba(124,58,237,.16);text-align:left}
+.pp-auth-otp-banner small{display:block;font-size:11px;color:#d8c4e8}
+.pp-auth-otp-banner strong{display:block;font-size:13.5px;color:#fff;word-break:break-all}
+.pp-auth-otp-edit{flex:none;padding:6px 11px;border-radius:9px;border:1px solid #ff4d6d88;background:rgba(255,77,109,.15);color:#ffb3c1;font-size:12px;font-weight:700}
+.pp-auth-otp-input input{letter-spacing:6px;font-weight:800;font-size:18px;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace}
+.pp-auth-resend-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:2px 4px;font-size:12.5px;color:#d8bfc6}
+.pp-auth-resend-row button{border:0;background:none;color:#ff5e78;font-weight:800;font-size:13px;padding:4px 0}
+.pp-auth-resend-row button:disabled{opacity:.5}
+.pp-auth-preview-otp{display:flex;align-items:center;justify-content:space-between;padding:9px 13px;border-radius:11px;border:1px dashed #e879f9;background:rgba(168,85,247,.18);font-size:12.5px;color:#f5d0fe}
+.pp-auth-preview-otp strong{font-size:17px;letter-spacing:4px;color:#fff;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace}
+
+

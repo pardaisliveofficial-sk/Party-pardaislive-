@@ -148,6 +148,25 @@ export const api = {
     request<T>('PATCH', url, body, headers),
   delete: <T = any>(url: string, body?: unknown, headers?: Record<string, string>) =>
     request<T>('DELETE', url, body, headers),
+  postKeepalive: (url: string, body?: unknown) => {
+    try {
+      const targetUrl = resolveApiUrl(url);
+      const isCrossOrigin = Boolean(API_BASE_URL) && targetUrl.startsWith(API_BASE_URL);
+      const deviceId = getClientDeviceId();
+      void fetch(targetUrl, {
+        method: 'POST',
+        keepalive: true,
+        credentials: isCrossOrigin ? 'include' : 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(deviceId ? { 'X-Device-Id': deviceId } : {}),
+        },
+        body: JSON.stringify(body ?? {}),
+      }).catch(() => undefined);
+    } catch {
+      // ignore beacon errors during unload
+    }
+  },
 };
 
 export const ws = {
