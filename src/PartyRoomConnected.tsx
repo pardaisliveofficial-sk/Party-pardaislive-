@@ -23,8 +23,19 @@ import {
 import HostModerationManager from './HostModerationManager';
 import { VerifiedBadge } from './components/VerifiedBadge';
 import { useScreenWakeLock } from './lib/wakeLock';
-import { api } from './lib/apiClient';
+import { useKeyboardOffset } from './lib/useKeyboardOffset';
+import { api, resolveMediaUrl } from './lib/apiClient';
 import { auth } from './firebase';
+import GiftAnimationPlayer, { resolveGiftAnimationType } from './components/GiftAnimationPlayer';
+import {
+  hasGiftBeenPlayed,
+  markGiftPlayed,
+  markGiftsPlayed,
+} from './lib/giftPlaybackTracker';
+import RoomMusicDrawer, {
+  type MusicPlaybackMode,
+  type SharedMusicTrack,
+} from './components/RoomMusicDrawer';
 import {
   Mic,
   MicOff,
@@ -52,10 +63,6 @@ import {
   ArrowUp,
   ArrowDown,
   LogOut,
-  Search,
-  Play,
-  Pause,
-  Square,
   Eye,
   Heart,
   UserMinus,
@@ -71,7 +78,6 @@ import {
   ExternalLink,
   Eraser,
   Sparkles,
-  Upload,
 } from 'lucide-react';
 
 import bgMoonlightImg from './assets/images/party_bg_moonlight_1796032284245.jpg';
@@ -122,20 +128,7 @@ type RoomBgId =
 type SeatFrameId = 'sun' | 'moon' | 'aurora' | 'lotus' | 'ruby' | 'crown' | 'cyber' | 'crystal';
 type SeatBaseStyleId = 'crystal' | 'gold' | 'neon' | 'velvet';
 
-type MusicTrack = {
-  id: string;
-  title: string;
-  artist: string;
-  album?: string;
-  artwork?: string;
-  previewUrl: string;
-  durationMs?: number;
-  playing?: boolean;
-  sourceType?: 'catalog' | 'local' | 'rtc';
-  controllerUid?: string;
-  controllerName?: string;
-  controllerSeat?: number | null;
-  version?: number;
+type MusicTrack = SharedMusicTrack & {
   startedAt?: number;
 };
 
@@ -233,17 +226,6 @@ const SEAT_BASE_STYLES: { id: SeatBaseStyleId; label: string }[] = [
   { id: 'velvet', label: 'Velvet' },
 ];
 
-const QUICK_MUSIC_GENRES = [
-  'Atif Aslam',
-  'Arijit Singh',
-  'Coke Studio',
-  'Talha Anjum',
-  'Punjabi Hits',
-  'Rahat Fateh Ali',
-  'Lo-Fi Chill',
-  'English Pop',
-];
-
 function normalizeSeatFrame(raw?: string): SeatFrameId {
   const valid: SeatFrameId[] = ['sun', 'moon', 'aurora', 'lotus', 'ruby', 'crown', 'cyber', 'crystal'];
   return valid.includes(raw as SeatFrameId) ? (raw as SeatFrameId) : 'sun';
@@ -280,13 +262,6 @@ function formatVipBadge(raw?: string | number): string {
   const text = String(raw || '').trim();
   if (!text || text.toLowerCase() === 'member' || text === '0' || text.toLowerCase() === 'none') return '';
   return text.toUpperCase().startsWith('VIP') ? text.toUpperCase() : `VIP ${text.toUpperCase()}`;
-}
-
-function formatTrackTime(ms?: number): string {
-  const secs = Math.max(0, Math.round((ms || 30000) / 1000));
-  const m = Math.floor(secs / 60);
-  const s = secs % 60;
-  return `${m}:${String(s).padStart(2, '0')}`;
 }
 
 function RoyalPalaceBackdropSvg() {
@@ -524,7 +499,6 @@ export default function PartyRoomConnected({
   const rtcCredsRef = useRef<{ appId: string; channel: string; token: string; uid: number } | null>(null);
   const micRef = useRef<IMicrophoneAudioTrack | null>(null);
   const rtcMusicTrackRef = useRef<IBufferSourceAudioTrack | null>(null);
-  const musicFileInputRef = useRef<HTMLInputElement | null>(null);
   const remoteAudioTracksRef = useRef<Map<string, IRemoteAudioTrack>>(new Map());
   const subscribedUidsRef = useRef<Set<string>>(new Set());
   const speakerOnRef = useRef(true);
@@ -604,6 +578,11 @@ export default function PartyRoomConnected({
   const [roomMusic, setRoomMusic] = useState<MusicTrack | null>(null);
   const [rtcMusicPublishing, setRtcMusicPublishing] = useState(false);
   const [musicVolume, setMusicVolume] = useState(0.55);
+  const [musicPlaybackMode, setMusicPlaybackMode] = useState<MusicPlaybackMode>('full');
+  const [musicCurrentSec, setMusicCurrentSec] = useState(0);
+  const [musicDurationSec, setMusicDurationSec] = useState(0);
+  const [musicBusyTrackId, setMusicBusyTrackId] = useState<string | null>(null);
+  const rtcEndHandledRef = useRef<string>('');
 
   // Chat, Notices, Level-Up Celebrations & Double-Tap Hearts
   const [chat, setChat] = useState('');
@@ -616,6 +595,23 @@ export default function PartyRoomConnected({
   const seenLevelUpIds = useRef<Set<string>>(new Set());
   const [replyTo, setReplyTo] = useState<any>(null);
   const [editing, setEditing] = useState<any>(null);
+  const { keyboardOffset, stableHeight } = useKeyboardOffset(true);
+  const commentInputRef = useRef<HTMLInputElement>(null);
+  const chatMessagesRef = useRef<HTMLDivElement>(null);
+  const commentBlurTimerRef = useRef<number | null>(null);
+  const [commentFocused, setCommentFocused] = useState(false);
+
+  useEffect(() => {
+    const el = chatMessagesRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+  }, [comments.length]);
+
+  useEffect(() => {
+    return () => {
+      if (commentBlurTimerRef.current) window.clearTimeout(commentBlurTimerRef.current);
+    };
+  }, []);
 
   // Gifts & Room Lifecycle Modals
   const [closeRoomConfirmOpen, setCloseRoomConfirmOpen] = useState(false);
@@ -653,8 +649,75 @@ export default function PartyRoomConnected({
   const giftComboResetTimer = useRef<number | null>(null);
   const [giftBanner, setGiftBanner] = useState<any>(null);
   const seenGiftIds = useRef<Set<string>>(new Set());
+  const hasHydratedGiftsRef = useRef<boolean>(false);
+  const enteredRoomAtMsRef = useRef<number>(Date.now());
+  const giftBannerTimerRef = useRef<number | null>(null);
+  const isMountedRef = useRef<boolean>(true);
 
-  const token = async () => auth.currentUser?.getIdToken();
+  const cachedTokenRef = useRef<string>('');
+  const hasLeftRef = useRef<boolean>(false);
+
+  // Reset per-visit gift playback state on room entry and immediately stop local animations on exit/unmount
+  useEffect(() => {
+    isMountedRef.current = true;
+    hasHydratedGiftsRef.current = false;
+    enteredRoomAtMsRef.current = Date.now();
+    seenGiftIds.current.clear();
+    setGiftAnimation(null);
+    setGiftAnimationQueue([]);
+    setGiftBanner(null);
+    return () => {
+      isMountedRef.current = false;
+      if (giftBannerTimerRef.current !== null) {
+        window.clearTimeout(giftBannerTimerRef.current);
+        giftBannerTimerRef.current = null;
+      }
+      if (giftComboResetTimer.current !== null) {
+        window.clearTimeout(giftComboResetTimer.current);
+        giftComboResetTimer.current = null;
+      }
+      setGiftAnimation(null);
+      setGiftAnimationQueue([]);
+      setGiftBanner(null);
+    };
+  }, [roomId]);
+
+  const token = async () => {
+    const t = await auth.currentUser?.getIdToken();
+    if (t) cachedTokenRef.current = t;
+    return t;
+  };
+
+  useEffect(() => {
+    let alive = true;
+    const refreshToken = () => {
+      void auth.currentUser
+        ?.getIdToken()
+        .then((t) => {
+          if (alive && t) cachedTokenRef.current = t;
+        })
+        .catch(() => undefined);
+    };
+    refreshToken();
+    const timer = window.setInterval(refreshToken, 10 * 60 * 1000);
+    const sendGracefulLeave = () => {
+      if (hasLeftRef.current || ejectedRef.current || !cachedTokenRef.current) return;
+      hasLeftRef.current = true;
+      api.postKeepalive('/api/party/room/leave', {
+        firebaseToken: cachedTokenRef.current,
+        roomId,
+        graceful: true,
+      });
+    };
+    window.addEventListener('pagehide', sendGracefulLeave);
+    window.addEventListener('beforeunload', sendGracefulLeave);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+      window.removeEventListener('pagehide', sendGracefulLeave);
+      window.removeEventListener('beforeunload', sendGracefulLeave);
+    };
+  }, [roomId]);
 
   // Cleanly publish real device microphone via Agora with AEC/ANS/AGC + mobile fallback
   const startLocalMicTransmission = async (): Promise<{
@@ -828,24 +891,29 @@ export default function PartyRoomConnected({
     }
   }, [musicVolume, speakerOn]);
 
-  // Synchronized fallback playback for catalog tracks when not already published locally via RTC
+  // Synchronized fallback playback for catalog full-length tracks when not already streamed over Agora RTC
   useEffect(() => {
     const audio = musicAudioRef.current;
     if (!audio) return;
     audio.volume = musicVolume;
-    audio.muted = !speakerOn || rtcMusicPublishing;
+    const isRemoteRtcStream = Boolean(activeMusicTrack?.rtcPublished) && activeMusicTrack?.controllerUid !== auth.currentUser?.uid;
+    const songUrl = activeMusicTrack?.fullUrl || activeMusicTrack?.previewUrl || '';
+    audio.muted = !speakerOn || rtcMusicPublishing || isRemoteRtcStream;
     if (
       !activeMusicTrack ||
-      !activeMusicTrack.previewUrl ||
+      !songUrl ||
       activeMusicTrack.sourceType === 'local' ||
-      rtcMusicPublishing
+      rtcMusicPublishing ||
+      isRemoteRtcStream
     ) {
       audio.pause();
       if (audio.src) audio.removeAttribute('src');
       return;
     }
-    if (audio.src !== activeMusicTrack.previewUrl) {
-      audio.src = activeMusicTrack.previewUrl;
+    if (audio.src !== songUrl) {
+      audio.src = songUrl;
+      setMusicCurrentSec(0);
+      setMusicDurationSec(activeMusicTrack.durationMs ? Math.floor(activeMusicTrack.durationMs / 1000) : 0);
     }
     if (activeMusicTrack.playing !== false) {
       void audio.play().catch(() => undefined);
@@ -854,14 +922,58 @@ export default function PartyRoomConnected({
     }
   }, [
     activeMusicTrack?.id,
+    activeMusicTrack?.fullUrl,
     activeMusicTrack?.previewUrl,
     activeMusicTrack?.playing,
     activeMusicTrack?.sourceType,
+    activeMusicTrack?.rtcPublished,
+    activeMusicTrack?.controllerUid,
     activeMusicTrack?.version,
     musicVolume,
     speakerOn,
     rtcMusicPublishing,
   ]);
+
+  // Live progress tracker when publishing full-length audio over Agora RTC
+  useEffect(() => {
+    if (!rtcMusicPublishing || !rtcMusicTrackRef.current || !activeMusicTrack) return;
+    const timer = window.setInterval(() => {
+      const rtcTrack = rtcMusicTrackRef.current;
+      if (!rtcTrack) return;
+      try {
+        const cur = Number(rtcTrack.getCurrentTime?.() || 0);
+        const dur = Number(rtcTrack.duration || (activeMusicTrack.durationMs ? activeMusicTrack.durationMs / 1000 : 0));
+        if (Number.isFinite(cur)) setMusicCurrentSec(cur);
+        if (Number.isFinite(dur) && dur > 0) setMusicDurationSec(dur);
+        const trackKey = `${activeMusicTrack.id}:${activeMusicTrack.version || 0}`;
+        if (
+          dur > 1 &&
+          cur >= dur - 0.35 &&
+          activeMusicTrack.playing !== false &&
+          rtcEndHandledRef.current !== trackKey
+        ) {
+          rtcEndHandledRef.current = trackKey;
+          if (musicPlaybackMode === 'loop') {
+            try {
+              rtcTrack.seekAudioBuffer(0);
+              rtcEndHandledRef.current = '';
+            } catch { /* ignore */ }
+          } else if (musicPlaybackMode === 'autonext') {
+            const idx = musicResults.findIndex((t) => t.id === activeMusicTrack.id);
+            if (idx >= 0 && musicResults.length > 1) {
+              const nextTrack = musicResults[(idx + 1) % musicResults.length];
+              void handlePlayTrack(nextTrack);
+            }
+          } else {
+            // Full Song mode: complete cleanly without jumping to another track
+            try { rtcTrack.pauseProcessAudioBuffer(); } catch { /* ignore */ }
+            setRoomMusic((prev) => (prev ? { ...prev, playing: false } : prev));
+          }
+        }
+      } catch { /* ignore */ }
+    }, 500);
+    return () => window.clearInterval(timer);
+  }, [rtcMusicPublishing, activeMusicTrack?.id, activeMusicTrack?.version, activeMusicTrack?.playing, musicPlaybackMode, musicResults]);
 
   const searchMusic = async (queryText?: string) => {
     const q = (queryText ?? musicQuery).trim() || 'Atif Aslam';
@@ -871,7 +983,7 @@ export default function PartyRoomConnected({
       const res = await api.get('/api/party/music/search?q=' + encodeURIComponent(q));
       const tracks = Array.isArray(res.data?.tracks) ? res.data.tracks : [];
       setMusicResults(tracks);
-      if (!tracks.length) setMusicError('No playable songs found for "' + q + '". Try another artist or song name.');
+      if (!tracks.length) setMusicError('No full songs found for "' + q + '". Try another artist or song name.');
     } catch (e) {
       setMusicError(e instanceof Error ? e.message : 'Could not search songs right now.');
     } finally {
@@ -897,38 +1009,56 @@ export default function PartyRoomConnected({
       notify('Only the host or seated guests can play music for the room.');
       return;
     }
+    setMusicBusyTrackId(track.id);
+    rtcEndHandledRef.current = '';
     await stopLocalRtcMusic();
+    const songUrl = track.fullUrl || track.previewUrl;
+    let publishedViaRtc = false;
     try {
+      // Try publishing real full-length RTC music stream alongside mic; falls back cleanly to full-song <audio>
+      if (clientRef.current && clientRef.current.connectionState === 'CONNECTED' && songUrl) {
+        await clientRef.current.setClientRole('host').catch(() => undefined);
+        const published = await startSharedRtcMusicTrack(
+          clientRef.current,
+          songUrl,
+          Math.max(12, Math.round(musicVolume * 70)),
+          musicPlaybackMode === 'loop',
+        );
+        if (published) {
+          rtcMusicTrackRef.current = published;
+          setRtcMusicPublishing(true);
+          publishedViaRtc = true;
+        }
+      }
+      setMusicCurrentSec(0);
+      setMusicDurationSec(track.durationMs ? Math.floor(track.durationMs / 1000) : 0);
       const firebaseToken = await token();
       const res = await api.post('/api/party/room/music', {
         firebaseToken,
         roomId,
         action: 'play',
         sourceType: 'catalog',
-        track: { ...track, playing: true },
+        rtcPublished: publishedViaRtc,
+        track: { ...track, fullUrl: songUrl, previewUrl: songUrl, playing: true },
       });
-      const synced = res.data?.music || { ...track, playing: true, sourceType: 'catalog' };
+      const synced = res.data?.music || {
+        ...track,
+        fullUrl: songUrl,
+        previewUrl: songUrl,
+        playing: true,
+        sourceType: 'catalog',
+        rtcPublished: publishedViaRtc,
+      };
       setRoomMusic(synced);
-      // Try publishing real RTC music stream alongside mic; falls back gracefully to synced <audio> if CORS blocks buffer fetch
-      if (clientRef.current && clientRef.current.connectionState === 'CONNECTED') {
-        await clientRef.current.setClientRole('host').catch(() => undefined);
-        const published = await startSharedRtcMusicTrack(
-          clientRef.current,
-          track.previewUrl,
-          Math.max(12, Math.round(musicVolume * 70)),
-        );
-        if (published) {
-          rtcMusicTrackRef.current = published;
-          setRtcMusicPublishing(true);
-        }
-      }
       notify(
         res.data?.handedOver
           ? `You took over room music: "${track.title}"`
-          : `Playing "${track.title}" for everyone in the room`,
+          : `Playing full song "${track.title}" for everyone`,
       );
     } catch (e) {
       notify(e instanceof Error ? e.message : 'Could not start room music.');
+    } finally {
+      setMusicBusyTrackId(null);
     }
   };
 
@@ -948,6 +1078,7 @@ export default function PartyRoomConnected({
       notify('Wait for live voice stage to connect before broadcasting a local audio file.');
       return;
     }
+    rtcEndHandledRef.current = '';
     await stopLocalRtcMusic();
     try {
       await clientRef.current.setClientRole('host').catch(() => undefined);
@@ -955,6 +1086,7 @@ export default function PartyRoomConnected({
         clientRef.current,
         file,
         Math.max(12, Math.round(musicVolume * 70)),
+        musicPlaybackMode === 'loop',
       );
       if (!published) {
         notify('Could not decode that audio file. Please try an MP3, WAV, or M4A track.');
@@ -962,6 +1094,9 @@ export default function PartyRoomConnected({
       }
       rtcMusicTrackRef.current = published;
       setRtcMusicPublishing(true);
+      setMusicCurrentSec(0);
+      const durSec = Number(published.duration || 0);
+      setMusicDurationSec(durSec > 0 ? Math.floor(durSec) : 0);
       const cleanTitle = file.name.replace(/\.[^/.]+$/, '').slice(0, 90) || 'Local Track';
       const firebaseToken = await token();
       const res = await api.post('/api/party/room/music', {
@@ -969,15 +1104,18 @@ export default function PartyRoomConnected({
         roomId,
         action: 'play',
         sourceType: 'local',
+        rtcPublished: true,
         track: {
           id: 'local_' + Date.now(),
           title: cleanTitle,
           artist: myProfile.name || (isHost ? 'Host' : 'Seated Guest'),
           previewUrl: '',
+          durationMs: durSec > 0 ? Math.round(durSec * 1000) : 0,
+          isFullSong: true,
         },
       });
       setRoomMusic(res.data?.music || null);
-      notify(`Broadcasting "${cleanTitle}" live to the whole room`);
+      notify(`Broadcasting full track "${cleanTitle}" live to the whole room`);
     } catch (e) {
       await stopLocalRtcMusic();
       notify(e instanceof Error ? e.message : 'Could not play local audio.');
@@ -989,9 +1127,24 @@ export default function PartyRoomConnected({
     const nextPlaying = activeMusicTrack.playing === false;
     if (rtcMusicTrackRef.current) {
       try {
-        if (nextPlaying) rtcMusicTrackRef.current.resumeProcessAudioBuffer();
-        else rtcMusicTrackRef.current.pauseProcessAudioBuffer();
+        if (nextPlaying) {
+          if (musicDurationSec > 1 && musicCurrentSec >= musicDurationSec - 0.5) {
+            rtcMusicTrackRef.current.seekAudioBuffer(0);
+            setMusicCurrentSec(0);
+            rtcEndHandledRef.current = '';
+          }
+          rtcMusicTrackRef.current.resumeProcessAudioBuffer();
+        } else {
+          rtcMusicTrackRef.current.pauseProcessAudioBuffer();
+        }
       } catch { /* ignore */ }
+    } else if (musicAudioRef.current) {
+      if (nextPlaying) {
+        if (musicAudioRef.current.ended) musicAudioRef.current.currentTime = 0;
+        void musicAudioRef.current.play().catch(() => undefined);
+      } else {
+        musicAudioRef.current.pause();
+      }
     }
     try {
       const firebaseToken = await token();
@@ -1000,6 +1153,7 @@ export default function PartyRoomConnected({
         roomId,
         action: nextPlaying ? 'play' : 'pause',
         sourceType: activeMusicTrack.sourceType || 'catalog',
+        rtcPublished: rtcMusicPublishing || Boolean(activeMusicTrack.rtcPublished),
         track: activeMusicTrack,
       });
       if (res.data?.music !== undefined) setRoomMusic(res.data.music);
@@ -1011,6 +1165,8 @@ export default function PartyRoomConnected({
   const handleStopMusic = async () => {
     if (!canControlMusic) return;
     await stopLocalRtcMusic();
+    setMusicCurrentSec(0);
+    setMusicDurationSec(0);
     try {
       const firebaseToken = await token();
       await api.post('/api/party/room/music', { firebaseToken, roomId, action: 'stop' });
@@ -1021,10 +1177,34 @@ export default function PartyRoomConnected({
     }
   };
 
+  const handleSeekMusic = (sec: number) => {
+    const target = Math.max(0, Math.floor(sec));
+    setMusicCurrentSec(target);
+    rtcEndHandledRef.current = '';
+    if (rtcMusicTrackRef.current) {
+      try {
+        rtcMusicTrackRef.current.seekAudioBuffer(target);
+      } catch { /* ignore */ }
+    }
+    if (musicAudioRef.current && musicAudioRef.current.src) {
+      try {
+        musicAudioRef.current.currentTime = target;
+      } catch { /* ignore */ }
+    }
+  };
+
   const handleTrackEnded = () => {
     if (!activeMusicTrack) return;
     const isMyControlledTrack = activeMusicTrack.controllerUid === auth.currentUser?.uid;
-    if (canControlMusic && isMyControlledTrack) {
+    if (musicPlaybackMode === 'loop') {
+      if (musicAudioRef.current && activeMusicTrack.playing !== false) {
+        musicAudioRef.current.currentTime = 0;
+        setMusicCurrentSec(0);
+        void musicAudioRef.current.play().catch(() => undefined);
+      }
+      return;
+    }
+    if (musicPlaybackMode === 'autonext' && canControlMusic && isMyControlledTrack) {
       const idx = musicResults.findIndex((t) => t.id === activeMusicTrack.id);
       if (idx >= 0 && musicResults.length > 1) {
         const nextTrack = musicResults[(idx + 1) % musicResults.length];
@@ -1032,54 +1212,96 @@ export default function PartyRoomConnected({
         return;
       }
     }
-    if (musicAudioRef.current && activeMusicTrack.playing !== false) {
+    // Full Song mode: complete the full song cleanly without jumping to short clips
+    if (musicAudioRef.current) {
+      musicAudioRef.current.pause();
       musicAudioRef.current.currentTime = 0;
-      void musicAudioRef.current.play().catch(() => undefined);
+    }
+    setMusicCurrentSec(0);
+    setRoomMusic((prev) => (prev ? { ...prev, playing: false } : prev));
+    if (canControlMusic && isMyControlledTrack) {
+      void token()
+        .then((firebaseToken) =>
+          api.post('/api/party/room/music', {
+            firebaseToken,
+            roomId,
+            action: 'pause',
+            sourceType: activeMusicTrack.sourceType || 'catalog',
+            rtcPublished: false,
+            track: activeMusicTrack,
+          }),
+        )
+        .catch(() => undefined);
     }
   };
 
-  const getGiftPlaybackUrl = async (url: string) => {
-    if (!url || url.startsWith('blob:')) return url;
-    const existing = giftObjectUrls.current.get(url);
+  const getGiftPlaybackUrl = async (url: string, animationType?: string) => {
+    const resolved = resolveMediaUrl(url);
+    if (!resolved || resolved.startsWith('blob:')) return resolved;
+    // SVGA files are parsed via fetch/XHR inside svgaplayerweb — keep direct resolved URL with .svga extension
+    if (resolveGiftAnimationType(resolved, animationType) === 'svga') {
+      return resolved;
+    }
+    const existing = giftObjectUrls.current.get(resolved);
     if (existing) return existing;
-    const running = giftCacheJobs.current.get(url);
+    const running = giftCacheJobs.current.get(resolved);
     if (running) return running;
     const job = (async () => {
       try {
         if ('caches' in window) {
           const cache = await caches.open('pardais-party-gift-media-v1');
-          let response = await cache.match(url);
+          let response = await cache.match(resolved);
           if (!response) {
-            response = await fetch(url, { credentials: 'same-origin' });
-            if (response.ok) await cache.put(url, response.clone());
+            response = await fetch(resolved, { credentials: 'same-origin' });
+            if (response.ok) await cache.put(resolved, response.clone());
           }
           if (response?.ok) {
             const objectUrl = URL.createObjectURL(await response.blob());
-            giftObjectUrls.current.set(url, objectUrl);
+            giftObjectUrls.current.set(resolved, objectUrl);
             return objectUrl;
           }
         }
       } catch { /* fallback */ }
-      return url;
+      return resolved;
     })();
-    giftCacheJobs.current.set(url, job);
+    giftCacheJobs.current.set(resolved, job);
     const result = await job;
-    giftCacheJobs.current.delete(url);
+    giftCacheJobs.current.delete(resolved);
     return result;
   };
 
   const showGiftAnimation = (gift: any) => {
+    if (hasLeftRef.current || !isMountedRef.current) return;
     const source = String(gift?.animationUrl || gift?.webmUrl || '');
     if (!source) return;
-    setGiftAnimationQueue((queue) => [...queue, { ...gift, animationUrl: source }]);
+    const matched = giftCatalog.find((c: any) => c.id === gift?.giftId || c.id === gift?.id);
+    const animationType = resolveGiftAnimationType(source, gift?.animationType || matched?.animationType);
+    const opacity = Number.isFinite(Number(gift?.opacity))
+      ? Number(gift.opacity)
+      : Number.isFinite(Number(matched?.opacity))
+        ? Number(matched.opacity)
+        : 0.9;
+    const volume = Number.isFinite(Number(gift?.volume))
+      ? Number(gift.volume)
+      : Number.isFinite(Number(matched?.volume))
+        ? Number(matched.volume)
+        : 1;
+    setGiftAnimationQueue((queue) => {
+      if (gift?.id && queue.some((item) => item?.id === gift.id)) return queue;
+      return [
+        ...queue,
+        { ...gift, animationUrl: source, animationType, opacity, volume },
+      ];
+    });
   };
 
   useEffect(() => {
+    if (hasLeftRef.current || !isMountedRef.current) return;
     if (giftAnimation || !giftAnimationQueue.length) return;
     let cancelled = false;
     const next = giftAnimationQueue[0];
-    void getGiftPlaybackUrl(next.animationUrl).then((playbackUrl) => {
-      if (cancelled) return;
+    void getGiftPlaybackUrl(next.animationUrl, next.animationType).then((playbackUrl) => {
+      if (cancelled || hasLeftRef.current || !isMountedRef.current) return;
       setGiftAnimation({ ...next, animationUrl: playbackUrl });
       setGiftAnimationQueue((queue) => queue.slice(1));
     });
@@ -1089,7 +1311,12 @@ export default function PartyRoomConnected({
   const unlockGiftAudio = () => {
     giftAudioUnlocked.current = true;
     const video = document.querySelector('.party-gift-animation video') as HTMLVideoElement | null;
-    if (video) { video.muted = false; video.volume = 1; void video.play().catch(() => undefined); }
+    if (video) {
+      const targetVol = Number.isFinite(Number(giftAnimation?.volume)) ? Math.min(1, Math.max(0, Number(giftAnimation.volume))) : 1;
+      video.volume = targetVol;
+      video.muted = targetVol <= 0;
+      void video.play().catch(() => undefined);
+    }
   };
 
   // Real-Time Room Join + Production Agora Audio Pipeline
@@ -1314,7 +1541,7 @@ export default function PartyRoomConnected({
       setGiftCacheStatus('Preparing gift animations…');
       for (const gift of giftCatalog) {
         if (cancelled) return;
-        if (gift.animationUrl) await getGiftPlaybackUrl(gift.animationUrl);
+        if (gift.animationUrl) await getGiftPlaybackUrl(gift.animationUrl, gift.animationType);
         ready += 1;
         if (!cancelled) setGiftCacheStatus(ready === giftCatalog.length ? 'Gift animations ready for fast playback' : 'Preparing gifts ' + ready + '/' + giftCatalog.length);
       }
@@ -1389,7 +1616,7 @@ export default function PartyRoomConnected({
         }
         if (state.data.roomTitle) setLiveRoomTitle(String(state.data.roomTitle));
         if (state.data.coverUrl !== undefined) setRoomCoverUrl(String(state.data.coverUrl || ''));
-        setViewerCount(Math.max(1, Number(state.data.viewerCount || serverMembers.length + 1)));
+        setViewerCount(Math.max(0, Number(state.data.viewerCount ?? serverMembers.length)));
         if (typeof state.data.heartCount === 'number') {
           setHeartCount((prev) => Math.max(prev, Number(state.data.heartCount)));
         }
@@ -1448,14 +1675,53 @@ export default function PartyRoomConnected({
         setComments(chatData.data.comments || []);
 
         const incomingGifts = Array.isArray(state.data.latestGifts) ? state.data.latestGifts : [];
-        incomingGifts.forEach((gift: any) => {
-          if (!gift.id || seenGiftIds.current.has(gift.id)) return;
-          seenGiftIds.current.add(gift.id);
-          if (gift.senderUid === currentUid) return;
-          void showGiftAnimation(gift);
-          setGiftBanner(gift);
-          window.setTimeout(() => setGiftBanner((current: any) => current?.id === gift.id ? null : current), 4600);
-        });
+        if (!hasHydratedGiftsRef.current) {
+          // Initial snapshot on room join / re-join: silently mark all pre-existing
+          // broadcast gifts as seen so historical gifts NEVER replay upon entry or re-entry.
+          const existingIds: string[] = [];
+          incomingGifts.forEach((gift: any) => {
+            if (gift?.id) {
+              seenGiftIds.current.add(gift.id);
+              existingIds.push(gift.id);
+            }
+          });
+          if (existingIds.length) markGiftsPlayed(roomId, existingIds);
+          hasHydratedGiftsRef.current = true;
+        } else {
+          // Play brand-new live gifts strictly once each in chronological order
+          const orderedGifts = [...incomingGifts].reverse();
+          orderedGifts.forEach((gift: any) => {
+            if (!gift?.id) return;
+            if (seenGiftIds.current.has(gift.id) || hasGiftBeenPlayed(roomId, gift.id)) {
+              seenGiftIds.current.add(gift.id);
+              return;
+            }
+            seenGiftIds.current.add(gift.id);
+            markGiftPlayed(roomId, gift.id);
+
+            // Never play gifts created before this user entered the room
+            const giftCreatedMs = Number(
+              gift.createdAtMs || (gift.createdAt ? Date.parse(gift.createdAt) : 0),
+            );
+            if (giftCreatedMs > 0 && giftCreatedMs < enteredRoomAtMsRef.current - 2000) {
+              return;
+            }
+
+            // Sender already played their own gift once on send
+            if (gift.senderUid === currentUid) return;
+            if (hasLeftRef.current || !isMountedRef.current) return;
+
+            void showGiftAnimation(gift);
+            setGiftBanner(gift);
+            if (giftBannerTimerRef.current !== null) {
+              window.clearTimeout(giftBannerTimerRef.current);
+            }
+            giftBannerTimerRef.current = window.setTimeout(
+              () => setGiftBanner((current: any) => (current?.id === gift.id ? null : current)),
+              4600,
+            );
+          });
+        }
 
         // Deduplicated real-time Joining Announcement
         if (state.data.latestEntry?.id && !seenEntryIds.current.has(state.data.latestEntry.id)) {
@@ -1634,6 +1900,16 @@ export default function PartyRoomConnected({
   };
 
   const leave = async () => {
+    hasLeftRef.current = true;
+    // Immediately stop all local gift animations & banners for the leaving user
+    // (gifts remain active in the broadcast for everyone still inside the room)
+    if (giftBannerTimerRef.current !== null) {
+      window.clearTimeout(giftBannerTimerRef.current);
+      giftBannerTimerRef.current = null;
+    }
+    setGiftAnimation(null);
+    setGiftAnimationQueue([]);
+    setGiftBanner(null);
     if (musicAudioRef.current) {
       musicAudioRef.current.pause();
     }
@@ -1642,7 +1918,7 @@ export default function PartyRoomConnected({
     const activeClient = clientRef.current;
     clientRef.current = null;
     await safeLeaveAgoraClient(activeClient);
-    const firebaseToken = await token();
+    const firebaseToken = (await token()) || cachedTokenRef.current;
     if (firebaseToken) {
       await api.post('/api/party/room/leave', { firebaseToken, roomId }).catch(() => undefined);
     }
@@ -1651,22 +1927,29 @@ export default function PartyRoomConnected({
 
   const sendComment = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!chat.trim()) return;
+    const textToSend = chat.trim();
+    if (!textToSend) return;
+    const activeEditing = editing;
+    const activeReply = replyTo;
+    // Immediately dismiss soft keyboard and reset comment bar to its resting slot
+    if (commentBlurTimerRef.current) window.clearTimeout(commentBlurTimerRef.current);
+    commentInputRef.current?.blur();
+    setCommentFocused(false);
+    setChat('');
+    setEditing(null);
+    setReplyTo(null);
     try {
       const firebaseToken = await token();
-      if (editing) {
-        await api.post('/api/party/room/comment/update', { firebaseToken, roomId, commentId: editing.id, text: chat.trim() });
+      if (activeEditing) {
+        await api.post('/api/party/room/comment/update', { firebaseToken, roomId, commentId: activeEditing.id, text: textToSend });
       } else {
         await api.post('/api/party/room/comment', {
           firebaseToken,
           roomId,
-          text: chat.trim(),
-          replyTo: replyTo ? { id: replyTo.id, uid: replyTo.uid, name: replyTo.name, text: replyTo.text } : null,
+          text: textToSend,
+          replyTo: activeReply ? { id: activeReply.id, uid: activeReply.uid, name: activeReply.name, text: activeReply.text } : null,
         });
       }
-      setChat('');
-      setEditing(null);
-      setReplyTo(null);
       const r = await api.get('/api/party/room/comments/' + roomId + '?limit=80');
       setComments(r.data.comments || []);
     } catch (e) { notify(e instanceof Error ? e.message : 'Comment could not be sent.'); }
@@ -2020,9 +2303,20 @@ export default function PartyRoomConnected({
           }
           const sentGifts = Array.isArray(response.data?.gifts) ? response.data.gifts : (response.data?.gift ? [response.data.gift] : []);
           sentGifts.forEach((gift: any) => {
+            if (gift?.id) {
+              seenGiftIds.current.add(gift.id);
+              markGiftPlayed(roomId, gift.id);
+            }
+            if (hasLeftRef.current || !isMountedRef.current) return;
             showGiftAnimation(gift);
             setGiftBanner(gift);
-            window.setTimeout(() => setGiftBanner((current: any) => current?.id === gift.id ? null : current), 4600);
+            if (giftBannerTimerRef.current !== null) {
+              window.clearTimeout(giftBannerTimerRef.current);
+            }
+            giftBannerTimerRef.current = window.setTimeout(
+              () => setGiftBanner((current: any) => (current?.id === gift.id ? null : current)),
+              4600,
+            );
           });
         } catch (e) {
           pendingGiftCoins.current = Math.max(0, pendingGiftCoins.current - nextCost);
@@ -2093,15 +2387,26 @@ export default function PartyRoomConnected({
   return (
     <section
       ref={roomContainerRef}
-      className={`live-experience party-room-experience party-room-connected party-reference-ui theme-${theme} seat-${seatStyle} frame-${seatFrame}`}
+      className={`live-experience party-room-experience party-room-connected party-reference-ui theme-${theme} seat-${seatStyle} frame-${seatFrame} seats-${selectedSeats} ${commentFocused ? 'is-comment-typing' : ''}`}
+      style={{ height: `${stableHeight}px`, minHeight: `${stableHeight}px`, maxHeight: `${stableHeight}px` }}
       onPointerDownCapture={unlockGiftAudio}
       onDoubleClick={handleStageDoubleTap}
       onTouchEnd={handleStageTouchEnd}
     >
-      {/* Hidden Real Audio Element for Free Music API Playback */}
+      {/* Hidden Real Audio Element for Full-Song Fallback Playback */}
       <audio
         ref={musicAudioRef}
         playsInline
+        onTimeUpdate={(e) => {
+          if (!rtcMusicPublishing) {
+            setMusicCurrentSec(e.currentTarget.currentTime || 0);
+          }
+        }}
+        onLoadedMetadata={(e) => {
+          if (!rtcMusicPublishing && Number.isFinite(e.currentTarget.duration) && e.currentTarget.duration > 0) {
+            setMusicDurationSec(e.currentTarget.duration);
+          }
+        }}
         onEnded={handleTrackEnded}
       />
 
@@ -2313,7 +2618,7 @@ export default function PartyRoomConnected({
                         {occupant.name || 'Guest'}
                       </b>
                       <span className="pr-guest-meta">
-                        <span>LV.{occupant.level || 1}</span>
+                        <span>LV.{Number(occupant.level ?? 0)}</span>
                         {occVip && <span className="pr-guest-vip-tag">{occVip}</span>}
                         <span>· 🎁{Number(occupant.giftCoins || 0)}</span>
                       </span>
@@ -2358,7 +2663,7 @@ export default function PartyRoomConnected({
       {entry && (
         <button
           type="button"
-          className={'pr-rich-entry-banner ' + (Number(entry.level || 1) > 10 || entry.vipLabel ? 'premium' : '')}
+          className={'pr-rich-entry-banner ' + (Number(entry.level ?? 0) > 10 || entry.vipLabel ? 'premium' : '')}
           onClick={() => {
             if (entry.uid) void openUserSheet(entry);
           }}
@@ -2374,7 +2679,7 @@ export default function PartyRoomConnected({
             <b>
               Welcome {entry.name}
               {entry.isModerator && <em className="pr-badge-mod">MOD</em>}
-              <em className="pr-top-lv">LV.{entry.level || 1}</em>
+              <em className="pr-top-lv">LV.{Number(entry.level ?? 0)}</em>
               {formatVipBadge(entry.vipLabel) && <em className="pr-top-vip">{formatVipBadge(entry.vipLabel)}</em>}
               {entry.agencyBadge && <em className="pr-badge-agency">{entry.agencyBadge}</em>}
             </b>
@@ -2406,8 +2711,8 @@ export default function PartyRoomConnected({
 
       {/* ROW 3 (order: 3): Enriched Real-Time Comment Stream */}
       <div className="pr-chat-feed">
-        <div className="pr-chat-messages">
-          {comments.slice(-8).map((c) => {
+        <div className="pr-chat-messages" ref={chatMessagesRef}>
+          {comments.slice(-30).map((c) => {
             const cVip = formatVipBadge(c.vipLabel);
             const canDelete = c.uid === currentUserUid || isHost || isModerator;
             const cIsHost = Boolean(c.isHost || c.uid === rawHost.uid);
@@ -2430,7 +2735,7 @@ export default function PartyRoomConnected({
                   <div className="pr-chat-author-row">
                     {cIsHost && <em className="pr-badge-host">HOST</em>}
                     {cIsMod && <em className="pr-badge-mod">MOD</em>}
-                    <em className="pr-top-lv">LV.{c.level || 1}</em>
+                    <em className="pr-top-lv">LV.{Number(c.level ?? 0)}</em>
                     {cVip && <em className="pr-top-vip">{cVip}</em>}
                     <button
                       type="button"
@@ -2448,7 +2753,16 @@ export default function PartyRoomConnected({
                 </div>
                 <span className="pr-chat-bubble-actions">
                   {c.uid === currentUserUid && (
-                    <button type="button" aria-label="Edit comment" onClick={() => { setEditing(c); setChat(c.text); }}>
+                    <button
+                      type="button"
+                      aria-label="Edit comment"
+                      onClick={() => {
+                        setEditing(c);
+                        setReplyTo(null);
+                        setChat(c.text);
+                        window.setTimeout(() => commentInputRef.current?.focus(), 30);
+                      }}
+                    >
                       <Pencil />
                     </button>
                   )}
@@ -2470,6 +2784,7 @@ export default function PartyRoomConnected({
                       if (c.username && !chat.includes('@' + c.username)) {
                         setChat(`@${c.username} ${chat}`);
                       }
+                      window.setTimeout(() => commentInputRef.current?.focus(), 30);
                     }}
                   >
                     <Reply />
@@ -2570,33 +2885,58 @@ export default function PartyRoomConnected({
         )}
       </nav>
 
-      {/* ROW 5 (order: 5): Comment Input Bar — VERY BOTTOM Right Below Controls! */}
-      <div className="pr-comment-bar">
+      {/* ROW 5 (order: 5): Comment Input Bar — Floats cleanly above soft keyboard when typing while room stays locked */}
+      {commentFocused && <div className="pr-comment-bar-spacer" aria-hidden="true" />}
+      <div
+        className={`pr-comment-bar ${commentFocused ? 'is-kb-floating' : ''}`}
+        style={commentFocused ? { bottom: `${keyboardOffset}px` } : undefined}
+      >
         {(replyTo || editing) && (
           <div className="pr-comment-reply-bar">
             <span>{editing ? 'Editing your comment' : `Replying to @${replyTo.name}`}</span>
-            <button type="button" onClick={() => { setReplyTo(null); setEditing(null); setChat(''); }} aria-label="Cancel">
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => { setReplyTo(null); setEditing(null); setChat(''); }}
+              aria-label="Cancel"
+            >
               <X size={14} />
             </button>
           </div>
         )}
         <form className="pr-comment-form" onSubmit={sendComment}>
           <input
+            ref={commentInputRef}
             value={chat}
             onChange={(e) => setChat(e.target.value)}
+            onFocus={() => {
+              if (commentBlurTimerRef.current) window.clearTimeout(commentBlurTimerRef.current);
+              setCommentFocused(true);
+            }}
+            onBlur={() => {
+              if (commentBlurTimerRef.current) window.clearTimeout(commentBlurTimerRef.current);
+              commentBlurTimerRef.current = window.setTimeout(() => setCommentFocused(false), 120);
+            }}
             placeholder={editing ? 'Edit your comment…' : replyTo ? 'Reply to ' + replyTo.name + '…' : 'Say something or @mention…'}
           />
-          <button type="submit" className="pr-comment-send-btn" aria-label="Send message">
+          <button
+            type="submit"
+            className="pr-comment-send-btn"
+            aria-label="Send message"
+            onMouseDown={(e) => e.preventDefault()}
+          >
             <Send size={16} />
           </button>
-          <button
-            type="button"
-            className="pr-comment-heart-btn"
-            aria-label="Send heart"
-            onClick={(e) => spawnHeartAt(e.clientX, e.clientY)}
-          >
-            <Heart size={16} />
-          </button>
+          {!commentFocused && (
+            <button
+              type="button"
+              className="pr-comment-heart-btn"
+              aria-label="Send heart"
+              onClick={(e) => spawnHeartAt(e.clientX, e.clientY)}
+            >
+              <Heart size={16} />
+            </button>
+          )}
         </form>
       </div>
 
@@ -2658,176 +2998,57 @@ export default function PartyRoomConnected({
       )}
       {giftAnimation?.animationUrl && (() => {
         const giftName = String(giftAnimation.giftName || giftAnimation.name || '').toLowerCase();
-        const edgeBlur = giftName === 'dragon' || giftName === 'rose';
+        const animType = resolveGiftAnimationType(giftAnimation.animationUrl, giftAnimation.animationType);
+        const edgeBlur = animType === 'webm' && (giftName === 'dragon' || giftName === 'rose');
+        const animOpacity = Number.isFinite(Number(giftAnimation.opacity)) ? Number(giftAnimation.opacity) : 0.9;
+        const animVolume = Number.isFinite(Number(giftAnimation.volume)) ? Number(giftAnimation.volume) : 1;
         return (
           <div className={'party-gift-animation' + (edgeBlur ? ' party-gift-animation--edge-blur' : '')} key={giftAnimation.id}>
-            <video
-              className="party-gift-animation-main"
-              src={giftAnimation.animationUrl}
-              autoPlay
-              playsInline
-              preload="auto"
+            <GiftAnimationPlayer
+              animationUrl={giftAnimation.animationUrl}
+              animationType={animType}
+              opacity={animOpacity}
+              volume={animVolume}
               muted={!giftAudioUnlocked.current}
-              onCanPlay={(e) => {
-                const video = e.currentTarget;
-                video.muted = !giftAudioUnlocked.current;
-                video.volume = 1;
-                void video.play().catch(() => undefined);
-              }}
+              edgeBlur={edgeBlur}
               onEnded={() => setGiftAnimation(null)}
               onError={() => setGiftAnimation(null)}
             />
-            {edgeBlur && <video className="party-gift-animation-blur" src={giftAnimation.animationUrl} autoPlay playsInline preload="auto" muted loop aria-hidden="true" />}
           </div>
         );
       })()}
 
-      {/* SHARED ROOM MUSIC CONTROLLER DRAWER (HOST & SEATED GUESTS ONLY) */}
-      {musicOpen && canControlMusic && (
-        <div className="pf-studio-backdrop pr-upload-backdrop" onClick={() => setMusicOpen(false)}>
-          <section className="pf-studio-panel pr-upload-panel" onClick={(e) => e.stopPropagation()}>
-            <div className="pf-studio-handle" />
-            <div className="pf-studio-head">
-              <div>
-                <small>
-                  {isHost ? 'HOST STAGE DJ · SHARED ROOM AUDIO' : `SEAT ${mySeat} DJ · SHARED ROOM AUDIO`}
-                </small>
-                <h3><Music2 size={18} /> Shared Party Room Music</h3>
-              </div>
-              <button type="button" className="pf-studio-close" onClick={() => setMusicOpen(false)} aria-label="Close music player">
-                <X size={16} />
-              </button>
-            </div>
-
-            <input
-              ref={musicFileInputRef}
-              type="file"
-              accept="audio/*"
-              style={{ display: 'none' }}
-              onChange={(e) => void handlePickLocalMusicFile(e)}
-            />
-
-            <div style={{ display: 'flex', gap: 8, marginBottom: 8 }}>
-              <button
-                type="button"
-                className="pr-music-local-btn"
-                onClick={() => musicFileInputRef.current?.click()}
-              >
-                <Upload size={14} />
-                <span>Play Audio From Device (Broadcasts Live via RTC)</span>
-              </button>
-            </div>
-
-            <form
-              className="pr-music-search-form"
-              onSubmit={(e) => {
-                e.preventDefault();
-                void searchMusic(musicQuery);
-              }}
-            >
-              <input
-                value={musicQuery}
-                onChange={(e) => setMusicQuery(e.target.value)}
-                placeholder="Search any song or artist (Atif, Arijit, Punjabi…)"
-              />
-              <button type="submit" disabled={musicLoading}>
-                <Search size={14} />
-                <span>{musicLoading ? '…' : 'Search'}</span>
-              </button>
-            </form>
-
-            <div className="pr-music-chips">
-              {QUICK_MUSIC_GENRES.map((genre) => (
-                <button
-                  key={genre}
-                  type="button"
-                  onClick={() => {
-                    setMusicQuery(genre);
-                    void searchMusic(genre);
-                  }}
-                >
-                  {genre}
-                </button>
-              ))}
-            </div>
-
-            {activeMusicTrack && (
-              <div className="pr-music-now-card">
-                {activeMusicTrack.artwork ? (
-                  <img className="pr-music-now-art" src={activeMusicTrack.artwork} alt={activeMusicTrack.title} referrerPolicy="no-referrer" />
-                ) : (
-                  <span className="pr-music-now-art" style={{ display: 'grid', placeItems: 'center', background: '#1e1b4b' }}>
-                    <Music2 size={20} />
-                  </span>
-                )}
-                <div className="pr-music-now-meta">
-                  <b>{activeMusicTrack.title}</b>
-                  <small>
-                    {activeMusicTrack.artist} · Controlled by {activeMusicTrack.controllerName || 'Host'}
-                    {activeMusicTrack.controllerSeat ? ` (Seat ${activeMusicTrack.controllerSeat})` : ' (Host)'}
-                  </small>
-                </div>
-                <div className="pr-music-now-btns">
-                  <button type="button" onClick={() => void handleTogglePlayPauseMusic()} aria-label={activeMusicTrack.playing === false ? 'Play' : 'Pause'}>
-                    {activeMusicTrack.playing === false ? <Play size={15} /> : <Pause size={15} />}
-                  </button>
-                  {(isHost || activeMusicTrack.controllerUid === currentUserUid) && (
-                    <button type="button" onClick={() => void handleStopMusic()} aria-label="Stop music">
-                      <Square size={14} />
-                    </button>
-                  )}
-                </div>
-              </div>
-            )}
-
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 8, fontSize: 11, color: '#cbd5e1' }}>
-              <Volume2 size={14} />
-              <span style={{ whiteSpace: 'nowrap' }}>Music Mix</span>
-              <input
-                type="range"
-                min={0}
-                max={1}
-                step={0.05}
-                value={musicVolume}
-                onChange={(e) => setMusicVolume(Number(e.target.value))}
-                style={{ flex: 1, accentColor: '#ec4899' }}
-              />
-              <span>{Math.round(musicVolume * 100)}%</span>
-            </div>
-
-            <div className="pr-music-list">
-              {musicLoading && <p style={{ textAlign: 'center', padding: 18, fontSize: 12, color: '#cbd5e1' }}>Searching songs…</p>}
-              {!musicLoading && musicError && <p style={{ textAlign: 'center', padding: 14, fontSize: 12, color: '#fda4af' }}>{musicError}</p>}
-              {!musicLoading && musicResults.map((track) => {
-                const isCurrent = activeMusicTrack?.id === track.id;
-                return (
-                  <button
-                    key={track.id}
-                    type="button"
-                    className={'pr-music-row' + (isCurrent ? ' is-current' : '')}
-                    onClick={() => void handlePlayTrack(track)}
-                  >
-                    {track.artwork ? (
-                      <img src={track.artwork} alt={track.title} referrerPolicy="no-referrer" />
-                    ) : (
-                      <span style={{ width: 44, height: 44, borderRadius: 10, background: '#1e293b', display: 'grid', placeItems: 'center', flexShrink: 0 }}>
-                        <Music2 size={18} />
-                      </span>
-                    )}
-                    <div className="pr-music-row-meta">
-                      <b>{track.title}</b>
-                      <small>{track.artist} · {formatTrackTime(track.durationMs)}</small>
-                    </div>
-                    <span className="pr-music-play-pill">
-                      {isCurrent && activeMusicTrack?.playing !== false ? 'Live' : 'Play All'}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-          </section>
-        </div>
-      )}
+      {/* SHARED FULL-SONG ROOM MUSIC DRAWER (HOST & SEATED GUESTS ONLY) */}
+      <RoomMusicDrawer
+        open={musicOpen && canControlMusic}
+        onClose={() => setMusicOpen(false)}
+        title="Party Room Full-Song Music"
+        subtitle={
+          isHost
+            ? 'Host Stage DJ · Play complete full songs or upload MP3 for everyone.'
+            : `Seat ${mySeat} DJ · Play complete full songs live for the whole room.`
+        }
+        activeTrack={activeMusicTrack}
+        musicQuery={musicQuery}
+        onMusicQueryChange={setMusicQuery}
+        musicResults={musicResults}
+        musicLoading={musicLoading}
+        musicError={musicError}
+        musicVolume={musicVolume}
+        onMusicVolumeChange={setMusicVolume}
+        playbackMode={musicPlaybackMode}
+        onPlaybackModeChange={setMusicPlaybackMode}
+        currentTimeSec={musicCurrentSec}
+        durationSec={musicDurationSec}
+        onSeek={handleSeekMusic}
+        canStop={Boolean(activeMusicTrack && (isHost || activeMusicTrack.controllerUid === currentUserUid))}
+        busyTrackId={musicBusyTrackId}
+        onSearch={(q) => void searchMusic(q)}
+        onPlayTrack={(t) => void handlePlayTrack(t)}
+        onTogglePlayPause={() => void handleTogglePlayPauseMusic()}
+        onStop={() => void handleStopMusic()}
+        onPickLocalFile={(e) => void handlePickLocalMusicFile(e)}
+      />
 
       {/* VIEWERS & ACTIVE SPEAKERS SHEET (Tap ANY viewer to open full User Profile & Moderation Sheet) */}
       {viewersOpen && (
@@ -2889,7 +3110,7 @@ export default function PartyRoomConnected({
                         <b>
                           <span>{m.name || 'Member'}</span>
                           {mIsMod && <em className="pr-badge-mod">MOD</em>}
-                          <em className="pr-top-lv">LV.{m.level || 1}</em>
+                          <em className="pr-top-lv">LV.{Number(m.level ?? 0)}</em>
                           {mVip && <em className="pr-top-vip">{mVip}</em>}
                         </b>
                         <small>
@@ -2943,7 +3164,7 @@ export default function PartyRoomConnected({
                   {inspectedUser.isModerator && <em className="pr-badge-mod">MOD</em>}
                 </h3>
                 <div className="pr-user-badges-row">
-                  <em className="pr-top-lv">LV.{inspectedUser.level || 1}</em>
+                  <em className="pr-top-lv">LV.{Number(inspectedUser.level ?? 0)}</em>
                   {formatVipBadge(inspectedUser.vipLabel) && (
                     <em className="pr-top-vip">{formatVipBadge(inspectedUser.vipLabel)}</em>
                   )}
@@ -3027,7 +3248,7 @@ export default function PartyRoomConnected({
                         name: inspectedUser.name,
                         username: inspectedUser.username || inspectedUser.name.toLowerCase().replace(/\s+/g, ''),
                         dp: inspectedUser.photoURL || '',
-                        level: Number(inspectedUser.level || 1),
+                        level: Number(inspectedUser.level ?? 0),
                         vip: formatVipBadge(inspectedUser.vipLabel) || 'Member',
                       });
                       setInspectedUser(null);
@@ -3468,7 +3689,7 @@ export default function PartyRoomConnected({
                       >
                         <span className="party-gift-thumb">
                           {gift.thumbnailUrl || gift.imageUrl ? (
-                            <img src={gift.thumbnailUrl || gift.imageUrl} alt={gift.name} referrerPolicy="no-referrer" />
+                            <img src={resolveMediaUrl(gift.thumbnailUrl || gift.imageUrl)} alt={gift.name} referrerPolicy="no-referrer" />
                           ) : (
                             '🎁'
                           )}

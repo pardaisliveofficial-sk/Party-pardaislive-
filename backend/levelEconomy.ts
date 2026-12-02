@@ -4,11 +4,13 @@ export interface LevelRow {
   level: number;
   stepCoins: number;
   cumulativeCoins: number;
+  totalCoins: number;
   pkrValue: number;
   tier: string;
 }
 
 export interface LevelConfigDocument {
+  schemaVersion: number;
   coinsPerPkr: number;
   pkrPer100kCoins: number;
   version: number;
@@ -31,7 +33,8 @@ export interface LevelProgressResult {
   pkrPer100kCoins: number;
 }
 
-export const COINS_PER_PKR = 10; // 100,000 Coins = PKR 10,000
+export const LEVEL_SCHEMA_VERSION = 2; // v2 = Official 0-100 chart (101 rows, Lv 0 = 0 Coins, Lv 100 = 100,000,000 Coins)
+export const COINS_PER_PKR = 10; // 1,000 Coins = PKR 100 | 100,000 Coins = PKR 10,000
 export const PKR_PER_100K_COINS = 10000;
 
 export function getTierNameForLevel(level: number): string {
@@ -48,48 +51,42 @@ export function getTierNameForLevel(level: number): string {
   return 'Mythic';
 }
 
-function interpolateSegment(count: number, startStep: number, endStep: number, roundTo: number): number[] {
-  if (count <= 1) return [Math.max(roundTo, Math.round(startStep / roundTo) * roundTo)];
-  return Array.from({ length: count }, (_, idx) => {
-    const t = idx / (count - 1);
-    const raw = startStep + (endStep - startStep) * Math.pow(t, 1.15);
-    return Math.max(roundTo, Math.round(raw / roundTo) * roundTo);
-  });
+/**
+ * Official Pardais Party 0–100 Level Coin Chart (101 rows: Level 0 through Level 100).
+ * Rate: 1,000 Coins = PKR 100 (10 Coins = PKR 1) | Level 100 = 100,000,000 Coins = PKR 10,000,000 (1 Crore)
+ *
+ * - Level 0:       0 Coins (starting level for every new user)
+ * - Levels 1–10:   60,000 Coins/level  -> Level 10  =    600,000 Coins (PKR 60,000)
+ * - Levels 11–20: 140,000 Coins/level  -> Level 20  =  2,000,000 Coins (PKR 200,000)
+ * - Levels 21–30: 400,000 Coins/level  -> Level 30  =  6,000,000 Coins (PKR 600,000)
+ * - Levels 31–50: 700,000 Coins/level  -> Level 50  = 20,000,000 Coins (PKR 2,000,000)
+ * - Levels 51–70: 1,200,000 Coins/lvl  -> Level 70  = 44,000,000 Coins (PKR 4,400,000)
+ * - Levels 71–90: 1,600,000 Coins/lvl  -> Level 90  = 76,000,000 Coins (PKR 7,600,000)
+ * - Levels 91–100: 2,400,000 Coins/lvl -> Level 100 = 100,000,000 Coins (PKR 10,000,000)
+ */
+export function getOfficialStepCoinsForLevel(level: number): number {
+  if (level <= 0) return 0;
+  if (level <= 10) return 60000;
+  if (level <= 20) return 140000;
+  if (level <= 30) return 400000;
+  if (level <= 50) return 700000;
+  if (level <= 70) return 1200000;
+  if (level <= 90) return 1600000;
+  return 2400000;
 }
 
-/**
- * Default 100-level progression table anchored to 100,000 Coins = PKR 10,000.
- * - Level 1: starting level (0 qualifying coins spent)
- * - Levels 2–10: easiest onboarding progression
- * - Levels 11–25: gradual growth
- * - Levels 26–50: moderate (first 50 levels realistically achievable)
- * - Levels 51–75: premium progression
- * - Levels 76–100: higher premium pinnacle
- */
 export function buildDefaultLevelRows(): LevelRow[] {
-  const steps: number[] = [
-    0, // Level 1 (starting level)
-    // Levels 2–10 (9 levels): 1,000 -> 15,000 Coins per level
-    1000, 1500, 2000, 3000, 4500, 6000, 8000, 11000, 15000,
-    // Levels 11–25 (15 levels): 18,000 -> 65,000 Coins per level
-    ...interpolateSegment(15, 18000, 65000, 1000),
-    // Levels 26–50 (25 levels): 75,000 -> 280,000 Coins per level
-    ...interpolateSegment(25, 75000, 280000, 5000),
-    // Levels 51–75 (25 levels): 320,000 -> 1,100,000 Coins per level
-    ...interpolateSegment(25, 320000, 1100000, 10000),
-    // Levels 76–100 (25 levels): 1,250,000 -> 4,500,000 Coins per level
-    ...interpolateSegment(25, 1250000, 4500000, 25000),
-  ];
-
   let cumulative = 0;
-  return steps.slice(0, 100).map((stepCoins, idx) => {
-    const level = idx + 1;
+  return Array.from({ length: 101 }, (_, level) => {
+    const stepCoins = getOfficialStepCoinsForLevel(level);
     cumulative += stepCoins;
+    const pkrValue = Math.round((cumulative / COINS_PER_PKR) * 100) / 100;
     return {
       level,
       stepCoins,
       cumulativeCoins: cumulative,
-      pkrValue: Math.round((cumulative / COINS_PER_PKR) * 100) / 100,
+      totalCoins: cumulative,
+      pkrValue,
       tier: getTierNameForLevel(level),
     };
   });
@@ -97,35 +94,63 @@ export function buildDefaultLevelRows(): LevelRow[] {
 
 export const DEFAULT_LEVEL_ROWS: LevelRow[] = buildDefaultLevelRows();
 
-export function normalizeLevelRows(rawRows: any): LevelRow[] {
-  if (!Array.isArray(rawRows) || rawRows.length < 100) {
+/**
+ * Resolves a user's authoritative current level (0–100).
+ * Every new user and any legacy account with 0 qualifying coins spent (without explicit admin override)
+ * starts cleanly at Level 0.
+ */
+export function resolveUserLevel(userData: Record<string, any> | null | undefined, fallbackLevel = 0): number {
+  if (!userData || typeof userData !== 'object') {
+    return Math.max(0, Math.min(100, Math.floor(Number(fallbackLevel || 0))));
+  }
+  const spent = Math.max(
+    0,
+    Math.floor(Number(userData.totalQualifyingCoinsSpent ?? userData.totalCoinsGifted ?? 0)),
+  );
+  const rawLevel = userData.level ?? userData.userLevel;
+  const parsed =
+    rawLevel !== undefined && rawLevel !== null && Number.isFinite(Number(rawLevel))
+      ? Math.max(0, Math.min(100, Math.floor(Number(rawLevel))))
+      : Math.max(0, Math.min(100, Math.floor(Number(fallbackLevel || 0))));
+
+  if (spent <= 0 && parsed === 1 && !userData.adminLevelOverride) {
+    return 0;
+  }
+  return parsed;
+}
+
+export function normalizeLevelRows(rawRows: any, schemaVersion?: number): LevelRow[] {
+  // Automatically upgrade legacy v1 100-row (1..100) configs to the approved 0..100 (101-row) economy
+  if (!Array.isArray(rawRows) || rawRows.length !== 101 || Number(schemaVersion || 0) < LEVEL_SCHEMA_VERSION) {
     return DEFAULT_LEVEL_ROWS;
   }
   const normalized: LevelRow[] = [];
   let runningTotal = 0;
-  for (let i = 0; i < 100; i++) {
-    const level = i + 1;
-    const item = rawRows[i] || {};
-    const defaultRow = DEFAULT_LEVEL_ROWS[i];
-    if (level === 1) {
+  for (let level = 0; level <= 100; level++) {
+    const item = rawRows[level] || {};
+    const defaultRow = DEFAULT_LEVEL_ROWS[level];
+    if (level === 0) {
       runningTotal = 0;
       normalized.push({
-        level: 1,
+        level: 0,
         stepCoins: 0,
         cumulativeCoins: 0,
+        totalCoins: 0,
         pkrValue: 0,
-        tier: getTierNameForLevel(1),
+        tier: getTierNameForLevel(0),
       });
       continue;
     }
     const parsedStep = Math.floor(Number(item.stepCoins));
     const stepCoins = Number.isFinite(parsedStep) && parsedStep > 0 ? parsedStep : defaultRow.stepCoins;
     runningTotal += stepCoins;
+    const pkrValue = Math.round((runningTotal / COINS_PER_PKR) * 100) / 100;
     normalized.push({
       level,
       stepCoins,
       cumulativeCoins: runningTotal,
-      pkrValue: Math.round((runningTotal / COINS_PER_PKR) * 100) / 100,
+      totalCoins: runningTotal,
+      pkrValue,
       tier: getTierNameForLevel(level),
     });
   }
@@ -137,19 +162,22 @@ export async function getLevelConfig(db: any): Promise<LevelConfigDocument> {
     const snap = await db.collection('ppAdminConfig').doc('levelConfig').get();
     if (snap.exists) {
       const data = snap.data() || {};
+      const sv = Number(data.schemaVersion || 1);
       return {
+        schemaVersion: LEVEL_SCHEMA_VERSION,
         coinsPerPkr: COINS_PER_PKR,
         pkrPer100kCoins: PKR_PER_100K_COINS,
         version: Math.max(1, Number(data.version || 1)),
         updatedAt: data.updatedAt?.toDate?.()?.toISOString?.() || (typeof data.updatedAt === 'string' ? data.updatedAt : null),
         updatedBy: String(data.updatedBy || ''),
-        levels: normalizeLevelRows(data.levels),
+        levels: normalizeLevelRows(data.levels, sv),
       };
     }
   } catch {
-    // Fall back safely to default table
+    // Fall back safely to official 0-100 table
   }
   return {
+    schemaVersion: LEVEL_SCHEMA_VERSION,
     coinsPerPkr: COINS_PER_PKR,
     pkrPer100kCoins: PKR_PER_100K_COINS,
     version: 1,
@@ -159,17 +187,25 @@ export async function getLevelConfig(db: any): Promise<LevelConfigDocument> {
   };
 }
 
-export function validateAndSanitizeLevelRows(inputRows: any[]): { ok: true; rows: LevelRow[] } | { ok: false; error: string } {
-  if (!Array.isArray(inputRows) || inputRows.length !== 100) {
-    return { ok: false, error: 'Level table must contain exactly 100 levels (1 to 100).' };
+export function validateAndSanitizeLevelRows(
+  inputRows: any[],
+): { ok: true; rows: LevelRow[] } | { ok: false; error: string } {
+  if (!Array.isArray(inputRows) || inputRows.length !== 101) {
+    return { ok: false, error: 'Level table must contain exactly 101 levels (Level 0 through Level 100).' };
   }
   const rows: LevelRow[] = [];
   let running = 0;
-  for (let i = 0; i < 100; i++) {
-    const level = i + 1;
-    const item = inputRows[i] || {};
-    if (level === 1) {
-      rows.push({ level: 1, stepCoins: 0, cumulativeCoins: 0, pkrValue: 0, tier: getTierNameForLevel(1) });
+  for (let level = 0; level <= 100; level++) {
+    const item = inputRows[level] || {};
+    if (level === 0) {
+      rows.push({
+        level: 0,
+        stepCoins: 0,
+        cumulativeCoins: 0,
+        totalCoins: 0,
+        pkrValue: 0,
+        tier: getTierNameForLevel(0),
+      });
       continue;
     }
     const stepCoins = Math.floor(Number(item.stepCoins));
@@ -177,11 +213,13 @@ export function validateAndSanitizeLevelRows(inputRows: any[]): { ok: true; rows
       return { ok: false, error: `Level ${level} step coins must be between 100 and 500,000,000.` };
     }
     running += stepCoins;
+    const pkrValue = Math.round((running / COINS_PER_PKR) * 100) / 100;
     rows.push({
       level,
       stepCoins,
       cumulativeCoins: running,
-      pkrValue: Math.round((running / COINS_PER_PKR) * 100) / 100,
+      totalCoins: running,
+      pkrValue,
       tier: getTierNameForLevel(level),
     });
   }
@@ -191,12 +229,12 @@ export function validateAndSanitizeLevelRows(inputRows: any[]): { ok: true; rows
 export function computeLevelProgress(
   totalQualifyingCoinsSpent: number,
   levels: LevelRow[] = DEFAULT_LEVEL_ROWS,
-  existingLevel = 1,
+  existingLevel = 0,
 ): LevelProgressResult {
   const spent = Math.max(0, Math.floor(Number(totalQualifyingCoinsSpent || 0)));
-  const table = levels.length === 100 ? levels : DEFAULT_LEVEL_ROWS;
+  const table = levels.length === 101 ? levels : DEFAULT_LEVEL_ROWS;
 
-  let calculatedLevel = 1;
+  let calculatedLevel = 0;
   for (let i = 0; i < table.length; i++) {
     if (spent >= table[i].cumulativeCoins) {
       calculatedLevel = table[i].level;
@@ -206,10 +244,10 @@ export function computeLevelProgress(
   }
 
   // User levels must NEVER decrease
-  const stored = Math.max(1, Math.min(100, Math.floor(Number(existingLevel || 1))));
+  const stored = Math.max(0, Math.min(100, Math.floor(Number(existingLevel || 0))));
   const level = Math.max(calculatedLevel, stored);
-  const currentRow = table[level - 1] || table[0];
-  const nextRow = level < 100 ? table[level] : null;
+  const currentRow = table[level] || table[0];
+  const nextRow = level < 100 ? table[level + 1] : null;
 
   if (!nextRow) {
     return {
@@ -270,7 +308,7 @@ export function applyQualifyingGiftSpendInTx(
     Math.floor(Number(senderData.totalQualifyingCoinsSpent ?? senderData.totalCoinsGifted ?? 0)),
   );
   const nextSpent = prevSpent + Math.max(0, Math.floor(coinsSpent));
-  const prevLevel = Math.max(1, Math.min(100, Math.floor(Number(senderData.level ?? senderData.userLevel ?? 1))));
+  const prevLevel = resolveUserLevel(senderData, 0);
   const progress = computeLevelProgress(nextSpent, levelConfig.levels, prevLevel);
   const leveledUp = progress.level > prevLevel;
 

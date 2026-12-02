@@ -53,13 +53,14 @@ export async function startSharedRtcMusicTrack(
   client: IAgoraRTCClient | null,
   source: string | File,
   volume = 45,
+  loop = false,
 ): Promise<IBufferSourceAudioTrack | null> {
   if (!client || client.connectionState !== 'CONNECTED') return null;
   const sdk = getConfiguredAgoraRTC();
   try {
     const track = await sdk.createBufferSourceAudioTrack({ source });
     track.setVolume(Math.max(10, Math.min(100, volume)));
-    track.startProcessAudioBuffer({ loop: true });
+    track.startProcessAudioBuffer({ loop });
     await client.publish([track]);
     try {
       track.play();

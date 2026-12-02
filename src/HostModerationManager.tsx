@@ -233,7 +233,7 @@ export default function HostModerationManager({ mode, roomId, notify, onModerato
                     <div className="hm-meta">
                       <b>
                         {u.displayName}
-                        <em className="hm-lv">LV.{u.level || 1}</em>
+                        <em className="hm-lv">LV.{Number(u.level ?? 0)}</em>
                         {u.vipLabel && <em className="hm-vip">{u.vipLabel}</em>}
                       </b>
                       <small>
@@ -280,7 +280,7 @@ export default function HostModerationManager({ mode, roomId, notify, onModerato
                     <b>
                       <span>{mod.name}</span>
                       <em className="hm-mod-tag">MOD</em>
-                      <em className="hm-lv">LV.{mod.level || 1}</em>
+                      <em className="hm-lv">LV.{Number(mod.level ?? 0)}</em>
                       {mod.vipLabel && <em className="hm-vip">{mod.vipLabel}</em>}
                     </b>
                     <small>
@@ -336,7 +336,7 @@ export default function HostModerationManager({ mode, roomId, notify, onModerato
                   <div className="hm-meta">
                     <b>
                       <span>{blk.name}</span>
-                      <em className="hm-lv">LV.{blk.level || 1}</em>
+                      <em className="hm-lv">LV.{Number(blk.level ?? 0)}</em>
                       <em className={blk.type === 'permanent_block' ? 'hm-ban-tag' : 'hm-temp-tag'}>
                         {blk.type === 'ban_24h' ? '24H BAN' : blk.type === 'ban_15d' ? '15D BAN' : 'BLOCKED'}
                       </em>

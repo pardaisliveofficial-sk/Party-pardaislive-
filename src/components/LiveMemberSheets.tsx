@@ -243,7 +243,7 @@ export default function LiveMemberSheets({
                           {isMod && <em className="pp-mod-mini-badge">MOD</em>}
                         </b>
                         <small>
-                          <span className="pp-cand-lv">LV.{v.level || 1}</span>
+                          <span className="pp-cand-lv">LV.{Number(v.level ?? 0)}</span>
                           {v.vipLabel && <span className="pp-cand-vip">{v.vipLabel}</span>}
                           {v.publicId && <span>· ID: {v.publicId}</span>}
                         </small>
@@ -305,7 +305,7 @@ export default function LiveMemberSheets({
                     {!targetIsHost && targetIsMod && <em className="pp-mod-mini-badge">MOD</em>}
                   </h4>
                   <small>
-                    LV.{inspectedUser.level || 1}
+                    LV.{Number(inspectedUser.level ?? 0)}
                     {inspectedUser.vipLabel ? ` · ${inspectedUser.vipLabel}` : ''}
                     {inspectedUser.publicId ? ` · ID: ${inspectedUser.publicId}` : ''}
                   </small>

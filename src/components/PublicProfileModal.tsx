@@ -160,7 +160,7 @@ export function PublicProfileModal({
       : user.coverURL
         ? resolveMediaUrl(user.coverURL)
         : '';
-  const level = profile?.level ?? user.level ?? 1;
+  const level = Number(profile?.level ?? user.level ?? 0);
   const vipLabel = profile?.vipLabel ?? user.vip ?? '';
   const verifiedTag = Boolean(profile?.verifiedTag ?? user.verifiedTag);
   const bio = profile?.bio || user.bio || '';

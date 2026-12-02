@@ -1,16 +1,24 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import AgoraRTC, {
   type IAgoraRTCClient,
+  type IBufferSourceAudioTrack,
   type ICameraVideoTrack,
   type IMicrophoneAudioTrack,
   type IRemoteVideoTrack,
 } from 'agora-rtc-sdk-ng';
-import { createLiveAgoraClient, safeLeaveAgoraClient } from './lib/agoraClient';
+import {
+  createLiveAgoraClient,
+  safeLeaveAgoraClient,
+  startSharedRtcMusicTrack,
+  stopSharedRtcMusicTrack,
+} from './lib/agoraClient';
 import {
   Camera,
+  Eye,
   Heart,
   Mic,
   MicOff,
+  Music2,
   Pencil,
   RefreshCw,
   Reply,
@@ -30,8 +38,13 @@ import {
 import { api, resolveMediaUrl } from './lib/apiClient';
 import { auth } from './firebase';
 import { useScreenWakeLock } from './lib/wakeLock';
+import { useKeyboardOffset } from './lib/useKeyboardOffset';
 import LivePkStage, { type PkMvpItem, type PkSessionData } from './components/LivePkStage';
 import LiveMemberSheets, { type LiveViewerPerson } from './components/LiveMemberSheets';
+import RoomMusicDrawer, {
+  type MusicPlaybackMode,
+  type SharedMusicTrack,
+} from './components/RoomMusicDrawer';
 
 type Props = {
   title: string;
@@ -68,6 +81,11 @@ type CohostInvite = {
 
 export default function LiveBroadcast({ title, onClose, notify, onVisitProfile, onOpenChat }: Props) {
   useScreenWakeLock(true);
+  const { keyboardOffset, stableHeight } = useKeyboardOffset(true);
+  const commentInputRef = useRef<HTMLInputElement>(null);
+  const commentsListRef = useRef<HTMLDivElement>(null);
+  const commentBlurTimerRef = useRef<number | null>(null);
+  const [commentFocused, setCommentFocused] = useState(false);
   const soloVideoRef = useRef<HTMLDivElement>(null);
   const leftVideoRef = useRef<HTMLDivElement>(null);
   const rightVideoRef = useRef<HTMLDivElement>(null);
@@ -78,6 +96,8 @@ export default function LiveBroadcast({ title, onClose, notify, onVisitProfile, 
   const switchingChannelRef = useRef(false);
   const liveIdRef = useRef('');
   const currentUidRef = useRef('');
+  const cachedTokenRef = useRef('');
+  const hasEndedRef = useRef(false);
 
   const [profile, setProfile] = useState<any>({});
   const [micOn, setMicOn] = useState(true);
@@ -127,6 +147,23 @@ export default function LiveBroadcast({ title, onClose, notify, onVisitProfile, 
   const [boosterConfirmOpen, setBoosterConfirmOpen] = useState(false);
   const [activatingBooster, setActivatingBooster] = useState(false);
 
+  // Solo Live Host Full-Song Music Player (Broadcasts via Agora RTC + Firestore Sync)
+  const rtcMusicTrackRef = useRef<IBufferSourceAudioTrack | null>(null);
+  const musicAudioRef = useRef<HTMLAudioElement | null>(null);
+  const rtcEndHandledRef = useRef<string>('');
+  const [musicOpen, setMusicOpen] = useState(false);
+  const [musicQuery, setMusicQuery] = useState('');
+  const [musicResults, setMusicResults] = useState<SharedMusicTrack[]>([]);
+  const [musicLoading, setMusicLoading] = useState(false);
+  const [musicError, setMusicError] = useState('');
+  const [activeMusicTrack, setActiveMusicTrack] = useState<SharedMusicTrack | null>(null);
+  const [rtcMusicPublishing, setRtcMusicPublishing] = useState(false);
+  const [musicVolume, setMusicVolume] = useState(0.55);
+  const [musicPlaybackMode, setMusicPlaybackMode] = useState<MusicPlaybackMode>('full');
+  const [musicCurrentSec, setMusicCurrentSec] = useState(0);
+  const [musicDurationSec, setMusicDurationSec] = useState(0);
+  const [musicBusyTrackId, setMusicBusyTrackId] = useState<string | null>(null);
+
   const cohostSessionRef = useRef<PkSessionData | null>(null);
   cohostSessionRef.current = cohostSession;
 
@@ -173,12 +210,10 @@ export default function LiveBroadcast({ title, onClose, notify, onVisitProfile, 
 
   const attachClientListeners = useCallback(
     (client: IAgoraRTCClient) => {
-      client.on('user-joined', () => setViewers((v) => v + 1));
       client.on('user-left', (remote) => {
         const rUid = Number(remote.uid);
         remoteVideoMapRef.current.delete(rUid);
         setRemoteTick((t) => t + 1);
-        setViewers((v) => Math.max(0, v - 1));
       });
       client.on('user-published', async (remote, mediaType) => {
         try {
@@ -255,6 +290,7 @@ export default function LiveBroadcast({ title, onClose, notify, onVisitProfile, 
         if (!user) throw new Error('Please sign in again.');
         currentUidRef.current = user.uid;
         const firebaseToken = await user.getIdToken();
+        if (firebaseToken) cachedTokenRef.current = firebaseToken;
         const result = await api.post('/api/live/start', { firebaseToken, title });
         const data = result.data;
         if (cancelled) return;
@@ -303,6 +339,14 @@ export default function LiveBroadcast({ title, onClose, notify, onVisitProfile, 
     return () => {
       cancelled = true;
       remoteVideoMapRef.current.clear();
+      try { rtcMusicTrackRef.current?.stopProcessAudioBuffer(); } catch { /* ignore */ }
+      try { rtcMusicTrackRef.current?.stop(); } catch { /* ignore */ }
+      try { rtcMusicTrackRef.current?.close(); } catch { /* ignore */ }
+      rtcMusicTrackRef.current = null;
+      if (musicAudioRef.current) {
+        musicAudioRef.current.pause();
+        musicAudioRef.current.removeAttribute('src');
+      }
       tracksRef.current.forEach((t) => {
         t.stop();
         t.close();
@@ -374,14 +418,53 @@ export default function LiveBroadcast({ title, onClose, notify, onVisitProfile, 
     };
   }, [busy]);
 
+  // Refresh cached auth token and send graceful leave beacon if host closes tab/app abruptly
+  useEffect(() => {
+    let alive = true;
+    const refreshToken = () => {
+      void auth.currentUser
+        ?.getIdToken()
+        .then((t) => {
+          if (alive && t) cachedTokenRef.current = t;
+        })
+        .catch(() => undefined);
+    };
+    refreshToken();
+    const timer = window.setInterval(refreshToken, 10 * 60 * 1000);
+    const sendGracefulLeave = () => {
+      if (hasEndedRef.current || !liveIdRef.current || !cachedTokenRef.current) return;
+      hasEndedRef.current = true;
+      api.postKeepalive('/api/live/leave', {
+        firebaseToken: cachedTokenRef.current,
+        liveId: liveIdRef.current,
+        graceful: true,
+      });
+    };
+    window.addEventListener('pagehide', sendGracefulLeave);
+    window.addEventListener('beforeunload', sendGracefulLeave);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+      window.removeEventListener('pagehide', sendGracefulLeave);
+      window.removeEventListener('beforeunload', sendGracefulLeave);
+    };
+  }, []);
+
   useEffect(() => {
     if (!liveIdRef.current) return;
     let alive = true;
     const load = async () => {
       try {
-        const r = await api.get('/api/live/status/' + liveIdRef.current);
+        const hostUid = currentUidRef.current || auth.currentUser?.uid || '';
+        const uidQuery = hostUid ? '?uid=' + encodeURIComponent(hostUid) : '';
+        const r = await api.get('/api/live/status/' + liveIdRef.current + uidQuery);
         if (!alive) return;
         const d = r.data || {};
+        if (d.status === 'ended' && !hasEndedRef.current && !busy) {
+          hasEndedRef.current = true;
+          onClose();
+          return;
+        }
         setHeartCount(Number(d.heartCount || 0));
         setViewers(Number(d.viewers || 0));
         if (Array.isArray(d.viewersList)) setViewersList(d.viewersList);
@@ -668,29 +751,49 @@ export default function LiveBroadcast({ title, onClose, notify, onVisitProfile, 
     }
   };
 
+  useEffect(() => {
+    const el = commentsListRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+  }, [comments.length]);
+
+  useEffect(() => {
+    return () => {
+      if (commentBlurTimerRef.current) window.clearTimeout(commentBlurTimerRef.current);
+    };
+  }, []);
+
   const sendComment = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!comment.trim() || !liveIdRef.current) return;
+    const textToSend = comment.trim();
+    if (!textToSend || !liveIdRef.current) return;
+    const activeEditing = editing;
+    const activeReply = replyTo;
+    if (commentBlurTimerRef.current) window.clearTimeout(commentBlurTimerRef.current);
+    commentInputRef.current?.blur();
+    setCommentFocused(false);
+    setComment('');
+    setReplyTo(null);
+    setEditing(null);
     try {
       const firebaseToken = await auth.currentUser?.getIdToken();
-      if (editing) {
+      if (activeEditing) {
         await api.post('/api/live/comment/update', {
           firebaseToken,
           liveId: liveIdRef.current,
-          commentId: editing.id,
-          text: comment.trim(),
+          commentId: activeEditing.id,
+          text: textToSend,
         });
       } else {
         await api.post('/api/live/comment', {
           firebaseToken,
           liveId: liveIdRef.current,
-          text: comment.trim(),
-          replyTo: replyTo ? { id: replyTo.id, name: replyTo.name, text: replyTo.text } : null,
+          text: textToSend,
+          replyTo: activeReply ? { id: activeReply.id, name: activeReply.name, text: activeReply.text } : null,
         });
       }
-      setComment('');
-      setReplyTo(null);
-      setEditing(null);
+      const r = await api.get('/api/live/comments/' + liveIdRef.current);
+      setComments(r.data?.comments || []);
     } catch (e) {
       notify(e instanceof Error ? e.message : 'Comment failed.');
     }
@@ -734,8 +837,342 @@ export default function LiveBroadcast({ title, onClose, notify, onVisitProfile, 
     void sendHeart();
   };
 
-  const endLive = async () => {
+  const stopLocalRtcMusic = async () => {
+    const existing = rtcMusicTrackRef.current;
+    rtcMusicTrackRef.current = null;
+    setRtcMusicPublishing(false);
+    if (existing) {
+      await stopSharedRtcMusicTrack(clientRef.current, existing);
+    }
+  };
+
+  useEffect(() => {
+    if (rtcMusicTrackRef.current) {
+      try {
+        rtcMusicTrackRef.current.setVolume(Math.max(12, Math.round(musicVolume * 70)));
+      } catch { /* ignore */ }
+    }
+    if (musicAudioRef.current) {
+      musicAudioRef.current.volume = musicVolume;
+    }
+  }, [musicVolume]);
+
+  // Fallback <audio> playback when host music is not published through Agora RTC buffer
+  useEffect(() => {
+    const audio = musicAudioRef.current;
+    if (!audio) return;
+    audio.volume = musicVolume;
+    const songUrl = activeMusicTrack?.fullUrl || activeMusicTrack?.previewUrl || '';
+    if (!activeMusicTrack || !songUrl || activeMusicTrack.sourceType === 'local' || rtcMusicPublishing) {
+      audio.pause();
+      if (audio.src) audio.removeAttribute('src');
+      return;
+    }
+    if (audio.src !== songUrl) {
+      audio.src = songUrl;
+      setMusicCurrentSec(0);
+      setMusicDurationSec(activeMusicTrack.durationMs ? Math.floor(activeMusicTrack.durationMs / 1000) : 0);
+    }
+    if (activeMusicTrack.playing !== false) {
+      void audio.play().catch(() => undefined);
+    } else {
+      audio.pause();
+    }
+  }, [
+    activeMusicTrack?.id,
+    activeMusicTrack?.fullUrl,
+    activeMusicTrack?.previewUrl,
+    activeMusicTrack?.playing,
+    activeMusicTrack?.sourceType,
+    activeMusicTrack?.version,
+    musicVolume,
+    rtcMusicPublishing,
+  ]);
+
+  // Track RTC full-song playback progress & handle Full Song / Repeat / Auto Next end behavior
+  useEffect(() => {
+    if (!rtcMusicPublishing || !rtcMusicTrackRef.current || !activeMusicTrack) return;
+    const timer = window.setInterval(() => {
+      const rtcTrack = rtcMusicTrackRef.current;
+      if (!rtcTrack) return;
+      try {
+        const cur = Number(rtcTrack.getCurrentTime?.() || 0);
+        const dur = Number(rtcTrack.duration || (activeMusicTrack.durationMs ? activeMusicTrack.durationMs / 1000 : 0));
+        if (Number.isFinite(cur)) setMusicCurrentSec(cur);
+        if (Number.isFinite(dur) && dur > 0) setMusicDurationSec(dur);
+        const trackKey = `${activeMusicTrack.id}:${activeMusicTrack.version || 0}`;
+        if (
+          dur > 1 &&
+          cur >= dur - 0.35 &&
+          activeMusicTrack.playing !== false &&
+          rtcEndHandledRef.current !== trackKey
+        ) {
+          rtcEndHandledRef.current = trackKey;
+          if (musicPlaybackMode === 'loop') {
+            try {
+              rtcTrack.seekAudioBuffer(0);
+              rtcEndHandledRef.current = '';
+            } catch { /* ignore */ }
+          } else if (musicPlaybackMode === 'autonext') {
+            const idx = musicResults.findIndex((t) => t.id === activeMusicTrack.id);
+            if (idx >= 0 && musicResults.length > 1) {
+              const nextTrack = musicResults[(idx + 1) % musicResults.length];
+              void handlePlayTrack(nextTrack);
+            }
+          } else {
+            try { rtcTrack.pauseProcessAudioBuffer(); } catch { /* ignore */ }
+            setActiveMusicTrack((prev) => (prev ? { ...prev, playing: false } : prev));
+          }
+        }
+      } catch { /* ignore */ }
+    }, 500);
+    return () => window.clearInterval(timer);
+  }, [rtcMusicPublishing, activeMusicTrack?.id, activeMusicTrack?.version, activeMusicTrack?.playing, musicPlaybackMode, musicResults]);
+
+  const searchMusic = async (queryText?: string) => {
+    const q = (queryText ?? musicQuery).trim() || 'Atif Aslam';
+    setMusicLoading(true);
+    setMusicError('');
     try {
+      const res = await api.get('/api/party/music/search?q=' + encodeURIComponent(q));
+      const tracks = Array.isArray(res.data?.tracks) ? res.data.tracks : [];
+      setMusicResults(tracks);
+      if (!tracks.length) setMusicError('No full songs found for "' + q + '". Try another artist or song name.');
+    } catch (e) {
+      setMusicError(e instanceof Error ? e.message : 'Could not search songs right now.');
+    } finally {
+      setMusicLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (musicOpen && !musicResults.length && !musicLoading) {
+      void searchMusic('Atif Aslam');
+    }
+  }, [musicOpen]);
+
+  const handlePlayTrack = async (track: SharedMusicTrack) => {
+    if (!liveIdRef.current) {
+      notify('Wait a moment for your live stream to finish connecting.');
+      return;
+    }
+    setMusicBusyTrackId(track.id);
+    rtcEndHandledRef.current = '';
+    await stopLocalRtcMusic();
+    const songUrl = track.fullUrl || track.previewUrl;
+    let publishedViaRtc = false;
+    try {
+      if (clientRef.current && clientRef.current.connectionState === 'CONNECTED' && songUrl) {
+        const published = await startSharedRtcMusicTrack(
+          clientRef.current,
+          songUrl,
+          Math.max(12, Math.round(musicVolume * 70)),
+          musicPlaybackMode === 'loop',
+        );
+        if (published) {
+          rtcMusicTrackRef.current = published;
+          setRtcMusicPublishing(true);
+          publishedViaRtc = true;
+        }
+      }
+      setMusicCurrentSec(0);
+      setMusicDurationSec(track.durationMs ? Math.floor(track.durationMs / 1000) : 0);
+      const firebaseToken = await auth.currentUser?.getIdToken();
+      const res = await api.post('/api/live/music', {
+        firebaseToken,
+        liveId: liveIdRef.current,
+        action: 'play',
+        sourceType: 'catalog',
+        rtcPublished: publishedViaRtc,
+        track: { ...track, fullUrl: songUrl, previewUrl: songUrl, playing: true },
+      });
+      setActiveMusicTrack(
+        res.data?.music || {
+          ...track,
+          fullUrl: songUrl,
+          previewUrl: songUrl,
+          playing: true,
+          sourceType: 'catalog',
+          rtcPublished: publishedViaRtc,
+        },
+      );
+      notify(`Playing full song "${track.title}" live`);
+    } catch (e) {
+      notify(e instanceof Error ? e.message : 'Could not start live music.');
+    } finally {
+      setMusicBusyTrackId(null);
+    }
+  };
+
+  const handlePickLocalMusicFile = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    if (file.size > 35 * 1024 * 1024) {
+      notify('Audio file must be 35 MB or smaller.');
+      return;
+    }
+    if (!clientRef.current || clientRef.current.connectionState !== 'CONNECTED' || !liveIdRef.current) {
+      notify('Wait for live stream to connect before playing a local audio file.');
+      return;
+    }
+    rtcEndHandledRef.current = '';
+    await stopLocalRtcMusic();
+    try {
+      const published = await startSharedRtcMusicTrack(
+        clientRef.current,
+        file,
+        Math.max(12, Math.round(musicVolume * 70)),
+        musicPlaybackMode === 'loop',
+      );
+      if (!published) {
+        notify('Could not decode that audio file. Please try an MP3, WAV, or M4A track.');
+        return;
+      }
+      rtcMusicTrackRef.current = published;
+      setRtcMusicPublishing(true);
+      setMusicCurrentSec(0);
+      const durSec = Number(published.duration || 0);
+      setMusicDurationSec(durSec > 0 ? Math.floor(durSec) : 0);
+      const cleanTitle = file.name.replace(/\.[^/.]+$/, '').slice(0, 90) || 'Local Track';
+      const firebaseToken = await auth.currentUser?.getIdToken();
+      const res = await api.post('/api/live/music', {
+        firebaseToken,
+        liveId: liveIdRef.current,
+        action: 'play',
+        sourceType: 'local',
+        rtcPublished: true,
+        track: {
+          id: 'local_' + Date.now(),
+          title: cleanTitle,
+          artist: profile.displayName || profile.username || 'Host',
+          previewUrl: '',
+          durationMs: durSec > 0 ? Math.round(durSec * 1000) : 0,
+          isFullSong: true,
+        },
+      });
+      setActiveMusicTrack(res.data?.music || null);
+      notify(`Broadcasting "${cleanTitle}" live to all viewers`);
+    } catch (e) {
+      await stopLocalRtcMusic();
+      notify(e instanceof Error ? e.message : 'Could not play local audio.');
+    }
+  };
+
+  const handleTogglePlayPauseMusic = async () => {
+    if (!activeMusicTrack || !liveIdRef.current) return;
+    const nextPlaying = activeMusicTrack.playing === false;
+    if (rtcMusicTrackRef.current) {
+      try {
+        if (nextPlaying) {
+          if (musicDurationSec > 1 && musicCurrentSec >= musicDurationSec - 0.5) {
+            rtcMusicTrackRef.current.seekAudioBuffer(0);
+            setMusicCurrentSec(0);
+            rtcEndHandledRef.current = '';
+          }
+          rtcMusicTrackRef.current.resumeProcessAudioBuffer();
+        } else {
+          rtcMusicTrackRef.current.pauseProcessAudioBuffer();
+        }
+      } catch { /* ignore */ }
+    } else if (musicAudioRef.current) {
+      if (nextPlaying) {
+        if (musicAudioRef.current.ended) musicAudioRef.current.currentTime = 0;
+        void musicAudioRef.current.play().catch(() => undefined);
+      } else {
+        musicAudioRef.current.pause();
+      }
+    }
+    try {
+      const firebaseToken = await auth.currentUser?.getIdToken();
+      const res = await api.post('/api/live/music', {
+        firebaseToken,
+        liveId: liveIdRef.current,
+        action: nextPlaying ? 'play' : 'pause',
+        sourceType: activeMusicTrack.sourceType || 'catalog',
+        rtcPublished: rtcMusicPublishing || Boolean(activeMusicTrack.rtcPublished),
+        track: activeMusicTrack,
+      });
+      if (res.data?.music !== undefined) setActiveMusicTrack(res.data.music);
+    } catch (e) {
+      notify(e instanceof Error ? e.message : 'Could not update live music.');
+    }
+  };
+
+  const handleStopMusic = async () => {
+    await stopLocalRtcMusic();
+    setMusicCurrentSec(0);
+    setMusicDurationSec(0);
+    setActiveMusicTrack(null);
+    if (!liveIdRef.current) return;
+    try {
+      const firebaseToken = await auth.currentUser?.getIdToken();
+      await api.post('/api/live/music', { firebaseToken, liveId: liveIdRef.current, action: 'stop' });
+      notify('Live music stopped.');
+    } catch { /* ignore */ }
+  };
+
+  const handleSeekMusic = (sec: number) => {
+    const target = Math.max(0, Math.floor(sec));
+    setMusicCurrentSec(target);
+    rtcEndHandledRef.current = '';
+    if (rtcMusicTrackRef.current) {
+      try { rtcMusicTrackRef.current.seekAudioBuffer(target); } catch { /* ignore */ }
+    }
+    if (musicAudioRef.current && musicAudioRef.current.src) {
+      try { musicAudioRef.current.currentTime = target; } catch { /* ignore */ }
+    }
+  };
+
+  const handleTrackEnded = () => {
+    if (!activeMusicTrack) return;
+    if (musicPlaybackMode === 'loop') {
+      if (musicAudioRef.current && activeMusicTrack.playing !== false) {
+        musicAudioRef.current.currentTime = 0;
+        setMusicCurrentSec(0);
+        void musicAudioRef.current.play().catch(() => undefined);
+      }
+      return;
+    }
+    if (musicPlaybackMode === 'autonext') {
+      const idx = musicResults.findIndex((t) => t.id === activeMusicTrack.id);
+      if (idx >= 0 && musicResults.length > 1) {
+        const nextTrack = musicResults[(idx + 1) % musicResults.length];
+        void handlePlayTrack(nextTrack);
+        return;
+      }
+    }
+    if (musicAudioRef.current) {
+      musicAudioRef.current.pause();
+      musicAudioRef.current.currentTime = 0;
+    }
+    setMusicCurrentSec(0);
+    setActiveMusicTrack((prev) => (prev ? { ...prev, playing: false } : prev));
+    if (liveIdRef.current) {
+      void auth.currentUser
+        ?.getIdToken()
+        .then((firebaseToken) =>
+          api.post('/api/live/music', {
+            firebaseToken,
+            liveId: liveIdRef.current,
+            action: 'pause',
+            sourceType: activeMusicTrack.sourceType || 'catalog',
+            rtcPublished: false,
+            track: activeMusicTrack,
+          }),
+        )
+        .catch(() => undefined);
+    }
+  };
+
+  const endLive = async () => {
+    hasEndedRef.current = true;
+    try {
+      await stopLocalRtcMusic();
+      if (musicAudioRef.current) {
+        musicAudioRef.current.pause();
+        musicAudioRef.current.removeAttribute('src');
+      }
       tracksRef.current.forEach((t) => {
         t.stop();
         t.close();
@@ -745,7 +1182,7 @@ export default function LiveBroadcast({ title, onClose, notify, onVisitProfile, 
       clientRef.current = null;
       await safeLeaveAgoraClient(activeClient);
       if (liveIdRef.current) {
-        const firebaseToken = await auth.currentUser?.getIdToken();
+        const firebaseToken = (await auth.currentUser?.getIdToken()) || cachedTokenRef.current;
         await api.post('/api/live/end', { firebaseToken, liveId: liveIdRef.current }).catch(() => undefined);
       }
     } finally {
@@ -769,9 +1206,25 @@ export default function LiveBroadcast({ title, onClose, notify, onVisitProfile, 
 
   return (
     <section
-      className={`live-experience solo-experience solo-host-broadcast pp-live-active ${isCohost ? 'is-cohost-mode' : ''}`}
+      className={`live-experience solo-experience solo-host-broadcast pp-live-active ${isCohost ? 'is-cohost-mode' : ''} ${commentFocused ? 'is-comment-typing' : ''}`}
+      style={{ height: `${stableHeight}px`, minHeight: `${stableHeight}px`, maxHeight: `${stableHeight}px` }}
       onDoubleClick={handleDoubleTap}
     >
+      {/* Hidden Real Audio Element for Solo Live Full-Song Fallback Playback */}
+      <audio
+        ref={musicAudioRef}
+        playsInline
+        onTimeUpdate={(e) => {
+          if (!rtcMusicPublishing) setMusicCurrentSec(e.currentTarget.currentTime || 0);
+        }}
+        onLoadedMetadata={(e) => {
+          if (!rtcMusicPublishing && Number.isFinite(e.currentTarget.duration) && e.currentTarget.duration > 0) {
+            setMusicDurationSec(e.currentTarget.duration);
+          }
+        }}
+        onEnded={handleTrackEnded}
+      />
+
       {/* Video Background: Full-screen Solo OR 50/50 1v1 Split-Screen + PK Stage */}
       {!isCohost ? (
         <div className="solo-camera-backdrop pp-live-video" ref={soloVideoRef}>
@@ -838,23 +1291,60 @@ export default function LiveBroadcast({ title, onClose, notify, onVisitProfile, 
         </div>
       )}
 
-      {/* Lower-50% Party-Style Joining Entry Banner */}
+      {/* Proper Full-Viewport Party-Style Joining Entry Banner */}
       {entry && (
-        <div className={`party-entry-banner pp-live-entry-lower ${Number(entry.level || 1) > 10 ? 'premium' : 'normal'}`}>
-          <span>👋</span>
-          <div><b>{entry.name}</b><small>joined the live · LV.{entry.level || 1}</small></div>
-          <i>JOINED</i>
-        </div>
+        <button
+          type="button"
+          className={'pr-rich-entry-banner pp-live-rich-entry ' + (Number(entry.level ?? 0) > 10 || entry.vipLabel ? 'premium' : '')}
+          onClick={() => {
+            if (!entry.uid) return;
+            setInspectedUser({
+              uid: entry.uid,
+              name: entry.name || 'Member',
+              username: entry.username || '',
+              publicId: entry.publicId || '',
+              photoURL: entry.photoURL || '',
+              level: Number(entry.level ?? 0),
+              vipLabel: entry.vipLabel || '',
+              isModerator: Boolean(entry.isModerator),
+            });
+          }}
+        >
+          <span className="pr-entry-dp">
+            {entry.photoURL ? (
+              <img src={resolveMediaUrl(entry.photoURL)} alt={entry.name || 'Member'} referrerPolicy="no-referrer" />
+            ) : (
+              (entry.name || 'M').slice(0, 1).toUpperCase()
+            )}
+          </span>
+          <div className="pr-entry-copy">
+            <b>
+              Welcome {entry.name || 'Member'}
+              {entry.isModerator && <em className="pr-badge-mod">MOD</em>}
+              <em className="pr-top-lv">LV.{Number(entry.level ?? 0)}</em>
+              {entry.vipLabel && String(entry.vipLabel).toLowerCase() !== 'member' && (
+                <em className="pr-top-vip">
+                  {String(entry.vipLabel).toUpperCase().startsWith('VIP')
+                    ? String(entry.vipLabel).toUpperCase()
+                    : `VIP ${String(entry.vipLabel).toUpperCase()}`}
+                </em>
+              )}
+            </b>
+            <small>
+              joined the live{entry.publicId ? ` · ID ${entry.publicId}` : ''}
+            </small>
+          </div>
+        </button>
       )}
 
-      {/* Top Header: Host Identity + (When in 1v1: Glowing PK Button right beside Host Name) + Multi-Function Close X */}
+      {/* Top Header: Host Identity + (When in 1v1: Glowing PK Button) + Music Button right next to Close X */}
       <header className="experience-top solo-host-top">
         <div className="pp-live-top-left">
           <div className="solo-host-identity pp-live-host">
             <img src={resolveMediaUrl(profile.photoURL || '') || '/resources/pardais-party-app-icon.png'} alt="" referrerPolicy="no-referrer" />
             <div>
               <b>{profile.displayName || profile.username || 'Host'} <i>VIP {profile.vipLabel || profile.vipLevel || '—'}</i></b>
-              <small>ID: {profile.publicId || profile.username || '—'} · Lv.{profile.level || 1}</small>
+              <small>ID: {profile.publicId || profile.username || '—'} · Lv.{Number(profile.level ?? 0)}</small>
             </div>
           </div>
           {isCohost && (
@@ -869,9 +1359,20 @@ export default function LiveBroadcast({ title, onClose, notify, onVisitProfile, 
             </button>
           )}
         </div>
-        <button className="solo-exit-button" onClick={handleExitButtonTap} aria-label="Exit">
-          <X />
-        </button>
+        <div className="pp-live-top-right">
+          <button
+            type="button"
+            className={`solo-music-button ${activeMusicTrack?.playing !== false && activeMusicTrack ? 'is-live' : ''}`}
+            onClick={() => setMusicOpen(true)}
+            aria-label="Live Music Player"
+            title="Play Full-Song Live Music"
+          >
+            <Music2 size={17} />
+          </button>
+          <button className="solo-exit-button" onClick={handleExitButtonTap} aria-label="Exit">
+            <X />
+          </button>
+        </div>
       </header>
 
       {/* Meta Strip */}
@@ -879,7 +1380,7 @@ export default function LiveBroadcast({ title, onClose, notify, onVisitProfile, 
         <span className="live-pill-red">● {busy ? 'CONNECTING' : isCohost ? '1v1 LIVE' : 'LIVE'}</span>
         <span className="live-hd">HD · {time}</span>
         <button type="button" className="live-viewers live-viewers-btn" onClick={() => setViewersOpen(true)} aria-label="View live viewers">
-          <Users /> {viewers}
+          <Eye size={14} /> {viewers}
         </button>
         <span className="pp-heart-total"><Heart fill="currentColor" /> {heartCount.toLocaleString()}</span>
         <button className="solo-rank-button" onClick={() => setRanking((v) => !v)}><Trophy /> Ranking</button>
@@ -892,6 +1393,26 @@ export default function LiveBroadcast({ title, onClose, notify, onVisitProfile, 
         </div>
       )}
 
+      {activeMusicTrack && (
+        <button
+          type="button"
+          className="pr-now-playing-pill pp-live-now-playing"
+          onClick={() => setMusicOpen(true)}
+        >
+          <span className={'pr-np-art' + (activeMusicTrack.playing === false ? ' is-paused' : '')}>
+            {activeMusicTrack.artwork ? (
+              <img src={activeMusicTrack.artwork} alt="" referrerPolicy="no-referrer" />
+            ) : (
+              <Music2 size={12} />
+            )}
+          </span>
+          <span className="pr-np-text">{activeMusicTrack.title}</span>
+          {activeMusicTrack.playing !== false && (
+            <span className="pr-eq-bars" aria-hidden="true"><i /><i /><i /></span>
+          )}
+        </button>
+      )}
+
       {/* Outgoing 1v1 Invite Pill (while waiting in Solo) */}
       {!isCohost && outgoingInvite && (
         <div className="pp-outgoing-invite-pill">
@@ -902,42 +1423,58 @@ export default function LiveBroadcast({ title, onClose, notify, onVisitProfile, 
         </div>
       )}
 
-      {/* Live Comments Stream (Party-Style: Tap Name for Host Controls, @Tag Reply, Edit, Delete) */}
-      <div className={`pp-live-comments ${isCohost ? 'is-pk-comments' : ''}`}>
-        {comments.slice(-6).map((c) => {
+      {/* Live Comments Stream (Unified Party-Style Transparent Rows: DP, Name, LV, VIP + Far-Right Actions) */}
+      <div className={`pp-live-comments ${isCohost ? 'is-pk-comments' : ''}`} ref={commentsListRef}>
+        {comments.slice(-30).map((c) => {
           const isOwn = c.uid === myUid;
+          const cIsHost = Boolean(c.isHost || c.uid === myUid);
+          const cIsMod = Boolean(!cIsHost && (c.isModerator || moderatorUids.includes(c.uid)));
+          const cVip = String(c.vipLabel || '').trim();
+          const openMember = () => {
+            if (!c.uid) return;
+            setInspectedUser({
+              uid: c.uid,
+              name: c.name || 'Member',
+              username: c.username || '',
+              publicId: c.publicId || '',
+              photoURL: c.photoURL || '',
+              level: Number(c.level ?? 0),
+              vipLabel: cVip,
+              isHost: cIsHost,
+              isModerator: cIsMod,
+            });
+          };
           return (
-            <p key={c.id}>
+            <div className="pp-live-comment-row" key={c.id}>
               <button
                 type="button"
-                className="pp-comment-author-btn"
-                onClick={() => {
-                  if (!c.uid) return;
-                  setInspectedUser({
-                    uid: c.uid,
-                    name: c.name || 'Member',
-                    photoURL: c.photoURL || '',
-                    level: c.level || 1,
-                    isHost: c.uid === myUid,
-                    isModerator: moderatorUids.includes(c.uid),
-                  });
-                }}
+                className="pp-live-comment-avatar"
+                onClick={openMember}
+                aria-label={`Open ${c.name || 'Member'}'s profile`}
               >
-                {c.name || 'Member'}
-              </button>{' '}
-              {c.replyTo && <em className="pp-comment-reply-tag">↳ @{c.replyTo.name} </em>}
-              <span>{c.text}</span>
-              <span className="pp-comment-actions">
-                <button
-                  type="button"
-                  aria-label="Reply"
-                  onClick={() => {
-                    setReplyTo(c);
-                    setEditing(null);
-                  }}
-                >
-                  <Reply />
-                </button>
+                {c.photoURL ? (
+                  <img src={resolveMediaUrl(c.photoURL)} alt={c.name || 'Member'} referrerPolicy="no-referrer" />
+                ) : (
+                  (c.name || 'M').slice(0, 1).toUpperCase()
+                )}
+              </button>
+              <div className="pp-live-comment-body">
+                <div className="pp-live-comment-meta">
+                  {cIsHost && <em className="pr-badge-host">HOST</em>}
+                  {cIsMod && <em className="pr-badge-mod">MOD</em>}
+                  <em className="pr-top-lv">LV.{Number(c.level ?? 0)}</em>
+                  {cVip && <em className="pr-top-vip">{cVip.toUpperCase().startsWith('VIP') ? cVip.toUpperCase() : `VIP ${cVip}`}</em>}
+                  <button type="button" className="pp-live-comment-name" onClick={openMember}>
+                    {c.name || 'Member'}
+                  </button>
+                </div>
+                <div className="pp-live-comment-text">
+                  {c.replyTo && <em className="pp-comment-reply-tag">↳ @{c.replyTo.name} </em>}
+                  <span>{c.text}</span>
+                  {c.edited && <small className="pr-chat-edited"> (edited)</small>}
+                </div>
+              </div>
+              <span className="pp-live-comment-actions">
                 {isOwn && (
                   <button
                     type="button"
@@ -946,6 +1483,7 @@ export default function LiveBroadcast({ title, onClose, notify, onVisitProfile, 
                       setEditing(c);
                       setComment(c.text);
                       setReplyTo(null);
+                      window.setTimeout(() => commentInputRef.current?.focus(), 30);
                     }}
                   >
                     <Pencil />
@@ -954,8 +1492,19 @@ export default function LiveBroadcast({ title, onClose, notify, onVisitProfile, 
                 <button type="button" aria-label="Delete" onClick={() => void deleteComment(c)}>
                   <Trash2 />
                 </button>
+                <button
+                  type="button"
+                  aria-label="Reply"
+                  onClick={() => {
+                    setReplyTo(c);
+                    setEditing(null);
+                    window.setTimeout(() => commentInputRef.current?.focus(), 30);
+                  }}
+                >
+                  <Reply />
+                </button>
               </span>
-            </p>
+            </div>
           );
         })}
       </div>
@@ -981,7 +1530,7 @@ export default function LiveBroadcast({ title, onClose, notify, onVisitProfile, 
               referrerPolicy="no-referrer"
             />
             <h4>{incomingInvite.fromHost?.displayName || 'Solo Host'}</h4>
-            <p>Level {incomingInvite.fromHost?.level || 1} · Invited you to join 1 vs 1 Live</p>
+            <p>Level {Number(incomingInvite.fromHost?.level ?? 0)} · Invited you to join 1 vs 1 Live</p>
             <div className="pp-cohost-incoming-actions">
               <button
                 type="button"
@@ -1035,13 +1584,13 @@ export default function LiveBroadcast({ title, onClose, notify, onVisitProfile, 
                   <div>
                     <img src={cohostSession?.leftHost?.photoURL || '/resources/pardais-party-app-icon.png'} alt="" referrerPolicy="no-referrer" />
                     <b>{cohostSession?.leftHost?.displayName}</b>
-                    <small>LV.{cohostSession?.leftHost?.level || 1}</small>
+                    <small>LV.{Number(cohostSession?.leftHost?.level ?? 0)}</small>
                   </div>
                   <span className="pp-cohost-pair-vs">1v1</span>
                   <div>
                     <img src={cohostSession?.rightHost?.photoURL || '/resources/pardais-party-app-icon.png'} alt="" referrerPolicy="no-referrer" />
                     <b>{cohostSession?.rightHost?.displayName}</b>
-                    <small>LV.{cohostSession?.rightHost?.level || 1}</small>
+                    <small>LV.{Number(cohostSession?.rightHost?.level ?? 0)}</small>
                   </div>
                 </div>
                 <div className="pp-cohost-active-actions">
@@ -1075,7 +1624,7 @@ export default function LiveBroadcast({ title, onClose, notify, onVisitProfile, 
                       <div className="pp-cohost-candidate-info">
                         <b>{c.displayName}</b>
                         <small>
-                          <span className="pp-cand-lv">LV.{c.level || 1}</span>
+                          <span className="pp-cand-lv">LV.{Number(c.level ?? 0)}</span>
                           <span>· {c.viewers} watching</span>
                         </small>
                       </div>
@@ -1253,45 +1802,64 @@ export default function LiveBroadcast({ title, onClose, notify, onVisitProfile, 
         notify={notify}
       />
 
-      {/* Reply / Edit Context Bar */}
-      {(replyTo || editing) && (
-        <div className="pp-live-reply-bar">
-          <span>{editing ? 'Editing your comment' : `Replying to @${replyTo.name}`}</span>
-          <button
-            type="button"
-            onClick={() => {
-              setReplyTo(null);
-              setEditing(null);
-              setComment('');
-            }}
-          >
-            <X size={13} />
-          </button>
-        </div>
-      )}
-
-      {/* Single Flush-Bottom Transparent Host Bar: Comment Input + Invite (2 Heads) + Boosters (when 1v1) + Mic + Cam + Flip */}
-      <div className="solo-host-control-panel pp-live-single-bar">
-        <form className="pp-live-composer pp-live-composer-inline" onSubmit={sendComment}>
-          <input
-            value={comment}
-            onChange={(e) => setComment(e.target.value)}
-            placeholder={editing ? 'Edit comment…' : replyTo ? `Reply to @${replyTo.name}…` : 'Comment as host…'}
-          />
-          <button type="submit" disabled={!comment.trim()} aria-label="Send comment">
-            <Send />
-          </button>
-        </form>
-        <div className="pp-live-inline-tools">
-          <button
-            type="button"
-            className={`pp-live-icon-btn ${isCohost ? 'is-cohost-on' : ''} ${outgoingInvite ? 'is-pending-dot' : ''}`}
-            onClick={openInviteSheet}
-            aria-label="Invite solo host for 1 vs 1"
-            title={isCohost ? '1 vs 1 Co-Host' : 'Invite Solo Host'}
-          >
-            <Users size={18} />
-          </button>
+      {/* Single Flush-Bottom Transparent Host Bar (Floats cleanly above soft keyboard when typing while video stage stays locked) */}
+      <div
+        className={`solo-host-control-panel pp-live-single-bar ${commentFocused ? 'is-kb-floating' : ''}`}
+        style={commentFocused ? { bottom: `${keyboardOffset}px` } : undefined}
+      >
+        {(replyTo || editing) && (
+          <div className="pp-live-reply-inline">
+            <span>{editing ? 'Editing your comment' : `Replying to @${replyTo.name}`}</span>
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => {
+                setReplyTo(null);
+                setEditing(null);
+                setComment('');
+              }}
+              aria-label="Cancel"
+            >
+              <X size={13} />
+            </button>
+          </div>
+        )}
+        <div className="pp-live-single-bar-row">
+          <form className="pp-live-composer pp-live-composer-inline" onSubmit={sendComment}>
+            <input
+              ref={commentInputRef}
+              value={comment}
+              onChange={(e) => setComment(e.target.value)}
+              onFocus={() => {
+                if (commentBlurTimerRef.current) window.clearTimeout(commentBlurTimerRef.current);
+                setCommentFocused(true);
+              }}
+              onBlur={() => {
+                if (commentBlurTimerRef.current) window.clearTimeout(commentBlurTimerRef.current);
+                commentBlurTimerRef.current = window.setTimeout(() => setCommentFocused(false), 120);
+              }}
+              placeholder={editing ? 'Edit comment…' : replyTo ? `Reply to @${replyTo.name}…` : 'Comment as host…'}
+            />
+            <button
+              type="submit"
+              disabled={!comment.trim()}
+              aria-label="Send comment"
+              onMouseDown={(e) => e.preventDefault()}
+            >
+              <Send />
+            </button>
+          </form>
+          {!commentFocused && (
+            <div className="pp-live-inline-tools">
+              <button
+                type="button"
+                className={`pp-live-icon-btn ${isCohost ? 'is-cohost-on' : ''} ${outgoingInvite ? 'is-pending-dot' : ''}`}
+                onClick={openInviteSheet}
+                aria-label="Invite solo host for 1 vs 1"
+                title={isCohost ? '1 vs 1 Co-Host' : 'Invite Solo Host'}
+              >
+                <Users size={18} />
+              </button>
           {isCohost && (
             <button
               type="button"
@@ -1335,7 +1903,37 @@ export default function LiveBroadcast({ title, onClose, notify, onVisitProfile, 
             <Camera size={18} />
           </button>
         </div>
+          )}
+        </div>
       </div>
+
+      {/* Solo Live Host Full-Song Music Drawer */}
+      <RoomMusicDrawer
+        open={musicOpen}
+        onClose={() => setMusicOpen(false)}
+        title="Solo Live Full-Song Music"
+        subtitle="Host DJ · Play complete full-length songs or upload MP3 live for all viewers."
+        activeTrack={activeMusicTrack}
+        musicQuery={musicQuery}
+        onMusicQueryChange={setMusicQuery}
+        musicResults={musicResults}
+        musicLoading={musicLoading}
+        musicError={musicError}
+        musicVolume={musicVolume}
+        onMusicVolumeChange={setMusicVolume}
+        playbackMode={musicPlaybackMode}
+        onPlaybackModeChange={setMusicPlaybackMode}
+        currentTimeSec={musicCurrentSec}
+        durationSec={musicDurationSec}
+        onSeek={handleSeekMusic}
+        canStop={Boolean(activeMusicTrack)}
+        busyTrackId={musicBusyTrackId}
+        onSearch={(q) => void searchMusic(q)}
+        onPlayTrack={(t) => void handlePlayTrack(t)}
+        onTogglePlayPause={() => void handleTogglePlayPauseMusic()}
+        onStop={() => void handleStopMusic()}
+        onPickLocalFile={(e) => void handlePickLocalMusicFile(e)}
+      />
     </section>
   );
 }

@@ -331,7 +331,9 @@ export function getLocalFallbackServices() {
           accountStatus: 'active',
           coinBalance: 0,
           earningDiamonds: 0,
-          level: 1,
+          totalQualifyingCoinsSpent: 0,
+          totalCoinsGifted: 0,
+          level: 0,
           createdAt: new Date(),
           updatedAt: new Date(),
         });

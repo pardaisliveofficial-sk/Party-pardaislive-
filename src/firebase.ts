@@ -4,9 +4,14 @@ import { FirebaseAuthentication } from '@capacitor-firebase/authentication';
 import {
   GoogleAuthProvider,
   signInWithCredential,
+  signInWithCustomToken,
+  signInWithEmailAndPassword,
+  createUserWithEmailAndPassword,
+  updateProfile,
   getAuth,
   setPersistence,
   browserLocalPersistence,
+  browserSessionPersistence,
   signInWithPopup,
   type User,
 } from 'firebase/auth';
@@ -116,6 +121,43 @@ export async function signInWithGoogle() {
 
   // Browser: retain the existing web popup flow.
   return signInWithPopup(auth, googleProvider);
+}
+
+export async function completeEmailAuthSession(params: {
+  customToken?: string;
+  email: string;
+  password: string;
+  displayName?: string;
+  rememberMe?: boolean;
+  isNewSignup?: boolean;
+}) {
+  await setPersistence(auth, params.rememberMe === false ? browserSessionPersistence : browserLocalPersistence);
+
+  if (params.customToken) {
+    const cred = await signInWithCustomToken(auth, params.customToken);
+    if (params.displayName && !cred.user.displayName) {
+      await updateProfile(cred.user, { displayName: params.displayName }).catch(() => undefined);
+    }
+    return cred;
+  }
+
+  // Fallback for local preview environments without Firebase Admin service account
+  if (params.isNewSignup) {
+    try {
+      const cred = await createUserWithEmailAndPassword(auth, params.email, params.password);
+      if (params.displayName) {
+        await updateProfile(cred.user, { displayName: params.displayName }).catch(() => undefined);
+      }
+      return cred;
+    } catch (err: any) {
+      if (err?.code === 'auth/email-already-in-use') {
+        return signInWithEmailAndPassword(auth, params.email, params.password);
+      }
+      throw err;
+    }
+  }
+
+  return signInWithEmailAndPassword(auth, params.email, params.password);
 }
 
 function sanitizeUsername(raw: string, fallbackUid: string): string {

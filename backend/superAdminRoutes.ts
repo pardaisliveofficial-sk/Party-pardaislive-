@@ -2,9 +2,13 @@ import { randomUUID } from 'node:crypto';
 import { json, error, type RouteContext, type RouteMap } from './httpRouter.ts';
 import {
   computeLevelProgress,
+  DEFAULT_LEVEL_ROWS,
   getLevelConfig,
+  LEVEL_SCHEMA_VERSION,
+  resolveUserLevel,
   validateAndSanitizeLevelRows,
 } from './levelEconomy.ts';
+import { dispatchNotification } from './realtimeHub.ts';
 import {
   isValidWithdrawStatus,
   validateWithdrawTransition,
@@ -13,6 +17,13 @@ import {
   getPkConfig,
   normalizePkConfig,
 } from './pkEconomy.ts';
+import {
+  clampOpacity,
+  clampVolume,
+  detectAnimationType,
+  ensureDefaultGiftsSeeded,
+  normalizeGiftDoc,
+} from './giftCatalog.ts';
 
 export const SUPER_ADMIN_EMAILS = new Set<string>([
   'saifkhokhar657@gmail.com',
@@ -290,12 +301,15 @@ export function createSuperAdminRoutes({ verifiedUser, services, databaseId }: D
             .set({ uid: user.uid, lastDeviceId: deviceId, lastSeenAt: new Date() }, { merge: true });
         }
 
-        const [userSnap, ctrlSnap, deviceSnap, settingsSnap, levelConfig] = await Promise.all([
+        const [userSnap, ctrlSnap, deviceSnap, settingsSnap, levelConfig, followersSnap, followingSnap, userReelsSnap] = await Promise.all([
           db.collection('ppUsers').doc(user.uid).get(),
           db.collection('ppUserControls').doc(user.uid).get(),
           deviceId ? db.collection('ppBlockedDevices').doc(deviceId).get() : Promise.resolve(null),
           db.collection('ppAdminConfig').doc('appSettings').get(),
           getLevelConfig(db),
+          db.collection('ppReelFollows').where('followingUid', '==', user.uid).limit(1000).get().catch(() => ({ docs: [] })),
+          db.collection('ppReelFollows').where('followerUid', '==', user.uid).limit(1000).get().catch(() => ({ docs: [] })),
+          db.collection('ppReels').where('ownerUid', '==', user.uid).limit(200).get().catch(() => ({ docs: [] })),
         ]);
 
         // Refresh user's real online presence timestamp non-destructively
@@ -309,7 +323,17 @@ export function createSuperAdminRoutes({ verifiedUser, services, databaseId }: D
         const suspendedUntil = toIso(c.suspendedUntil);
         const suspendedActive = Boolean(c.suspended) && (!suspendedUntil || Date.parse(suspendedUntil) > Date.now());
         const spent = Math.max(0, Number(u.totalQualifyingCoinsSpent ?? u.totalCoinsGifted ?? 0));
-        const levelProgress = computeLevelProgress(spent, levelConfig.levels, Number(u.level || 1));
+        const effectiveLevel = resolveUserLevel(u, 0);
+        const levelProgress = computeLevelProgress(spent, levelConfig.levels, effectiveLevel);
+
+        const followerUids = new Set((followersSnap.docs || []).map((doc: any) => String(doc.data()?.followerUid || '')).filter(Boolean));
+        const followingUids = new Set((followingSnap.docs || []).map((doc: any) => String(doc.data()?.followingUid || '')).filter(Boolean));
+        let friendsCount = 0;
+        followingUids.forEach((fUid) => { if (followerUids.has(fUid)) friendsCount += 1; });
+        const likesCount = (userReelsSnap.docs || []).reduce(
+          (sum: number, doc: any) => sum + Math.max(0, Number(doc.data()?.likesCount || 0)),
+          0,
+        );
 
         const rawPhotoUrl = String(u.photoURL || '').trim();
         const rawCoverUrl = String(u.coverURL || '').trim();
@@ -340,6 +364,10 @@ export function createSuperAdminRoutes({ verifiedUser, services, databaseId }: D
           coverStorage,
           level: levelProgress.level,
           levelProgress,
+          followersCount: followerUids.size,
+          followingCount: followingUids.size,
+          friendsCount,
+          likesCount,
           vipLevel: Math.max(0, Number(u.vipLevel || 0)),
           vipLabel: String(u.vipLabel || (Number(u.vipLevel || 0) > 0 ? `VIP ${u.vipLevel}` : 'Member')),
           coinBalance: Number(u.coinBalance ?? 0),
@@ -575,7 +603,7 @@ export function createSuperAdminRoutes({ verifiedUser, services, databaseId }: D
             totalQualifyingCoinsSpent: Math.max(0, Number(u.totalQualifyingCoinsSpent ?? u.totalCoinsGifted ?? 0)),
             totalGiftsSent: Math.max(0, Number(u.totalGiftsSent || 0)),
             totalGiftsReceived: Math.max(0, Number(u.totalGiftsReceived || 0)),
-            level: Math.max(1, Number(u.level || 1)),
+            level: resolveUserLevel(u, 0),
             vipLevel: Math.max(0, Number(u.vipLevel || 0)),
             vipLabel: String(u.vipLabel || (Number(u.vipLevel || 0) > 0 ? `VIP ${u.vipLevel}` : 'Member')),
             verifiedTag: Boolean(u.verifiedTag),
@@ -681,7 +709,7 @@ export function createSuperAdminRoutes({ verifiedUser, services, databaseId }: D
         const u = userSnap.data() || {};
         const c = ctrlSnap.exists ? ctrlSnap.data() || {} : {};
         const spent = Math.max(0, Number(u.totalQualifyingCoinsSpent ?? u.totalCoinsGifted ?? 0));
-        const levelProgress = computeLevelProgress(spent, levelConfig.levels, Number(u.level || 1));
+        const levelProgress = computeLevelProgress(spent, levelConfig.levels, resolveUserLevel(u, 0));
 
         const walletHistory = txSnap.docs
           .map((d: any) => {
@@ -743,8 +771,8 @@ export function createSuperAdminRoutes({ verifiedUser, services, databaseId }: D
         const levelHistory = levelHistorySnap.docs
           .map((d: any) => ({
             id: d.id,
-            previousLevel: Number(d.data()?.previousLevel || 1),
-            newLevel: Number(d.data()?.newLevel || 1),
+            previousLevel: Number(d.data()?.previousLevel ?? 0),
+            newLevel: Number(d.data()?.newLevel ?? 0),
             totalQualifyingCoinsSpent: Number(d.data()?.totalQualifyingCoinsSpent || 0),
             roomType: String(d.data()?.roomType || ''),
             createdAt: toIso(d.data()?.createdAt),
@@ -886,12 +914,18 @@ export function createSuperAdminRoutes({ verifiedUser, services, databaseId }: D
           await logAudit(db, admin, 'toggle_party', targetUid, `Party ${partyDisabled ? 'OFF' : 'ON'} for ${targetData.displayName || targetUid}`);
           message = `Party Rooms turned ${partyDisabled ? 'OFF' : 'ON'} for this user.`;
         } else if (action === 'set_level_vip') {
-          const level = Math.max(1, Math.min(100, Math.floor(Number(body.level ?? targetData.level ?? 1))));
+          const level = Math.max(0, Math.min(100, Math.floor(Number(body.level ?? resolveUserLevel(targetData, 0)))));
           const vipLevel = Math.max(0, Math.min(16, Math.floor(Number(body.vipLevel ?? targetData.vipLevel ?? 0))));
           const vipLabel =
             String(body.vipLabel || '').trim().slice(0, 32) ||
             (vipLevel >= 13 ? `Super VIP ${vipLevel - 12}` : vipLevel > 0 ? `VIP ${vipLevel}` : 'Member');
-          const patch: Record<string, any> = { level, vipLevel, vipLabel, updatedAt: now };
+          const patch: Record<string, any> = {
+            level,
+            adminLevelOverride: level > 0,
+            vipLevel,
+            vipLabel,
+            updatedAt: now,
+          };
           if (typeof body.verifiedTag === 'boolean') {
             patch.verifiedTag = body.verifiedTag;
             patch.kycStatus = body.verifiedTag ? 'approved' : String(targetData.kycStatus || 'none');
@@ -1021,6 +1055,15 @@ export function createSuperAdminRoutes({ verifiedUser, services, databaseId }: D
               targetUid,
               `${txResult.note} (${txResult.previousBalance.toLocaleString()} -> ${txResult.nextBalance.toLocaleString()} Coins)`,
             );
+            void dispatchNotification(db, {
+              uid: targetUid,
+              category: 'walletAndLevel',
+              type: 'Coin Load',
+              title: txResult.delta >= 0 ? 'Coins Credited to Wallet' : 'Wallet Balance Updated',
+              body: `${txResult.delta >= 0 ? `+${txResult.delta.toLocaleString()}` : txResult.delta.toLocaleString()} Coins · New balance: ${txResult.nextBalance.toLocaleString()} Coins`,
+              actionType: 'wallet',
+              relatedId: txResult.transactionId,
+            });
           }
           message = `${txResult.note} (Balance: ${txResult.nextBalance.toLocaleString()} Coins).`;
         } else if (action === 'adjust_diamonds') {
@@ -1332,22 +1375,11 @@ export function createSuperAdminRoutes({ verifiedUser, services, databaseId }: D
       try {
         await requireSuperAdmin(ctx);
         const { db } = await services();
-        const snap = await db.collection('ppGiftCatalog').limit(200).get();
+        await ensureDefaultGiftsSeeded(db);
+        const snap = await db.collection('ppGiftCatalog').limit(250).get();
         const gifts = snap.docs
-          .map((d: any) => {
-            const g = d.data() || {};
-            return {
-              id: d.id,
-              name: String(g.name || 'Gift'),
-              coins: Math.max(1, Number(g.coins || g.coinValue || 100)),
-              category: String(g.category || 'Luxury'),
-              imageUrl: String(g.imageUrl || ''),
-              animationUrl: String(g.animationUrl || ''),
-              displayOrder: Number(g.displayOrder || 999),
-              active: g.active !== false,
-            };
-          })
-          .sort((a: any, b: any) => a.displayOrder - b.displayOrder || a.coins - b.coins);
+          .map((d: any) => normalizeGiftDoc(d.id, d.data()))
+          .sort((a: any, b: any) => a.displayOrder - b.displayOrder || a.coins - b.coins || a.name.localeCompare(b.name));
         return json({ gifts });
       } catch (e) {
         return handleAdminError(e);
@@ -1363,6 +1395,11 @@ export function createSuperAdminRoutes({ verifiedUser, services, databaseId }: D
           coins?: number;
           category?: string;
           imageUrl?: string;
+          animationUrl?: string;
+          animationType?: string;
+          opacity?: number;
+          volume?: number;
+          durationSec?: number;
           displayOrder?: number;
           active?: boolean;
         };
@@ -1370,27 +1407,58 @@ export function createSuperAdminRoutes({ verifiedUser, services, databaseId }: D
         const coins = Math.max(1, Math.floor(Number(body.coins || 0)));
         if (!name) return error('Gift name is required.', 400);
         const { db } = await services();
+        const existingId = String(body.id || '').trim();
         const id =
-          String(body.id || '').trim() ||
+          existingId ||
           `gift-${name.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 28)}-${randomUUID().slice(0, 4)}`;
-        const imageUrl = String(body.imageUrl || '').trim().slice(0, 500);
+        const rawImage = String(body.imageUrl ?? '').trim().slice(0, 500);
         const safeImg =
-          !imageUrl || imageUrl.startsWith('/') || imageUrl.startsWith('https://')
-            ? imageUrl
+          !rawImage || rawImage.startsWith('/') || rawImage.startsWith('https://')
+            ? rawImage
             : '';
-        const payload = {
+        const rawAnim = String(body.animationUrl ?? '').trim().slice(0, 500);
+        const safeAnim =
+          !rawAnim || rawAnim.startsWith('/') || rawAnim.startsWith('https://')
+            ? rawAnim
+            : '';
+        const animationType = detectAnimationType(safeAnim, body.animationType);
+        const opacity = clampOpacity(body.opacity, 0.9);
+        const volume = clampVolume(body.volume, 1);
+        const durationSec = Math.max(0, Math.min(120, Math.round(Number(body.durationSec || 0) * 10) / 10));
+        const now = new Date();
+        const payload: Record<string, any> = {
           id,
           name,
           coins,
-          category: String(body.category || 'Luxury').trim().slice(0, 32),
-          ...(safeImg ? { imageUrl: safeImg } : {}),
+          category: String(body.category || 'Luxury').trim().slice(0, 32) || 'Luxury',
+          opacity,
+          volume,
+          durationSec,
+          animationType,
           displayOrder: Math.max(1, Math.floor(Number(body.displayOrder || 50))),
           active: body.active !== false,
-          updatedAt: new Date(),
+          updatedAt: now,
         };
+        if (body.imageUrl !== undefined) {
+          payload.imageUrl = safeImg;
+        }
+        if (body.animationUrl !== undefined) {
+          payload.animationUrl = safeAnim;
+        }
+        if (!existingId) {
+          payload.createdAt = now;
+        }
         await db.collection('ppGiftCatalog').doc(id).set(payload, { merge: true });
-        await logAudit(db, admin, 'gift_save', id, `Saved gift ${name} (${coins} Coins, active=${payload.active})`);
-        return json({ ok: true, gift: payload });
+        const savedSnap = await db.collection('ppGiftCatalog').doc(id).get();
+        const savedGift = normalizeGiftDoc(id, savedSnap.data());
+        await logAudit(
+          db,
+          admin,
+          'gift_save',
+          id,
+          `Saved gift ${name} (${coins} Coins, ${savedGift.animationType.toUpperCase()}, opacity=${Math.round(savedGift.opacity * 100)}%, volume=${Math.round(savedGift.volume * 100)}%, active=${savedGift.active})`,
+        );
+        return json({ ok: true, gift: savedGift });
       } catch (e) {
         return handleAdminError(e);
       }
@@ -1604,8 +1672,30 @@ export function createSuperAdminRoutes({ verifiedUser, services, databaseId }: D
             });
           }
 
-          return { prevStatus: transition.prevStatus, nextStatus: transition.nextStatus, refundedNow };
+          return {
+            prevStatus: transition.prevStatus,
+            nextStatus: transition.nextStatus,
+            refundedNow,
+            notifyUid: String(r.uid || ''),
+            notifyTitle: `Withdrawal ${transition.nextStatus.replace(/_/g, ' ').toUpperCase()}`,
+            notifyBody:
+              transition.nextStatus === 'paid'
+                ? `Your withdrawal of Rs. ${pkrAmount.toLocaleString()} via ${String(r.method || '')} has been marked PAID${paymentReference ? ` (Ref: ${paymentReference})` : ''}.`
+                : `Your withdrawal request (${diamonds.toLocaleString()} Diamonds / Rs. ${pkrAmount.toLocaleString()}) is now ${transition.nextStatus.replace(/_/g, ' ')}.`,
+          };
         });
+
+        if (outcome.notifyUid) {
+          void dispatchNotification(db, {
+            uid: outcome.notifyUid,
+            category: 'walletAndLevel',
+            type: 'Coin Load',
+            title: outcome.notifyTitle,
+            body: outcome.notifyBody,
+            actionType: 'wallet',
+            relatedId: requestId,
+          });
+        }
 
         await logAudit(
           db,
@@ -1944,8 +2034,10 @@ export function createSuperAdminRoutes({ verifiedUser, services, databaseId }: D
     'POST /api/super-admin/levels/save': [async (ctx) => {
       try {
         const admin = await requireSuperAdmin(ctx);
-        const body = (ctx.body || {}) as { levels?: any[] };
-        const validated = validateAndSanitizeLevelRows(body.levels || []);
+        const body = (ctx.body || {}) as { levels?: any[]; resetToOfficial?: boolean };
+        const validated = body.resetToOfficial
+          ? ({ ok: true as const, rows: DEFAULT_LEVEL_ROWS })
+          : validateAndSanitizeLevelRows(body.levels || []);
         if (!validated.ok) return error(validated.error, 400);
         const { db } = await services();
         const ref = db.collection('ppAdminConfig').doc('levelConfig');
@@ -1954,6 +2046,7 @@ export function createSuperAdminRoutes({ verifiedUser, services, databaseId }: D
         const now = new Date();
         const payload = {
           key: 'levelConfig',
+          schemaVersion: LEVEL_SCHEMA_VERSION,
           coinsPerPkr: 10,
           pkrPer100kCoins: 10000,
           version: prevVersion + 1,
@@ -1962,7 +2055,13 @@ export function createSuperAdminRoutes({ verifiedUser, services, databaseId }: D
           updatedAt: now,
         };
         await ref.set(payload, { merge: true });
-        await logAudit(db, admin, 'levels_config_save', 'levelConfig', `Updated 100-level progression table (v${prevVersion + 1})`);
+        await logAudit(
+          db,
+          admin,
+          'levels_config_save',
+          'levelConfig',
+          `${body.resetToOfficial ? 'Reset to official' : 'Updated'} 0–100 level progression table (v${prevVersion + 1})`,
+        );
         return json({ ok: true, ...payload, updatedAt: now.toISOString() });
       } catch (e) {
         return handleAdminError(e);
