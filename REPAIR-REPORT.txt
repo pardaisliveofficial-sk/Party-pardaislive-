@@ -1,6 +1,6 @@
 Pardais Party — Android-only release configuration update
-Release version: 1.0.7
-Android versionCode: 8
+Release version: 1.0.8
+Android versionCode: 10
 Package ID: com.pardaisparty.app
 Frontend URL: https://pardaisparty.soulverseapps.com
 API URL: https://api.pardaisparty.soulverseapps.com
@@ -12,12 +12,12 @@ Source basis:
   data logic have been preserved byte-for-byte.
 
 Changes:
-- Android versionName: 1.0.7
-- Android versionCode: 8
+- Android versionName: 1.0.8
+- Android versionCode: 10
 - Android minSdkVersion: 24
 - Android compileSdkVersion: 36
 - Android targetSdkVersion: 36
-- Android build workflow artifact labels/version metadata aligned to versionCode 8.
+- Android build workflow artifact labels/version metadata aligned to versionCode 10.
 
 Explicitly not changed:
 - src/App.tsx

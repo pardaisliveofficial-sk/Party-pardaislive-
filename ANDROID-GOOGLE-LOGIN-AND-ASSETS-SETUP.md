@@ -32,3 +32,16 @@ The workflow performs these steps and builds a debug APK. A signed release APK/A
 ## Release
 
 Version: `1.0.7`; versionCode: `8`; package: `com.pardaisparty.app`.
+
+## GitHub Actions: provide google-services.json
+
+The generated Android project is not committed in this repository. For GitHub Actions builds, add the full contents of the refreshed Firebase `google-services.json` as a repository Actions secret named `GOOGLE_SERVICES_JSON` (plain JSON text, not base64). The workflow will write it to `android/app/google-services.json` after generating the Android project and before Capacitor sync. Never paste service-account private keys here; this file is the Android client configuration.
+
+For Play Store-installed builds, the Firebase Android app must include the Play Console **App signing** SHA-1 and SHA-256 fingerprints. The upload-key fingerprints alone are not sufficient for Google sign-in from Play-distributed builds.
+
+
+## Android plugin registration verification (release 1.0.8 / code 10)
+
+The GitHub Actions workflow now runs `scripts/verify-android-google-auth.mjs` immediately after `npx cap sync android`. It checks that `@capacitor-firebase/authentication` is installed, its Android implementation exists, and Capacitor has registered it in the generated Android Gradle project. The workflow stops before producing an APK if native registration is missing.
+
+A web deployment alone cannot add a native Capacitor plugin to an already-installed APK. After this source is pushed to `main`, wait for the Android GitHub Actions workflow to finish, install the newly built APK for testing (or publish the signed AAB to Closed Testing), and test Google login on the Android app. The existing browser popup flow is intentionally unchanged.

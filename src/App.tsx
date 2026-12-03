@@ -1341,12 +1341,27 @@ function App() {
       await signInWithGoogle();
     } catch (error) {
       console.error('Pardais Party Google sign-in failed', error);
-      const code = (error as { code?: string })?.code || '';
-      setAuthError(code === 'auth/unauthorized-domain'
-        ? `This domain (${window.location.hostname}) is not authorized in Firebase Authentication. Add it under Authorized domains in the Firebase Console.`
-        : code === 'auth/popup-closed-by-user'
-          ? 'Google sign-in was cancelled. Please try again.'
-          : 'Google sign-in could not complete. Check that Google is enabled in Firebase Authentication and try again.');
+      const authError = error as { code?: string; message?: string };
+      const code = String(authError?.code || '');
+      const message = String(authError?.message || '');
+      const diagnostic = `${code} ${message}`.toLowerCase();
+      // Keep the technical reason in device logs so Play-installed failures can be diagnosed.
+      console.error('Pardais Party Google auth diagnostic:', { code, message });
+      let friendlyMessage = 'Google sign-in failed. Please try again.';
+      if (code === 'auth/unauthorized-domain') {
+        friendlyMessage = `This domain (${window.location.hostname}) is not authorized in Firebase Authentication. Add it under Authorized domains in Firebase Console.`;
+      } else if (code === 'auth/popup-closed-by-user' || diagnostic.includes('cancel')) {
+        friendlyMessage = 'Google sign-in was cancelled. Please try again.';
+      } else if (diagnostic.includes('developer_error') || diagnostic.includes('10') || diagnostic.includes('sha1') || diagnostic.includes('certificate')) {
+        friendlyMessage = 'Google sign-in setup error: check the Android package name and add the Google Play App Signing SHA-1/SHA-256 fingerprints in Firebase, then download the latest google-services.json.';
+      } else if (diagnostic.includes('12500') || diagnostic.includes('sign_in_failed') || diagnostic.includes('oauth')) {
+        friendlyMessage = 'Google sign-in configuration is incomplete. Verify that Google is enabled in Firebase Authentication and that the latest google-services.json contains the OAuth client IDs.';
+      } else if (code.startsWith('auth/')) {
+        friendlyMessage = `Firebase Google sign-in error (${code}). Check Firebase Authentication → Google provider settings.`;
+      } else if (message) {
+        friendlyMessage = `Google sign-in failed: ${message.slice(0, 180)}`;
+      }
+      setAuthError(friendlyMessage);
     } finally {
       setAuthBusy(false);
     }
