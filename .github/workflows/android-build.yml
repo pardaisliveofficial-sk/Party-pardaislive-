@@ -75,7 +75,7 @@ jobs:
       - name: Set Android version, permissions and Google sign-in dependencies
         run: node scripts/prepare-android.mjs
 
-      - name: Verify Android Picture-in-Picture integration
+      - name: Verify Android Picture-in-Picture plugin integration
         run: node scripts/verify-android-pip.mjs
 
       - name: Setup Java JDK 21
@@ -96,7 +96,7 @@ jobs:
       - name: Upload Debug APK
         uses: actions/upload-artifact@v4
         with:
-          name: pardais-party-v1.0.9-code11-debug-apk
+          name: pardais-party-v1.0.9-code11-pip-fix-debug-apk
           path: android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 14
@@ -148,7 +148,7 @@ jobs:
         if: steps.signing.outputs.available == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: pardais-party-v1.0.9-code11-release-apk
+          name: pardais-party-v1.0.9-code11-pip-fix-release-apk
           path: android/app/build/outputs/apk/release/*.apk
           if-no-files-found: error
           retention-days: 30
@@ -157,7 +157,7 @@ jobs:
         if: steps.signing.outputs.available == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: pardais-party-v1.0.9-code11-release-aab
+          name: pardais-party-v1.0.9-code11-pip-fix-release-aab
           path: android/app/build/outputs/bundle/release/*.aab
           if-no-files-found: error
           retention-days: 30

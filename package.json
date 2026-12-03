@@ -38,7 +38,7 @@
     "tsx": "^4.23.15",
     "web-push": "^4.0.0",
     "ws": "^8.23.1",
-    "@pardaisparty/capacitor-pip": "file:./plugins/pardais-capacitor-pip"
+    "@pardaisparty/capacitor-pip": "file:plugins/pardais-capacitor-pip"
   },
   "devDependencies": {
     "@firebase/eslint-plugin-security-rules": "^0.0.2",

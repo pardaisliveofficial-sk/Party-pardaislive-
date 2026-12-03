@@ -28,7 +28,21 @@ if (!activity.includes('PardaisPipPlugin.isPipEnabled()')) {
   throw new Error('MainActivity automatic PiP callback is not installed.');
 }
 const settings = fs.readFileSync(gradleSettings, 'utf8');
-if (!settings.includes('pardais-capacitor-pip')) {
-  throw new Error('Local Pardais Capacitor PiP plugin is not included in Android Gradle settings.');
+const appGradleCandidates = [
+  path.resolve('android/app/capacitor.build.gradle'),
+  path.resolve('android/app/build.gradle'),
+  path.resolve('android/app/build.gradle.kts'),
+].filter((file) => fs.existsSync(file));
+const appGradleText = appGradleCandidates.map((file) => fs.readFileSync(file, 'utf8')).join('\\n');
+const pipPluginRegistered =
+  settings.includes('capacitor-pip') ||
+  settings.includes('@pardaisparty/capacitor-pip') ||
+  appGradleText.includes('capacitor-pip') ||
+  appGradleText.includes('@pardaisparty/capacitor-pip');
+if (!pipPluginRegistered) {
+  throw new Error(
+    'Local @pardaisparty/capacitor-pip dependency was not registered by Capacitor. ' +
+    'Confirm npm installed the file dependency and rerun npx cap sync android.'
+  );
 }
 console.log('Verified Android PiP manifest, MainActivity callback, and native plugin registration.');

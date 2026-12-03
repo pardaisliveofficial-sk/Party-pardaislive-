@@ -4313,7 +4313,7 @@ function App() {
       )}
       {liveExperience && <div className={`live-experience-backdrop${liveExperienceMinimized ? ' is-minimized' : ''}`}>
         {!liveExperienceMinimized && <button className="pp-live-minimize-button" type="button" aria-label="Minimize live room" title="Minimize live room" onClick={() => setLiveExperienceMinimized(true)}>
-          <span aria-hidden="true">−</span>
+          <span aria-hidden="true">⌄</span>
         </button>}
         {liveExperience==='solo' ? <LiveBroadcast title={soloLiveTitle || 'Pardais Party Live'} onClose={()=>setLiveExperience(null)} onVisitProfile={(u)=>setSelectedPublicUser(u)} onOpenChat={()=>{setLiveExperience(null);setActive('Chat');}} notify={notify}/> : liveExperience==='viewer' ? <LiveViewerConnected live={viewerHost} onClose={()=>setLiveExperience(null)} onOpenWallet={()=>{setLiveExperience(null);setActive('Wallet');}} onVisitProfile={(u)=>setSelectedPublicUser(u)} onOpenChat={()=>{setLiveExperience(null);setActive('Chat');}} notify={notify}/> : <PartyRoomConnected roomId={activePartyId} roomTitle={activePartyTitle} layout={activePartyLayout} initialIsHost={activePartyIsHost} initialCoverUrl={activePartyCover} initialHost={activePartyHost} onClose={()=>setLiveExperience(null)} onOpenWallet={()=>{setLiveExperience(null);setActive('Wallet');}} onVisitProfile={(u)=>setSelectedPublicUser(u)} onOpenChat={()=>{setLiveExperience(null);setActive('Chat');}} notify={notify}/>}
       </div>}
