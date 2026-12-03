@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { PardaisPip } from '@pardaisparty/capacitor-pip';
 import ChatScreenComponent, { type ChatPerson } from './ChatScreen';
 import ReelsScreen from './ReelsScreen';
 import LiveBroadcast from './LiveBroadcast';
@@ -501,6 +502,15 @@ function App() {
   const [goLiveOpen, setGoLiveOpen] = useState(false);
   const [soloLiveTitle, setSoloLiveTitle] = useState('');
   const [liveExperience, setLiveExperience] = useState<'solo' | 'party' | 'viewer' | null>(null);
+  const [liveExperienceMinimized, setLiveExperienceMinimized] = useState(false);
+
+  useEffect(() => {
+    PardaisPip.setEnabled({ enabled: Boolean(liveExperience) }).catch(() => undefined);
+  }, [liveExperience]);
+
+  useEffect(() => {
+    if (!liveExperience) setLiveExperienceMinimized(false);
+  }, [liveExperience]);
   const [viewerHost, setViewerHost] = useState<any>({id:'',name:'Pardais Member',title:'Pardais Party Live',level:0,vip:'',dp:'P'});
   const [profileVideoTab, setProfileVideoTab] = useState<'Public' | 'Private' | 'Liked' | 'Saved'>('Public');
   const [settingsOpen,setSettingsOpen]=useState(false);
@@ -1147,6 +1157,7 @@ function App() {
   // Mobile hardware / browser back button navigation stack
   const navBackRef = useRef({
     liveExperience,
+    liveExperienceMinimized,
     superAdminOpen,
     settingsOpen,
     editProfileOpen,
@@ -1170,6 +1181,7 @@ function App() {
   });
   navBackRef.current = {
     liveExperience,
+    liveExperienceMinimized,
     superAdminOpen,
     settingsOpen,
     editProfileOpen,
@@ -1216,7 +1228,7 @@ function App() {
       if (s.achievementVaultOpen) { setAchievementVaultOpen(false); window.history.pushState({ pardaisNav: true }, ''); return; }
       if (s.agencyCenterOpen) { setAgencyCenterOpen(false); window.history.pushState({ pardaisNav: true }, ''); return; }
       if (s.coupleOpen) { setCoupleOpen(false); window.history.pushState({ pardaisNav: true }, ''); return; }
-      if (s.liveExperience) { setLiveExperience(null); window.history.pushState({ pardaisNav: true }, ''); return; }
+      if (s.liveExperience) { if (s.liveExperienceMinimized) setLiveExperienceMinimized(false); else setLiveExperience(null); window.history.pushState({ pardaisNav: true }, ''); return; }
       if (s.active !== 'Home') { setActive('Home'); window.history.pushState({ pardaisNav: true }, ''); return; }
     };
     window.addEventListener('popstate', onPopState);
@@ -4208,7 +4220,7 @@ function App() {
         <>
       {active !== 'Home' && active !== 'Reels' && renderHeader()}
       <main className="main-content">{renderActiveScreen()}</main>
-      {!liveExperience && <nav className="bottom-nav">
+      {(!liveExperience || liveExperienceMinimized) && <nav className="bottom-nav">
         {tabs.map(({ label, icon: Icon }) => (
           <button
             key={label}
@@ -4299,7 +4311,18 @@ function App() {
           </section>
         </div>
       )}
-      {liveExperience && <div className="live-experience-backdrop">{liveExperience==='solo' ? <LiveBroadcast title={soloLiveTitle || 'Pardais Party Live'} onClose={()=>setLiveExperience(null)} onVisitProfile={(u)=>setSelectedPublicUser(u)} onOpenChat={()=>{setLiveExperience(null);setActive('Chat');}} notify={notify}/> : liveExperience==='viewer' ? <LiveViewerConnected live={viewerHost} onClose={()=>setLiveExperience(null)} onOpenWallet={()=>{setLiveExperience(null);setActive('Wallet');}} onVisitProfile={(u)=>setSelectedPublicUser(u)} onOpenChat={()=>{setLiveExperience(null);setActive('Chat');}} notify={notify}/> : <PartyRoomConnected roomId={activePartyId} roomTitle={activePartyTitle} layout={activePartyLayout} initialIsHost={activePartyIsHost} initialCoverUrl={activePartyCover} initialHost={activePartyHost} onClose={()=>setLiveExperience(null)} onOpenWallet={()=>{setLiveExperience(null);setActive('Wallet');}} onVisitProfile={(u)=>setSelectedPublicUser(u)} onOpenChat={()=>{setLiveExperience(null);setActive('Chat');}} notify={notify}/>}</div>}
+      {liveExperience && <div className={`live-experience-backdrop${liveExperienceMinimized ? ' is-minimized' : ''}`}>
+        {!liveExperienceMinimized && <button className="pp-live-minimize-button" type="button" aria-label="Minimize live room" title="Minimize live room" onClick={() => setLiveExperienceMinimized(true)}>
+          <span aria-hidden="true">−</span>
+        </button>}
+        {liveExperience==='solo' ? <LiveBroadcast title={soloLiveTitle || 'Pardais Party Live'} onClose={()=>setLiveExperience(null)} onVisitProfile={(u)=>setSelectedPublicUser(u)} onOpenChat={()=>{setLiveExperience(null);setActive('Chat');}} notify={notify}/> : liveExperience==='viewer' ? <LiveViewerConnected live={viewerHost} onClose={()=>setLiveExperience(null)} onOpenWallet={()=>{setLiveExperience(null);setActive('Wallet');}} onVisitProfile={(u)=>setSelectedPublicUser(u)} onOpenChat={()=>{setLiveExperience(null);setActive('Chat');}} notify={notify}/> : <PartyRoomConnected roomId={activePartyId} roomTitle={activePartyTitle} layout={activePartyLayout} initialIsHost={activePartyIsHost} initialCoverUrl={activePartyCover} initialHost={activePartyHost} onClose={()=>setLiveExperience(null)} onOpenWallet={()=>{setLiveExperience(null);setActive('Wallet');}} onVisitProfile={(u)=>setSelectedPublicUser(u)} onOpenChat={()=>{setLiveExperience(null);setActive('Chat');}} notify={notify}/>}
+      </div>}
+      {liveExperience && liveExperienceMinimized && <div className="pp-live-mini-player" role="button" tabIndex={0} onClick={() => setLiveExperienceMinimized(false)} onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') setLiveExperienceMinimized(false); }}>
+        <div className="pp-live-mini-indicator"><i /> LIVE</div>
+        <div className="pp-live-mini-title">{liveExperience === 'party' ? (activePartyTitle || 'Party Room') : liveExperience === 'viewer' ? (viewerHost?.title || viewerHost?.name || 'Live') : (soloLiveTitle || 'Pardais Party Live')}</div>
+        <div className="pp-live-mini-subtitle">Tap to return to live room</div>
+        <button type="button" aria-label="Leave live room" title="Leave live room" onClick={(event) => { event.stopPropagation(); setLiveExperience(null); }}>×</button>
+      </div>}
       {entryStage === 'app' && !isSuperAdmin && sessionRestrictions && (sessionRestrictions.banned || sessionRestrictions.suspended || sessionRestrictions.deviceBlocked || sessionRestrictions.maintenanceMode) && (
         <div className="pp-restricted-gate" role="alertdialog" aria-modal="true">
           <div className="pp-restricted-card">

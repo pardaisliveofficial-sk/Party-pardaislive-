@@ -334,3 +334,87 @@ button{touch-action:manipulation;-webkit-tap-highlight-color:transparent}
   .app-shell:not(.reels-mode) .nav-item svg{width:21px!important;height:21px!important}
   .app-shell:not(.reels-mode) .nav-item span{font-size:10px!important}
 }
+
+
+/* Pardais Party: persistent in-app minimized live-room player */
+.live-experience-backdrop.is-minimized {
+  display: none !important;
+}
+.pp-live-minimize-button {
+  position: fixed !important;
+  top: max(14px, env(safe-area-inset-top)) !important;
+  right: max(14px, calc((100vw - 460px) / 2 + 14px)) !important;
+  z-index: 1400 !important;
+  width: 42px !important;
+  height: 42px !important;
+  border: 1px solid rgba(255,255,255,.28) !important;
+  border-radius: 50% !important;
+  background: rgba(20,14,28,.88) !important;
+  color: #fff !important;
+  font-size: 28px !important;
+  line-height: 1 !important;
+  display: grid !important;
+  place-items: center !important;
+  box-shadow: 0 8px 24px rgba(0,0,0,.35) !important;
+}
+.pp-live-mini-player {
+  position: fixed !important;
+  z-index: 1401 !important;
+  left: 12px !important;
+  right: 12px !important;
+  bottom: calc(76px + env(safe-area-inset-bottom)) !important;
+  max-width: 436px !important;
+  margin: 0 auto !important;
+  min-height: 66px !important;
+  padding: 10px 46px 10px 14px !important;
+  border: 1px solid rgba(255,255,255,.18) !important;
+  border-radius: 16px !important;
+  background: linear-gradient(120deg, #25101d, #111827 70%, #27121d) !important;
+  color: #fff !important;
+  box-shadow: 0 12px 36px rgba(0,0,0,.5) !important;
+  cursor: pointer !important;
+  display: flex !important;
+  flex-direction: column !important;
+  justify-content: center !important;
+  gap: 3px !important;
+}
+.pp-live-mini-indicator {
+  color: #ff526f !important;
+  font-size: 10px !important;
+  font-weight: 900 !important;
+  letter-spacing: .12em !important;
+}
+.pp-live-mini-indicator i {
+  display: inline-block !important;
+  width: 7px !important;
+  height: 7px !important;
+  margin-right: 5px !important;
+  border-radius: 50% !important;
+  background: #ff3158 !important;
+  box-shadow: 0 0 9px #ff3158 !important;
+}
+.pp-live-mini-title {
+  overflow: hidden !important;
+  color: #fff !important;
+  font-size: 14px !important;
+  font-weight: 800 !important;
+  text-overflow: ellipsis !important;
+  white-space: nowrap !important;
+}
+.pp-live-mini-subtitle {
+  color: #c7c3cf !important;
+  font-size: 10px !important;
+}
+.pp-live-mini-player > button {
+  position: absolute !important;
+  top: 50% !important;
+  right: 10px !important;
+  transform: translateY(-50%) !important;
+  width: 30px !important;
+  height: 30px !important;
+  border: 0 !important;
+  border-radius: 50% !important;
+  background: rgba(255,255,255,.12) !important;
+  color: #fff !important;
+  font-size: 20px !important;
+}

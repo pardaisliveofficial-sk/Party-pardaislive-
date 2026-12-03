@@ -1,7 +1,7 @@
 {
   "name": "vite-react-app",
   "private": true,
-  "version": "1.0.8",
+  "version": "1.0.9",
   "type": "module",
   "engines": {
     "node": ">=22.12.0"
@@ -37,7 +37,8 @@
     "svgaplayerweb": "^2.3.2",
     "tsx": "^4.23.15",
     "web-push": "^4.0.0",
-    "ws": "^8.23.1"
+    "ws": "^8.23.1",
+    "@pardaisparty/capacitor-pip": "file:./plugins/pardais-capacitor-pip"
   },
   "devDependencies": {
     "@firebase/eslint-plugin-security-rules": "^0.0.2",
