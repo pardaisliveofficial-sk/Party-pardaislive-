@@ -14,16 +14,32 @@ import { PWAInstallButton } from './components/PWAInstallButton';
 import { ShareEarnModal, type ReferralSummary } from './components/ShareEarnModal';
 import { SuperAdminPanel } from './components/SuperAdminPanel';
 import { VerifiedBadge } from './components/VerifiedBadge';
+import { VoiceCallOverlay, type ActiveVoiceCall } from './components/VoiceCallOverlay';
 import { isSuperAdminEmail } from './lib/superAdmin';
 import { useTheme } from './lib/ThemeContext';
 import { useScreenWakeLock } from './lib/wakeLock';
 import { api, resolveMediaUrl } from './lib/apiClient';
 import { realtimeClient } from './lib/realtimeClient';
+import { unlockAgoraAudioPlayback } from './lib/agoraClient';
+import {
+  getSettingsInstructions,
+  hasCompletedMediaOnboarding,
+  isPolicyBlockingFeature,
+  markMediaOnboardingDone,
+  queryMediaPermission,
+  requestInitialAppMediaPermissions,
+} from './lib/mediaPermissions';
+import { App as CapacitorApp } from '@capacitor/app';
+import { Capacitor } from '@capacitor/core';
 import {
   DEFAULT_NOTIFICATION_PREFS,
   type NotificationPreferences,
+  getBrowserNotificationPermission,
   playNotificationChime,
   showNativeBrowserNotification,
+  subscribeToDevicePush,
+  syncAppBadgeCount,
+  syncDevicePushSubscriptionSilently,
 } from './lib/pushManager';
 import {
   Home,
@@ -80,12 +96,15 @@ import { onAuthStateChanged, signOut, type User } from 'firebase/auth';
 import {
   auth,
   completeEmailAuthSession,
+  consumeGoogleRedirectResult,
   ensureUserProfile,
+  hasPendingGoogleRedirect,
   loadProfileMediaFromFirestore,
   saveProfileMediaToFirestore,
   signInWithGoogle,
   updateUserProfile,
 } from './firebase';
+import { usePWAInstall } from './hooks/usePWAInstall';
 
 type Tab = 'Home' | 'Live' | 'Rooms' | 'Store' | 'Wallet' | 'Reels' | 'Chat' | 'Profile';
 
@@ -121,12 +140,12 @@ const OFFICIAL_AGENCIES = [
 ];
 
 const WALLET_COIN_PACKAGES = [
-  { coins: '5,000', rawCoins: 5000, price: 'Rs. 500' },
-  { coins: '10,000', rawCoins: 10000, price: 'Rs. 1,000' },
-  { coins: '25,000', rawCoins: 25000, price: 'Rs. 2,500' },
-  { coins: '50,000', rawCoins: 50000, price: 'Rs. 5,000' },
-  { coins: '100,000', rawCoins: 100000, price: 'Rs. 10,000' },
-  { coins: '250,000', rawCoins: 250000, price: 'Rs. 25,000' },
+  { id: 'pkg_5000', coins: '5,000', rawCoins: 5000, price: 'Rs. 500' },
+  { id: 'pkg_10000', coins: '10,000', rawCoins: 10000, price: 'Rs. 1,000' },
+  { id: 'pkg_25000', coins: '25,000', rawCoins: 25000, price: 'Rs. 2,500' },
+  { id: 'pkg_50000', coins: '50,000', rawCoins: 50000, price: 'Rs. 5,000' },
+  { id: 'pkg_100000', coins: '100,000', rawCoins: 100000, price: 'Rs. 10,000' },
+  { id: 'pkg_250000', coins: '250,000', rawCoins: 250000, price: 'Rs. 25,000' },
 ];
 
 const WALLET_OFFLINE_AGENCIES = [
@@ -535,6 +554,7 @@ function App() {
   const [profileDob, setProfileDob] = useState('');
   const [profileBio, setProfileBio] = useState('');
   const [profileStats, setProfileStats] = useState({ followingCount: 0, followersCount: 0, friendsCount: 0, likesCount: 0 });
+  const pwaInstall = usePWAInstall();
   const [editProfileOpen, setEditProfileOpen] = useState(false);
   const [coupleOpen, setCoupleOpen] = useState(false);
   const [friendSearch, setFriendSearch] = useState('');
@@ -613,8 +633,15 @@ function App() {
   const [globalLeadersLoading, setGlobalLeadersLoading] = useState(false);
   const [liveView, setLiveView] = useState('Live');
   const [walletType, setWalletType] = useState<'Gift Coins' | 'Earning Diamonds'>('Gift Coins');
-  const [paymentMethod, setPaymentMethod] = useState('Bank Card');
+  const [paymentMethod, setPaymentMethod] = useState('Card (Safepay)');
   const [selectedPackage, setSelectedPackage] = useState('100,000 Coins');
+  const [safepayConfig, setSafepayConfig] = useState<{ configured: boolean; environment: string; loaded: boolean }>({
+    configured: false,
+    environment: 'sandbox',
+    loaded: false,
+  });
+  const [safepayCheckoutBusy, setSafepayCheckoutBusy] = useState(false);
+  const [safepayStatusBanner, setSafepayStatusBanner] = useState<{ tone: 'success' | 'info' | 'error'; text: string } | null>(null);
   const [withdrawMethod, setWithdrawMethod] = useState('Easypaisa');
   const [agencySearch, setAgencySearch] = useState('');
   const [entryStage, setEntryStage] = useState<'welcome' | 'auth' | 'app'>('welcome');
@@ -857,6 +884,85 @@ function App() {
     void loadWallet();
     const timer = window.setInterval(loadWallet, 15000);
     return () => { alive = false; window.clearInterval(timer); };
+  }, [firebaseUser, refreshWallet]);
+
+  useEffect(() => {
+    let alive = true;
+    const loadSafepayConfig = async () => {
+      try {
+        const res = await api.get('/api/payments/safepay/config');
+        if (!alive) return;
+        setSafepayConfig({
+          configured: Boolean(res.data?.configured),
+          environment: String(res.data?.environment || 'sandbox'),
+          loaded: true,
+        });
+      } catch {
+        if (!alive) return;
+        setSafepayConfig((prev) => ({ ...prev, loaded: true }));
+      }
+    };
+    void loadSafepayConfig();
+    return () => { alive = false; };
+  }, []);
+
+  useEffect(() => {
+    if (!firebaseUser) return;
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('payment') !== 'safepay') return;
+    const orderId = String(params.get('orderId') || '').trim();
+    const status = String(params.get('status') || '').trim().toLowerCase();
+    if (!orderId) return;
+
+    // Clean payment query parameters from URL immediately
+    const cleanUrl = `${window.location.pathname}${window.location.hash || ''}`;
+    window.history.replaceState({}, '', cleanUrl);
+    setActive('Wallet');
+    setWalletType('Gift Coins');
+
+    let alive = true;
+    const verifyReturn = async () => {
+      setSafepayStatusBanner({
+        tone: 'info',
+        text: status === 'cancelled' ? 'Updating cancelled card checkout...' : 'Verifying your Safepay card payment...',
+      });
+      try {
+        const firebaseToken = await firebaseUser.getIdToken();
+        const res = await api.post('/api/payments/safepay/verify', {
+          firebaseToken,
+          orderId,
+          cancelled: status === 'cancelled',
+        });
+        if (!alive) return;
+        const data = res.data || {};
+        if (data.paid) {
+          if (typeof data.coinBalance === 'number') {
+            setSharedCoinBalance(data.coinBalance);
+          }
+          const msg = `Payment verified! +${Number(data.coins || 0).toLocaleString()} Gifting Coins credited to your wallet.`;
+          setSafepayStatusBanner({ tone: 'success', text: msg });
+          notify(msg);
+          void refreshWallet();
+        } else if (data.status === 'cancelled') {
+          setSafepayStatusBanner({ tone: 'info', text: 'Card payment was cancelled. No amount was charged.' });
+        } else if (data.status === 'failed') {
+          setSafepayStatusBanner({ tone: 'error', text: 'Card payment could not be completed. Please try again.' });
+        } else {
+          setSafepayStatusBanner({
+            tone: 'info',
+            text: 'Payment confirmation is still processing with Safepay. Your Coins will appear automatically once settled.',
+          });
+        }
+      } catch (err) {
+        if (!alive) return;
+        setSafepayStatusBanner({
+          tone: 'error',
+          text: err instanceof Error ? err.message : 'Could not verify Safepay payment status.',
+        });
+      }
+    };
+    void verifyReturn();
+    return () => { alive = false; };
   }, [firebaseUser, refreshWallet]);
 
   const refreshPkProfileData = useCallback(async () => {
@@ -1144,9 +1250,138 @@ function App() {
     };
   }, [firebaseUser?.uid, checkUserSession]);
 
-  // Mobile hardware / browser back button navigation stack
+  // Mobile hardware / gesture / browser back button navigation stack (Android & iOS)
+  const [chatThreadOpen, setChatThreadOpen] = useState(false);
+  const chatBackHandlerRef = useRef<(() => boolean) | null>(null);
+  const [activeVoiceCall, setActiveVoiceCall] = useState<ActiveVoiceCall | null>(null);
+  const activeVoiceCallRef = useRef<ActiveVoiceCall | null>(null);
+  activeVoiceCallRef.current = activeVoiceCall;
+  const tabHistoryRef = useRef<Tab[]>([]);
+  const lastBackExitAtRef = useRef<number>(0);
+  const [browserPushPerm, setBrowserPushPerm] = useState<NotificationPermission | 'unsupported'>(() =>
+    getBrowserNotificationPermission()
+  );
+  const [pushEnableBusy, setPushEnableBusy] = useState(false);
+  const [pushPromptDismissed, setPushPromptDismissed] = useState(() => {
+    try { return localStorage.getItem('ppPushBannerDismissed') === '1'; } catch { return false; }
+  });
+  const [mediaOnboardingOpen, setMediaOnboardingOpen] = useState(false);
+  const [mediaOnboardingBusy, setMediaOnboardingBusy] = useState(false);
+  const [mediaOnboardingError, setMediaOnboardingError] = useState('');
+  const [mediaOnboardingDenied, setMediaOnboardingDenied] = useState(false);
+  const [mediaOnboardingIframeBlocked, setMediaOnboardingIframeBlocked] = useState(false);
+
+  // Ask ONCE after login / app entry for Microphone & Camera access so voice & video work immediately everywhere
+  useEffect(() => {
+    if (entryStage !== 'app' || liveExperience) return;
+    if (hasCompletedMediaOnboarding()) return;
+    if (isPolicyBlockingFeature('microphone')) {
+      markMediaOnboardingDone();
+      return;
+    }
+    let alive = true;
+    const timer = window.setTimeout(() => {
+      void queryMediaPermission('microphone').then((status) => {
+        if (!alive) return;
+        if (status === 'granted') {
+          markMediaOnboardingDone();
+          return;
+        }
+        if (status !== 'unsupported') {
+          setMediaOnboardingOpen(true);
+        }
+      });
+    }, 650);
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+    };
+  }, [entryStage, liveExperience]);
+
+  const [navVisible, setNavVisible] = useState(true);
+  const navVisibleRef = useRef(true);
+  navVisibleRef.current = navVisible;
+  const navHideTimerRef = useRef<number | null>(null);
+  const navTapStartRef = useRef<{ x: number; y: number; t: number; target: EventTarget | null } | null>(null);
+
+  const clearNavHideTimer = useCallback(() => {
+    if (navHideTimerRef.current !== null) {
+      window.clearTimeout(navHideTimerRef.current);
+      navHideTimerRef.current = null;
+    }
+  }, []);
+
+  const hideNavNow = useCallback(() => {
+    clearNavHideTimer();
+    setNavVisible(false);
+  }, [clearNavHideTimer]);
+
+  const scheduleNavAutoHide = useCallback((ms = 3400) => {
+    clearNavHideTimer();
+    navHideTimerRef.current = window.setTimeout(() => {
+      navHideTimerRef.current = null;
+      setNavVisible(false);
+    }, ms);
+  }, [clearNavHideTimer]);
+
+  const showNavTemporarily = useCallback((ms = 3800) => {
+    setNavVisible(true);
+    scheduleNavAutoHide(ms);
+  }, [scheduleNavAutoHide]);
+
+  const closeAllOverlaysForTabSwitch = useCallback(() => {
+    setDeleteAccountOpen(false);
+    setPkBoostersOpen(false);
+    setSuperAdminOpen(false);
+    setShareEarnOpen(false);
+    setCheckinModalOpen(false);
+    setAgenciesModalOpen(false);
+    setSettingsOpen(false);
+    setEditProfileOpen(false);
+    setShowCreateParty(false);
+    setGoLiveOpen(false);
+    setShowLeaderboard(false);
+    setGlobalRankingOpen(false);
+    setSearchOpen(false);
+    setNotificationOpen(false);
+    setSelectedPublicUser(null);
+    setShareProfileOpen(false);
+    setLevelBadgesOpen(false);
+    setVipGalleryOpen(false);
+    setAchievementVaultOpen(false);
+    setAgencyCenterOpen(false);
+    setCoupleOpen(false);
+  }, []);
+
+  const selectAppTab = useCallback((nextTab: Tab) => {
+    setActive((prev) => {
+      if (prev && prev !== nextTab) {
+        const stack = tabHistoryRef.current;
+        if (stack[stack.length - 1] !== prev) {
+          stack.push(prev);
+          if (stack.length > 20) stack.shift();
+        }
+      }
+      return nextTab;
+    });
+    // Auto-hide the navigation bar shortly after opening a screen so the full screen is usable
+    scheduleNavAutoHide(260);
+  }, [scheduleNavAutoHide]);
+
+  const handleBottomNavTabPress = useCallback((nextTab: Tab) => {
+    closeAllOverlaysForTabSwitch();
+    selectAppTab(nextTab);
+  }, [closeAllOverlaysForTabSwitch, selectAppTab]);
+
+  useEffect(() => {
+    return () => clearNavHideTimer();
+  }, [clearNavHideTimer]);
+
   const navBackRef = useRef({
+    entryStage,
     liveExperience,
+    deleteAccountOpen,
+    pkBoostersOpen,
     superAdminOpen,
     settingsOpen,
     editProfileOpen,
@@ -1167,9 +1402,13 @@ function App() {
     shareEarnOpen,
     coupleOpen,
     active,
+    chatThreadOpen,
   });
   navBackRef.current = {
+    entryStage,
     liveExperience,
+    deleteAccountOpen,
+    pkBoostersOpen,
     superAdminOpen,
     settingsOpen,
     editProfileOpen,
@@ -1190,39 +1429,266 @@ function App() {
     shareEarnOpen,
     coupleOpen,
     active,
+    chatThreadOpen,
   };
+
+  const handleDeviceBack = useCallback((): boolean => {
+    const s = navBackRef.current;
+    if (s.entryStage === 'auth') {
+      setEntryStage('welcome');
+      return true;
+    }
+    if (s.entryStage !== 'app') return false;
+
+    if (s.deleteAccountOpen) { setDeleteAccountOpen(false); return true; }
+    if (s.pkBoostersOpen) { setPkBoostersOpen(false); return true; }
+    if (s.superAdminOpen) { setSuperAdminOpen(false); return true; }
+    if (s.shareEarnOpen) { setShareEarnOpen(false); return true; }
+    if (s.checkinModalOpen) { setCheckinModalOpen(false); return true; }
+    if (s.agenciesModalOpen) { setAgenciesModalOpen(false); return true; }
+    if (s.settingsOpen) { setSettingsOpen(false); return true; }
+    if (s.editProfileOpen) { setEditProfileOpen(false); return true; }
+    if (s.showCreateParty) { setShowCreateParty(false); return true; }
+    if (s.goLiveOpen) { setGoLiveOpen(false); return true; }
+    if (s.showLeaderboard) { setShowLeaderboard(false); return true; }
+    if (s.globalRankingOpen) { setGlobalRankingOpen(false); return true; }
+    if (s.searchOpen) { setSearchOpen(false); return true; }
+    if (s.notificationOpen) { setNotificationOpen(false); return true; }
+    if (s.selectedPublicUser) { setSelectedPublicUser(null); return true; }
+    if (s.shareProfileOpen) { setShareProfileOpen(false); return true; }
+    if (s.levelBadgesOpen) { setLevelBadgesOpen(false); return true; }
+    if (s.vipGalleryOpen) { setVipGalleryOpen(false); return true; }
+    if (s.achievementVaultOpen) { setAchievementVaultOpen(false); return true; }
+    if (s.agencyCenterOpen) { setAgencyCenterOpen(false); return true; }
+    if (s.coupleOpen) { setCoupleOpen(false); return true; }
+    if (s.liveExperience) { setLiveExperience(null); return true; }
+
+    if (s.active === 'Chat' && chatBackHandlerRef.current && chatBackHandlerRef.current()) {
+      return true;
+    }
+
+    if (s.active !== 'Home') {
+      const prevTab = tabHistoryRef.current.pop() || 'Home';
+      setActive(prevTab === s.active ? 'Home' : prevTab);
+      return true;
+    }
+
+    return false;
+  }, []);
+
+  // Push a browser history guard whenever entering sub-views so Android/iOS swipe & back buttons stay in-app
+  const hasInAppBackLayer =
+    entryStage === 'auth' ||
+    (entryStage === 'app' &&
+      (active !== 'Home' ||
+        chatThreadOpen ||
+        Boolean(liveExperience) ||
+        deleteAccountOpen ||
+        pkBoostersOpen ||
+        superAdminOpen ||
+        settingsOpen ||
+        editProfileOpen ||
+        showCreateParty ||
+        goLiveOpen ||
+        showLeaderboard ||
+        globalRankingOpen ||
+        searchOpen ||
+        notificationOpen ||
+        Boolean(selectedPublicUser) ||
+        shareProfileOpen ||
+        levelBadgesOpen ||
+        vipGalleryOpen ||
+        achievementVaultOpen ||
+        agencyCenterOpen ||
+        checkinModalOpen ||
+        agenciesModalOpen ||
+        shareEarnOpen ||
+        coupleOpen));
+
+  const hasModalOrSubUiOpen =
+    chatThreadOpen ||
+    deleteAccountOpen ||
+    pkBoostersOpen ||
+    superAdminOpen ||
+    settingsOpen ||
+    editProfileOpen ||
+    showCreateParty ||
+    goLiveOpen ||
+    showLeaderboard ||
+    globalRankingOpen ||
+    searchOpen ||
+    notificationOpen ||
+    Boolean(selectedPublicUser) ||
+    shareProfileOpen ||
+    levelBadgesOpen ||
+    vipGalleryOpen ||
+    achievementVaultOpen ||
+    agencyCenterOpen ||
+    checkinModalOpen ||
+    agenciesModalOpen ||
+    shareEarnOpen ||
+    coupleOpen;
+
+  // Brief peek on initial app entry, then auto-hide for full-screen immersion
   useEffect(() => {
-    if (entryStage !== 'app') return;
+    if (entryStage !== 'app' || liveExperience) {
+      hideNavNow();
+      return;
+    }
+    showNavTemporarily(2600);
+  }, [entryStage, liveExperience, hideNavNow, showNavTemporarily]);
+
+  // Immediately hide navigation bar whenever any modal, settings, or chat thread opens
+  useEffect(() => {
+    if (entryStage === 'app' && !liveExperience && hasModalOrSubUiOpen) {
+      hideNavNow();
+    }
+  }, [entryStage, liveExperience, hasModalOrSubUiOpen, hideNavNow]);
+
+  const handleAppShellPointerDown = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    if (entryStage !== 'app' || liveExperience) return;
+    navTapStartRef.current = {
+      x: e.clientX,
+      y: e.clientY,
+      t: Date.now(),
+      target: e.target,
+    };
+  }, [entryStage, liveExperience]);
+
+  const handleAppShellPointerUp = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    if (entryStage !== 'app' || liveExperience) return;
+    const start = navTapStartRef.current;
+    navTapStartRef.current = null;
+    if (!start) return;
+
+    const el = start.target instanceof Element ? start.target : null;
+    if (el?.closest('.bottom-nav')) {
+      scheduleNavAutoHide(3600);
+      return;
+    }
+    if (el?.closest('.pp-nav-reveal-zone')) {
+      return;
+    }
+
+    const dx = e.clientX - start.x;
+    const dy = e.clientY - start.y;
+    const dist = Math.hypot(dx, dy);
+    const elapsed = Date.now() - start.t;
+
+    // Gentle upward swipe from bottom edge reveals navigation bar from any screen
+    if (!navVisibleRef.current && start.y >= window.innerHeight - 44 && dy < -18 && Math.abs(dy) > Math.abs(dx)) {
+      showNavTemporarily(3800);
+      return;
+    }
+
+    // Drag/scroll hides navigation bar if currently visible
+    if (dist >= 12) {
+      if (navVisibleRef.current) hideNavNow();
+      return;
+    }
+
+    // Light tap detection (< 12px movement, < 420ms)
+    if (elapsed < 420) {
+      const interactiveTarget = el?.closest(
+        'button, a, input, textarea, select, label, [role="button"], [contenteditable="true"], video, audio, .chat-composer, .pp-voice-rec-bar, .tt-action-rail, .tt-upload-btn'
+      );
+      if (!interactiveTarget) {
+        if (navVisibleRef.current) {
+          hideNavNow();
+        } else {
+          showNavTemporarily(3800);
+        }
+      } else if (navVisibleRef.current) {
+        // User tapped a real screen control to work on the UI — hide nav bar out of the way
+        hideNavNow();
+      }
+    }
+  }, [entryStage, liveExperience, hideNavNow, scheduleNavAutoHide, showNavTemporarily]);
+
+  const handleAppShellFocusCapture = useCallback((e: React.FocusEvent<HTMLDivElement>) => {
+    if (entryStage !== 'app' || liveExperience) return;
+    const target = e.target as Element | null;
+    if (!target || target.closest('.bottom-nav') || target.closest('.pp-nav-reveal-zone')) return;
+    if (target.matches('input, textarea, select, [contenteditable="true"]')) {
+      if (navVisibleRef.current) hideNavNow();
+    }
+  }, [entryStage, liveExperience, hideNavNow]);
+
+  const handleAppShellScrollCapture = useCallback((e: React.UIEvent<HTMLDivElement>) => {
+    if (entryStage !== 'app' || liveExperience) return;
+    const target = e.target as Element | null;
+    if (target?.closest('.bottom-nav')) return;
+    if (navVisibleRef.current) hideNavNow();
+  }, [entryStage, liveExperience, hideNavNow]);
+
+  useEffect(() => {
     if (typeof window === 'undefined') return;
-    window.history.pushState({ pardaisNav: true }, '');
+    if (hasInAppBackLayer && !window.history.state?.pardaisGuard) {
+      window.history.pushState({ pardaisGuard: true }, '');
+    }
+  }, [hasInAppBackLayer]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    if (entryStage === 'app' && !window.history.state?.pardaisBase) {
+      window.history.replaceState({ pardaisBase: true }, '');
+      window.history.pushState({ pardaisGuard: true }, '');
+    }
     const onPopState = () => {
-      const s = navBackRef.current;
-      if (s.superAdminOpen) { setSuperAdminOpen(false); window.history.pushState({ pardaisNav: true }, ''); return; }
-      if (s.shareEarnOpen) { setShareEarnOpen(false); window.history.pushState({ pardaisNav: true }, ''); return; }
-      if (s.checkinModalOpen) { setCheckinModalOpen(false); window.history.pushState({ pardaisNav: true }, ''); return; }
-      if (s.agenciesModalOpen) { setAgenciesModalOpen(false); window.history.pushState({ pardaisNav: true }, ''); return; }
-      if (s.settingsOpen) { setSettingsOpen(false); window.history.pushState({ pardaisNav: true }, ''); return; }
-      if (s.editProfileOpen) { setEditProfileOpen(false); window.history.pushState({ pardaisNav: true }, ''); return; }
-      if (s.showCreateParty) { setShowCreateParty(false); window.history.pushState({ pardaisNav: true }, ''); return; }
-      if (s.goLiveOpen) { setGoLiveOpen(false); window.history.pushState({ pardaisNav: true }, ''); return; }
-      if (s.showLeaderboard) { setShowLeaderboard(false); window.history.pushState({ pardaisNav: true }, ''); return; }
-      if (s.globalRankingOpen) { setGlobalRankingOpen(false); window.history.pushState({ pardaisNav: true }, ''); return; }
-      if (s.searchOpen) { setSearchOpen(false); window.history.pushState({ pardaisNav: true }, ''); return; }
-      if (s.notificationOpen) { setNotificationOpen(false); window.history.pushState({ pardaisNav: true }, ''); return; }
-      if (s.selectedPublicUser) { setSelectedPublicUser(null); window.history.pushState({ pardaisNav: true }, ''); return; }
-      if (s.shareProfileOpen) { setShareProfileOpen(false); window.history.pushState({ pardaisNav: true }, ''); return; }
-      if (s.levelBadgesOpen) { setLevelBadgesOpen(false); window.history.pushState({ pardaisNav: true }, ''); return; }
-      if (s.vipGalleryOpen) { setVipGalleryOpen(false); window.history.pushState({ pardaisNav: true }, ''); return; }
-      if (s.achievementVaultOpen) { setAchievementVaultOpen(false); window.history.pushState({ pardaisNav: true }, ''); return; }
-      if (s.agencyCenterOpen) { setAgencyCenterOpen(false); window.history.pushState({ pardaisNav: true }, ''); return; }
-      if (s.coupleOpen) { setCoupleOpen(false); window.history.pushState({ pardaisNav: true }, ''); return; }
-      if (s.liveExperience) { setLiveExperience(null); window.history.pushState({ pardaisNav: true }, ''); return; }
-      if (s.active !== 'Home') { setActive('Home'); window.history.pushState({ pardaisNav: true }, ''); return; }
+      const handled = handleDeviceBack();
+      if (handled) {
+        window.history.pushState({ pardaisGuard: true }, '');
+      }
     };
     window.addEventListener('popstate', onPopState);
-    return () => window.removeEventListener('popstate', onPopState);
-  }, [entryStage]);
+
+    let capListener: { remove: () => Promise<void> } | null = null;
+    if (Capacitor.isNativePlatform()) {
+      void CapacitorApp.addListener('backButton', () => {
+        const handled = handleDeviceBack();
+        if (handled) return;
+        const now = Date.now();
+        if (now - lastBackExitAtRef.current < 2200) {
+          void CapacitorApp.exitApp();
+        } else {
+          lastBackExitAtRef.current = now;
+          setNotice('Press back again to exit Pardais Party');
+        }
+      }).then((handle) => {
+        capListener = handle;
+      }).catch(() => undefined);
+    }
+
+    return () => {
+      window.removeEventListener('popstate', onPopState);
+      if (capListener) {
+        void capListener.remove().catch(() => undefined);
+      }
+    };
+  }, [entryStage, handleDeviceBack]);
   useEffect(() => {
+    let active = true;
+    const hadPendingRedirect = hasPendingGoogleRedirect();
+    if (hadPendingRedirect) {
+      setAuthBusy(true);
+    }
+    void consumeGoogleRedirectResult().then(({ error }) => {
+      if (!active) return;
+      if (hadPendingRedirect) {
+        setAuthBusy(false);
+      }
+      if (error) {
+        console.error('Pardais Party Google redirect sign-in failed', error);
+        const code = (error as { code?: string })?.code || '';
+        setAuthError(
+          code === 'auth/unauthorized-domain'
+            ? `This domain (${window.location.hostname}) is not authorized in Firebase Authentication. Add it under Authorized domains in the Firebase Console.`
+            : 'Google sign-in could not complete after redirect. Please try again.'
+        );
+        setEntryStage('auth');
+      }
+    });
+
     const unsubscribe = onAuthStateChanged(auth, async user => {
       setFirebaseUser(user);
       if (!user) {
@@ -1312,7 +1778,10 @@ function App() {
         setEntryStage('auth');
       }
     });
-    return unsubscribe;
+    return () => {
+      active = false;
+      unsubscribe();
+    };
   }, []);
   useEffect(() => {
     if (active !== 'Profile' || !firebaseUser) return;
@@ -1341,27 +1810,12 @@ function App() {
       await signInWithGoogle();
     } catch (error) {
       console.error('Pardais Party Google sign-in failed', error);
-      const authError = error as { code?: string; message?: string };
-      const code = String(authError?.code || '');
-      const message = String(authError?.message || '');
-      const diagnostic = `${code} ${message}`.toLowerCase();
-      // Keep the technical reason in device logs so Play-installed failures can be diagnosed.
-      console.error('Pardais Party Google auth diagnostic:', { code, message });
-      let friendlyMessage = 'Google sign-in failed. Please try again.';
-      if (code === 'auth/unauthorized-domain') {
-        friendlyMessage = `This domain (${window.location.hostname}) is not authorized in Firebase Authentication. Add it under Authorized domains in Firebase Console.`;
-      } else if (code === 'auth/popup-closed-by-user' || diagnostic.includes('cancel')) {
-        friendlyMessage = 'Google sign-in was cancelled. Please try again.';
-      } else if (diagnostic.includes('developer_error') || diagnostic.includes('10') || diagnostic.includes('sha1') || diagnostic.includes('certificate')) {
-        friendlyMessage = 'Google sign-in setup error: check the Android package name and add the Google Play App Signing SHA-1/SHA-256 fingerprints in Firebase, then download the latest google-services.json.';
-      } else if (diagnostic.includes('12500') || diagnostic.includes('sign_in_failed') || diagnostic.includes('oauth')) {
-        friendlyMessage = 'Google sign-in configuration is incomplete. Verify that Google is enabled in Firebase Authentication and that the latest google-services.json contains the OAuth client IDs.';
-      } else if (code.startsWith('auth/')) {
-        friendlyMessage = `Firebase Google sign-in error (${code}). Check Firebase Authentication → Google provider settings.`;
-      } else if (message) {
-        friendlyMessage = `Google sign-in failed: ${message.slice(0, 180)}`;
-      }
-      setAuthError(friendlyMessage);
+      const code = (error as { code?: string })?.code || '';
+      setAuthError(code === 'auth/unauthorized-domain'
+        ? `This domain (${window.location.hostname}) is not authorized in Firebase Authentication. Add it under Authorized domains in the Firebase Console.`
+        : code === 'auth/popup-closed-by-user'
+          ? 'Google sign-in was cancelled. Please try again.'
+          : 'Google sign-in could not complete. Check that Google is enabled in Firebase Authentication and try again.');
     } finally {
       setAuthBusy(false);
     }
@@ -1709,13 +2163,37 @@ function App() {
     }, 5200);
   }, []);
 
-  const handleOpenNotificationAction = useCallback((item: any) => {
+  const handleOpenNotificationAction = useCallback(async (item: any) => {
     if (item?.id) void markNotificationRead(String(item.id));
     setNotificationOpen(false);
     setLivePushBanner(null);
     const actionType = String(item?.actionType || '').toLowerCase();
     const actionTarget = String(item?.actionTarget || '').trim();
     if (actionType === 'chat') {
+      if (item?.type === 'Voice Call') {
+        void api
+          .post('/api/chat/call/poll', { firebaseToken: await auth.currentUser?.getIdToken().catch(() => '') })
+          .then((res) => {
+            const incoming = res.data?.incoming;
+            if (incoming?.callId && !activeVoiceCallRef.current) {
+              setActiveVoiceCall({
+                callId: String(incoming.callId),
+                channel: String(incoming.channel || `ppcall_${incoming.callId}`),
+                direction: 'incoming',
+                phase: 'ringing',
+                peer: {
+                  uid: String(incoming.fromUid || actionTarget),
+                  displayName: String(incoming.callerProfile?.displayName || item?.actorName || 'Pardais Member'),
+                  photoURL: String(incoming.callerProfile?.photoURL || item?.actorPhoto || ''),
+                  level: Number(incoming.callerProfile?.level ?? 0),
+                  vipLabel: String(incoming.callerProfile?.vipLabel || ''),
+                },
+                startedAtMs: Number(incoming.ts || Date.now()),
+              });
+            }
+          })
+          .catch(() => undefined);
+      }
       if (actionTarget) {
         setChatInitialTarget({
           uid: actionTarget,
@@ -1728,11 +2206,25 @@ function App() {
           chatStatus: item?.type === 'Message Request' ? 'pending_incoming' : 'chat',
         });
       }
-      setActive('Chat');
+      selectAppTab('Chat');
       return;
     }
     if (actionType === 'party') {
-      const room = partyRooms.find((r: any) => String(r.roomId || r.id) === actionTarget);
+      let room = partyRooms.find((r: any) => String(r.roomId || r.id) === actionTarget);
+      if (!room && actionTarget) {
+        try {
+          const res = await api.get('/api/party/rooms');
+          const fetchedRooms = Array.isArray(res.data?.rooms) ? res.data.rooms : [];
+          if (fetchedRooms.length) {
+            setPartyRooms(fetchedRooms.filter((r: any) => r.privacy !== 'Private'));
+          }
+          room = fetchedRooms.find(
+            (r: any) => String(r.roomId || r.id) === actionTarget || String(r.hostUid || '') === actionTarget
+          );
+        } catch {
+          // fallback to Rooms tab
+        }
+      }
       if (room) {
         setActivePartyId(room.roomId || room.id);
         setActivePartyTitle(room.title || 'Party Room');
@@ -1748,12 +2240,28 @@ function App() {
         });
         setLiveExperience('party');
       } else {
-        setActive('Rooms');
+        selectAppTab('Rooms');
       }
       return;
     }
     if (actionType === 'live') {
-      const stream = activeLiveStreams.find((s: any) => String(s.streamId || s.id) === actionTarget);
+      let stream = activeLiveStreams.find(
+        (s: any) => String(s.streamId || s.id) === actionTarget || String(s.hostUid || '') === actionTarget
+      );
+      if (!stream && actionTarget) {
+        try {
+          const res = await api.get('/api/live/streams');
+          const fetchedStreams = Array.isArray(res.data?.streams) ? res.data.streams : [];
+          if (fetchedStreams.length) {
+            setActiveLiveStreams(fetchedStreams);
+          }
+          stream = fetchedStreams.find(
+            (s: any) => String(s.streamId || s.id) === actionTarget || String(s.hostUid || '') === actionTarget
+          );
+        } catch {
+          // fallback to Live tab
+        }
+      }
       if (stream) {
         setViewerHost({
           id: stream.streamId || stream.id,
@@ -1767,16 +2275,16 @@ function App() {
         });
         setLiveExperience('viewer');
       } else {
-        setActive('Live');
+        selectAppTab('Live');
       }
       return;
     }
     if (actionType === 'reels') {
-      setActive('Reels');
+      selectAppTab('Reels');
       return;
     }
     if (actionType === 'wallet') {
-      setActive('Wallet');
+      selectAppTab('Wallet');
       return;
     }
     if (actionType === 'profile') {
@@ -1791,7 +2299,7 @@ function App() {
           vip: '',
         });
       } else {
-        setActive('Profile');
+        selectAppTab('Profile');
       }
       return;
     }
@@ -1800,9 +2308,44 @@ function App() {
       setSettingsOpen(true);
       return;
     }
-  }, [activeLiveStreams, markNotificationRead, partyRooms]);
+  }, [activeLiveStreams, markNotificationRead, partyRooms, selectAppTab]);
 
-  // Connect real-time WebSocket & subscribe to live notifications + chat unread badges
+  // Sync phone home-screen icon badge dot with unread notifications + chats
+  useEffect(() => {
+    const unreadNotifs = notifications.filter((n) => !n.read).length;
+    syncAppBadgeCount(unreadNotifs + chatUnreadCount);
+  }, [notifications, chatUnreadCount]);
+
+  const pollIncomingVoiceCall = useCallback(async () => {
+    try {
+      const firebaseToken = await auth.currentUser?.getIdToken().catch(() => '');
+      if (!firebaseToken) return;
+      const res = await api.post('/api/chat/call/poll', { firebaseToken });
+      const incoming = res.data?.incoming;
+      if (!incoming?.callId) return;
+      setActiveVoiceCall((prev) => {
+        if (prev) return prev;
+        return {
+          callId: String(incoming.callId),
+          channel: String(incoming.channel || `ppcall_${incoming.callId}`),
+          direction: 'incoming',
+          phase: 'ringing',
+          peer: {
+            uid: String(incoming.fromUid || incoming.callerProfile?.uid || ''),
+            displayName: String(incoming.callerProfile?.displayName || 'Pardais Member'),
+            photoURL: String(incoming.callerProfile?.photoURL || ''),
+            level: Number(incoming.callerProfile?.level ?? 0),
+            vipLabel: String(incoming.callerProfile?.vipLabel || ''),
+          },
+          startedAtMs: Number(incoming.ts || Date.now()),
+        };
+      });
+    } catch {
+      // ignore polling error
+    }
+  }, []);
+
+  // Connect real-time WebSocket & subscribe to live notifications + outside-the-app device push
   useEffect(() => {
     const uid = firebaseUser?.uid;
     if (!uid) {
@@ -1810,15 +2353,23 @@ function App() {
       setNotifications([]);
       setChatUnreadCount(0);
       setLivePushBanner(null);
+      setActiveVoiceCall(null);
+      syncAppBadgeCount(0);
       return;
     }
 
     realtimeClient.connect(uid);
     void loadNotificationsAndPrefs();
     void loadChatUnreadCount();
+    void pollIncomingVoiceCall();
+    setBrowserPushPerm(getBrowserNotificationPermission());
+    void syncDevicePushSubscriptionSilently();
 
     const offNotif = realtimeClient.on('notification:new', (payload: any) => {
       if (!payload?.id) return;
+      if (payload.type === 'Voice Call') {
+        void pollIncomingVoiceCall();
+      }
       setNotifications((prev) => {
         if (prev.some((n) => String(n.id) === String(payload.id))) return prev;
         return [payload, ...prev].slice(0, 100);
@@ -1832,12 +2383,21 @@ function App() {
       if (!isChatMsgOnChatTab) {
         showFloatingPushBanner(payload);
       }
-      // Background OS notification fallback if tab is hidden
+      // Real Android / OS system tray notification banner (with click-to-join metadata)
       if (prefs.pushEnabled) {
         showNativeBrowserNotification(
           String(payload.title || 'Pardais Party'),
           String(payload.body || ''),
-          String(payload.tag || payload.id)
+          {
+            tag: String(payload.tag || payload.id),
+            actionType: String(payload.actionType || 'notifications'),
+            actionTarget: String(payload.actionTarget || ''),
+            actorUid: String(payload.actorUid || ''),
+            actorName: String(payload.actorName || ''),
+            actorPhoto: String(payload.actorPhoto || ''),
+            notificationId: String(payload.id || ''),
+            allowWhileVisible: !isChatMsgOnChatTab,
+          },
         );
       }
     });
@@ -1870,31 +2430,122 @@ function App() {
       }
     });
 
+    const offCallIncoming = realtimeClient.on('chat:call_incoming', (payload: any) => {
+      const callId = String(payload?.callId || '').trim();
+      const fromUid = String(payload?.fromUid || '').trim();
+      if (!callId || !fromUid || fromUid === uid) return;
+      const existing = activeVoiceCallRef.current;
+      if (existing) {
+        if (existing.callId !== callId) {
+          realtimeClient.sendCallDecline(fromUid, callId, 'busy');
+        }
+        return;
+      }
+      const caller = payload?.callerProfile || {};
+      setActiveVoiceCall({
+        callId,
+        channel: String(payload?.channel || `ppcall_${callId}`),
+        direction: 'incoming',
+        phase: 'ringing',
+        peer: {
+          uid: fromUid,
+          displayName: String(caller.displayName || 'Pardais Member'),
+          photoURL: String(caller.photoURL || ''),
+          level: typeof caller.level === 'number' ? caller.level : undefined,
+          vipLabel: String(caller.vipLabel || ''),
+          verifiedTag: Boolean(caller.verifiedTag),
+        },
+        startedAtMs: Number(payload?.ts || Date.now()),
+      });
+      realtimeClient.sendCallRinging(fromUid, callId);
+    });
+
+    const offCallAccepted = realtimeClient.on('chat:call_accepted', (payload: any) => {
+      const callId = String(payload?.callId || '').trim();
+      if (!callId) return;
+      setActiveVoiceCall((prev) => {
+        if (!prev || prev.callId !== callId) return prev;
+        return {
+          ...prev,
+          phase: prev.phase === 'ringing' ? 'connecting' : prev.phase,
+          channel: String(payload?.channel || prev.channel),
+        };
+      });
+    });
+
+    const offCallEnded = realtimeClient.on('chat:call_ended', (payload: any) => {
+      const callId = String(payload?.callId || '').trim();
+      if (!callId) return;
+      if (activeVoiceCallRef.current?.callId !== callId) return;
+      const reason = String(payload?.reason || 'ended');
+      setActiveVoiceCall(null);
+      setNotice(
+        reason === 'declined'
+          ? 'Call declined.'
+          : reason === 'busy'
+            ? 'Member is busy on another call.'
+            : reason === 'cancelled' || reason === 'missed'
+              ? 'Missed voice call.'
+              : 'Voice call ended.',
+      );
+    });
+
+    const offCallPeerState = realtimeClient.on('chat:call_peer_state', (payload: any) => {
+      const callId = String(payload?.callId || '').trim();
+      if (!callId) return;
+      setActiveVoiceCall((prev) => {
+        if (!prev || prev.callId !== callId) return prev;
+        return { ...prev, peerMuted: Boolean(payload?.muted) };
+      });
+    });
+
     const offReady = realtimeClient.on('realtime:ready', () => {
       void loadNotificationsAndPrefs();
       void loadChatUnreadCount();
+      void pollIncomingVoiceCall();
+      void syncDevicePushSubscriptionSilently();
     });
 
-    // Listen for Service Worker push notification click messages
+    const onVisibilityPollCall = () => {
+      if (document.visibilityState === 'visible') {
+        void pollIncomingVoiceCall();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityPollCall);
+
+    // Listen for Service Worker push notification click messages (warm app)
     const onSwMessage = (event: MessageEvent) => {
       if (event.data?.type === 'PARDAIS_PUSH_CLICK') {
-        handleOpenNotificationAction({
+        void handleOpenNotificationAction({
+          id: event.data.notificationId,
           actionType: event.data.actionType,
           actionTarget: event.data.actionTarget,
+          actorUid: event.data.actorUid,
+          actorName: event.data.actorName,
+          actorPhoto: event.data.actorPhoto,
         });
       }
     };
     navigator.serviceWorker?.addEventListener?.('message', onSwMessage);
 
-    // Handle deep link from push click cold open (?open=chat&target=...)
+    // Handle deep link from push click cold open (?open=live&target=...)
     try {
       const params = new URLSearchParams(window.location.search);
       const openType = params.get('open');
       const target = params.get('target') || '';
+      const actorName = params.get('actorName') || '';
+      const nid = params.get('nid') || '';
       if (openType) {
-        handleOpenNotificationAction({ actionType: openType, actionTarget: target });
+        void handleOpenNotificationAction({
+          id: nid,
+          actionType: openType,
+          actionTarget: target,
+          actorName,
+        });
         params.delete('open');
         params.delete('target');
+        params.delete('actorName');
+        params.delete('nid');
         const clean = `${window.location.pathname}${params.toString() ? `?${params.toString()}` : ''}`;
         window.history.replaceState({}, '', clean);
       }
@@ -1909,10 +2560,15 @@ function App() {
       offPrefs();
       offChatMsg();
       offChatReq();
+      offCallIncoming();
+      offCallAccepted();
+      offCallEnded();
+      offCallPeerState();
       offReady();
+      document.removeEventListener('visibilitychange', onVisibilityPollCall);
       navigator.serviceWorker?.removeEventListener?.('message', onSwMessage);
     };
-  }, [firebaseUser?.uid, handleOpenNotificationAction, loadChatUnreadCount, loadNotificationsAndPrefs, showFloatingPushBanner]);
+  }, [firebaseUser?.uid, handleOpenNotificationAction, loadChatUnreadCount, loadNotificationsAndPrefs, pollIncomingVoiceCall, showFloatingPushBanner]);
 
   const notify = useCallback((message: string) => {
     setNotice(message);
@@ -1924,6 +2580,98 @@ function App() {
       noticeTimerRef.current = null;
     }, 2600);
   }, []);
+
+  const handleGrantInitialMediaAccess = useCallback(async () => {
+    setMediaOnboardingBusy(true);
+    setMediaOnboardingError('');
+    unlockAgoraAudioPlayback();
+    const res = await requestInitialAppMediaPermissions();
+    setMediaOnboardingBusy(false);
+    if (res.micGranted) {
+      setMediaOnboardingOpen(false);
+      setMediaOnboardingDenied(false);
+      setMediaOnboardingIframeBlocked(false);
+      notify(
+        res.camGranted
+          ? 'Microphone & Camera access granted — ready for Rooms, Live & Calls.'
+          : 'Microphone access granted — ready for Rooms, Live & Calls.',
+      );
+      return;
+    }
+    setMediaOnboardingIframeBlocked(Boolean(res.iframeBlocked));
+    setMediaOnboardingDenied(Boolean(res.denied && !res.iframeBlocked));
+    setMediaOnboardingError(
+      res.errorMessage || 'Please allow Microphone & Camera access in your browser/device settings.',
+    );
+  }, [notify]);
+
+  const handleStartVoiceCall = useCallback(
+    async (person: ChatPerson) => {
+      if (!firebaseUser?.uid) {
+        notify('Please sign in first.');
+        return;
+      }
+      if (!person?.uid || person.uid === firebaseUser.uid) {
+        notify('Select a valid member to call.');
+        return;
+      }
+      if (activeVoiceCallRef.current) {
+        if (activeVoiceCallRef.current.peer.uid === person.uid) {
+          notify('Voice call is already active.');
+        } else {
+          notify('Finish your current call before starting another.');
+        }
+        return;
+      }
+      const callId = `call_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+      const channel = `ppcall_${callId}`;
+      const callerProfile = {
+        uid: firebaseUser.uid,
+        displayName: profileName || 'Pardais Member',
+        photoURL: profilePhoto || '',
+        level: myLevel,
+        vipLabel: myVipLabel,
+        verifiedTag: isVerifiedTag,
+      };
+      setActiveVoiceCall({
+        callId,
+        channel,
+        direction: 'outgoing',
+        phase: 'ringing',
+        peer: {
+          uid: person.uid,
+          displayName: person.displayName || 'Pardais Member',
+          photoURL: person.photoURL || '',
+          level: person.level,
+          vipLabel: person.vipLabel,
+          verifiedTag: person.verifiedTag,
+        },
+        startedAtMs: Date.now(),
+      });
+      realtimeClient.sendCallInvite(person.uid, callId, channel, callerProfile);
+
+      try {
+        const firebaseToken = await auth.currentUser?.getIdToken();
+        if (!firebaseToken) throw new Error('Please sign in first.');
+        const res = await api.post('/api/chat/call/start', {
+          firebaseToken,
+          targetUid: person.uid,
+          callId,
+          callerProfile,
+        });
+        if (res.data?.channel) {
+          setActiveVoiceCall((prev) =>
+            prev && prev.callId === callId ? { ...prev, channel: String(res.data.channel) } : prev,
+          );
+        }
+      } catch (err) {
+        setActiveVoiceCall((prev) => (prev?.callId === callId ? null : prev));
+        realtimeClient.sendCallCancel(person.uid, callId);
+        notify(err instanceof Error ? err.message : 'Could not start voice call.');
+      }
+    },
+    [firebaseUser?.uid, isVerifiedTag, myLevel, myVipLabel, notify, profileName, profilePhoto],
+  );
   const [profileImageBusy,setProfileImageBusy]=useState(false);
   const [profileImageStatus,setProfileImageStatus]=useState('');
   const [profileImageError,setProfileImageError]=useState('');
@@ -2136,6 +2884,43 @@ function App() {
     });
     return <div className="alpha-home">
       <div className="alpha-home-top"><div className="alpha-brand"><img src="/resources/pardais-party-app-icon.png" alt="Pardais Party"/><strong>PARDAIS <em>PARTY</em></strong></div><div className="alpha-home-actions"><PWAInstallButton compact onInstalledNotice={notify}/><button aria-label="Settings & Theme" onClick={()=>{setSettingsSection('Appearance');setSettingsOpen(true);}}><Sun/></button><button aria-label="Global Search" onClick={()=>setSearchOpen(true)}><Search/></button><button aria-label="Notifications" onClick={()=>setNotificationOpen(true)}><Bell/>{notifications.some(n=>!n.read)&&<i/>}</button></div></div>
+      {browserPushPerm === 'default' && !pushPromptDismissed && (
+        <div className="pp-push-enable-bar">
+          <div className="pp-push-enable-copy">
+            <b>Allow Phone Notifications</b>
+            <small>Get Live, Party &amp; Chat banners outside the app and tap to join directly.</small>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+            <button
+              type="button"
+              disabled={pushEnableBusy}
+              onClick={async () => {
+                setPushEnableBusy(true);
+                try {
+                  const res = await subscribeToDevicePush();
+                  setBrowserPushPerm(res.permission);
+                  notify(res.message);
+                } finally {
+                  setPushEnableBusy(false);
+                }
+              }}
+            >
+              {pushEnableBusy ? 'Wait…' : 'Allow'}
+            </button>
+            <button
+              type="button"
+              aria-label="Dismiss notification prompt"
+              style={{ background: 'rgba(255,255,255,0.1)', padding: '6px 8px' }}
+              onClick={() => {
+                setPushPromptDismissed(true);
+                try { localStorage.setItem('ppPushBannerDismissed', '1'); } catch { /* ignore */ }
+              }}
+            >
+              ×
+            </button>
+          </div>
+        </div>
+      )}
       {publicAnnouncement && (
         <div className="pp-global-announcement" role="status">
           <Sparkles size={14} />
@@ -2714,6 +3499,42 @@ function App() {
     }
   };
 
+  const handleSafepayCardCheckout = async () => {
+    const user = auth.currentUser;
+    if (!user) {
+      notify('Please sign in first to purchase Coins.');
+      return;
+    }
+    const pkg =
+      WALLET_COIN_PACKAGES.find((p) => `${p.coins} Coins` === selectedPackage) ||
+      WALLET_COIN_PACKAGES[1];
+    setSafepayCheckoutBusy(true);
+    setSafepayStatusBanner(null);
+    try {
+      const firebaseToken = await user.getIdToken();
+      const res = await api.post('/api/payments/safepay/checkout', {
+        firebaseToken,
+        packageId: pkg.id,
+      });
+      const checkoutUrl = String(res.data?.checkoutUrl || '').trim();
+      let parsedUrl: URL | null = null;
+      try {
+        parsedUrl = new URL(checkoutUrl);
+      } catch {
+        parsedUrl = null;
+      }
+      if (!parsedUrl || parsedUrl.protocol !== 'https:' || !parsedUrl.hostname.endsWith('getsafepay.com')) {
+        throw new Error('Invalid Safepay checkout URL received from server.');
+      }
+      window.location.assign(parsedUrl.toString());
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not open Safepay card checkout.';
+      setSafepayStatusBanner({ tone: 'error', text: msg });
+      notify(msg);
+      setSafepayCheckoutBusy(false);
+    }
+  };
+
   const renderWalletScreen = () => {
     const safeRate = Math.max(1, withdrawDiamondsPerPkr);
     const minPkr = Math.floor(minWithdrawDiamonds / safeRate);
@@ -2812,22 +3633,63 @@ function App() {
               </div>
               <div className="wallet-payment-box">
                 <h3>Choose payment method</h3>
-                <div className="wallet-payment-methods">
-                  {['Easypaisa','JazzCash','Bank Transfer'].map(m=>(
-                    <button key={m} className={paymentMethod===m?'selected':''} onClick={()=>setPaymentMethod(m)}>
-                      {m==='Bank Transfer'?<Building2/>:<Smartphone/>}{m}
+                {safepayStatusBanner && (
+                  <div className={`pp-safepay-banner is-${safepayStatusBanner.tone}`}>
+                    <span>{safepayStatusBanner.text}</span>
+                    <button type="button" onClick={() => setSafepayStatusBanner(null)} aria-label="Dismiss payment status">
+                      ×
+                    </button>
+                  </div>
+                )}
+                <div className="wallet-payment-methods is-four-col">
+                  {['Card (Safepay)', 'Easypaisa', 'JazzCash', 'Bank Transfer'].map(m=>(
+                    <button key={m} type="button" className={paymentMethod===m?'selected':''} onClick={()=>setPaymentMethod(m)}>
+                      {m==='Card (Safepay)'?<CreditCard/>:m==='Bank Transfer'?<Building2/>:<Smartphone/>}{m}
                     </button>
                   ))}
                 </div>
-                <button
-                  className="wallet-primary-action"
-                  onClick={()=>{
-                    setActive('Chat');
-                    notify(`Selected ${selectedPackage} via ${paymentMethod}. Message an Official Coin Agency in Chat to complete recharge.`);
-                  }}
-                >
-                  <CreditCard/> Order {selectedPackage} via {paymentMethod}
-                </button>
+                {paymentMethod === 'Card (Safepay)' ? (
+                  <>
+                    <div className="pp-safepay-meta">
+                      <ShieldCheck />
+                      <div>
+                        <b>Safepay Pakistan · PKR Online Card Checkout</b>
+                        <small>
+                          Visa, Mastercard &amp; Pakistani Debit/Credit Cards · Instant automatic Coin credit
+                          {safepayConfig.loaded && safepayConfig.configured
+                            ? safepayConfig.environment === 'production'
+                              ? ' · Live'
+                              : ' · Sandbox Mode'
+                            : safepayConfig.loaded
+                              ? ' · Merchant API keys pending setup'
+                              : ''}
+                        </small>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="wallet-primary-action"
+                      disabled={safepayCheckoutBusy}
+                      onClick={handleSafepayCardCheckout}
+                    >
+                      <CreditCard/>{' '}
+                      {safepayCheckoutBusy
+                        ? 'Opening Safepay Checkout...'
+                        : `Pay ${(WALLET_COIN_PACKAGES.find(p => `${p.coins} Coins` === selectedPackage)?.price || 'Rs. 10,000')} via Card`}
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    className="wallet-primary-action"
+                    onClick={()=>{
+                      setActive('Chat');
+                      notify(`Selected ${selectedPackage} via ${paymentMethod}. Message an Official Coin Agency in Chat to complete recharge.`);
+                    }}
+                  >
+                    <CreditCard/> Order {selectedPackage} via {paymentMethod}
+                  </button>
+                )}
                 <small>Official rate: Rs. 1,000 = 10,000 Coins · Rs. 10,000 = 100,000 Coins.</small>
               </div>
             </section>
@@ -3377,8 +4239,8 @@ function App() {
       case 'Rooms': return renderRoomsScreen();
       case 'Store': return renderStoreScreen();
       case 'Wallet': return renderWalletScreen();
-      case 'Reels': return <ReelsScreen notify={notify} onBack={() => setActive('Home')} onOpenGlobalSearch={() => setSearchOpen(true)} onVisitProfile={(p:any)=>{setSelectedPublicUser({id:p.id||p.uid,uid:p.uid||p.id,username:p.username||'',name:p.name||'Pardais Member',dp:p.dp||'P',level:Number(p.level??0),vip:p.vipLabel||''});}} />;
-      case 'Chat': return <ChatScreenComponent notify={notify} onVisitProfile={(u)=>setSelectedPublicUser(u)} initialTarget={chatInitialTarget} onClearInitialTarget={()=>setChatInitialTarget(null)} onUnreadCountChange={setChatUnreadCount} />;
+      case 'Reels': return <ReelsScreen notify={notify} onBack={() => selectAppTab('Home')} onOpenGlobalSearch={() => setSearchOpen(true)} onVisitProfile={(p:any)=>{setSelectedPublicUser({id:p.id||p.uid,uid:p.uid||p.id,username:p.username||'',name:p.name||'Pardais Member',dp:p.dp||'P',level:Number(p.level??0),vip:p.vipLabel||''});}} />;
+      case 'Chat': return <ChatScreenComponent notify={notify} onVisitProfile={(u)=>setSelectedPublicUser(u)} initialTarget={chatInitialTarget} onClearInitialTarget={()=>setChatInitialTarget(null)} onUnreadCountChange={setChatUnreadCount} onActiveThreadChange={setChatThreadOpen} onRegisterBackHandler={(fn)=>{ chatBackHandlerRef.current = fn; }} onStartVoiceCall={handleStartVoiceCall} activeCallPeerUid={activeVoiceCall?.peer.uid} />;
       case 'Profile': return renderProfileScreen();
       default: return renderHomeScreen();
     }
@@ -3387,7 +4249,21 @@ function App() {
   const profileShareUrl = getProfileShareUrl(profileUsername);
 
   return (
-    <div className={'app-shell '+(lightTheme?'theme-light':'')+(active === 'Reels' ? ' reels-mode' : '')}>
+    <div
+      className={
+        'app-shell' +
+        (entryStage === 'app' ? ' in-app-shell' : '') +
+        (lightTheme ? ' theme-light' : '') +
+        (active === 'Reels' ? ' reels-mode' : '') +
+        (liveExperience ? ' live-active' : '') +
+        (active === 'Chat' && chatThreadOpen ? ' chat-thread-active' : '') +
+        (entryStage === 'app' && !liveExperience ? (navVisible ? ' nav-is-visible' : ' nav-is-hidden') : '')
+      }
+      onPointerDownCapture={handleAppShellPointerDown}
+      onPointerUpCapture={handleAppShellPointerUp}
+      onFocusCapture={handleAppShellFocusCapture}
+      onScrollCapture={handleAppShellScrollCapture}
+    >
       <div className="ambient ambient-one" />
       <div className="ambient ambient-two" />
       {shareProfileOpen && <div className="profile-modal-backdrop" onClick={()=>setShareProfileOpen(false)}><section className="profile-editor-modal profile-share-modal" onClick={e=>e.stopPropagation()}><header><div><span className="eyebrow">PARDAIS PARTY</span><h2><Share2/> Share Profile</h2></div><button onClick={()=>setShareProfileOpen(false)}><X/></button></header><div className="share-profile-preview"><span>{profilePhoto?<img src={resolveMediaUrl(profilePhoto)} alt="Profile"/>:(profileName||'P').slice(0,1).toUpperCase()}</span><div><b>{profileName}</b><small>@{profileUsername} · Pardais Party</small></div></div><div className="share-link-copy"><span>{profileShareUrl}</span><button onClick={()=>{navigator.clipboard?.writeText(profileShareUrl).then(()=>notify('Profile link copied')).catch(()=>notify('Copy not available in this browser'));}}><Copy/></button></div><button className="share-external-action" onClick={async()=>{const data={title:profileName+' on Pardais Party',text:'Connect with '+profileName+' on Pardais Party',url:profileShareUrl};try{if(navigator.share)await navigator.share(data);else{await navigator.clipboard.writeText(profileShareUrl);notify('Profile link copied — paste it into WhatsApp or any app');}}catch(e){if((e as Error).name!=='AbortError')notify('Sharing is not supported here. Copy the profile link instead.');}}}><Share2/> Share to WhatsApp, Email or any app</button><h3>Send inside Pardais Inbox</h3><div className="share-inbox-list">{coupleMutualFriends.length > 0 ? coupleMutualFriends.map((friend:any)=><article key={friend.uid}><span>{friend.photoURL?<img src={resolveMediaUrl(friend.photoURL)} alt={friend.displayName} style={{width:'100%',height:'100%',objectFit:'cover',borderRadius:'50%'}}/>:(friend.displayName||'P').slice(0,2).toUpperCase()}</span><b>{friend.displayName}</b><button onClick={async()=>{try{const firebaseToken=await auth.currentUser?.getIdToken();if(!firebaseToken)return;await api.post('/api/chat/request',{firebaseToken,targetUid:friend.uid,text:`Check out my Pardais Party profile: ${profileShareUrl}`});notify('Profile link sent to '+friend.displayName);setShareProfileOpen(false);}catch(err){notify(err instanceof Error?err.message:'Could not send profile link.');}}}><Send/> Send</button></article>) : <p className="couple-preview-note">No mutual friends yet — follow members and follow back to share directly inside Pardais Inbox.</p>}</div></section></div>}
@@ -3510,6 +4386,36 @@ function App() {
 
             {notificationTab === 'Activity' ? (
               <>
+                {browserPushPerm !== 'granted' && browserPushPerm !== 'unsupported' && (
+                  <div className="pp-push-enable-bar">
+                    <div className="pp-push-enable-copy">
+                      <b>Enable Phone Banner Notifications</b>
+                      <small>
+                        {browserPushPerm === 'denied'
+                          ? 'Allow notifications in your browser/phone site settings to get alerts outside the app.'
+                          : 'Get Live, Party & Chat banners outside the app and tap to join instantly.'}
+                      </small>
+                    </div>
+                    {browserPushPerm === 'default' && (
+                      <button
+                        type="button"
+                        disabled={pushEnableBusy}
+                        onClick={async () => {
+                          setPushEnableBusy(true);
+                          try {
+                            const res = await subscribeToDevicePush();
+                            setBrowserPushPerm(res.permission);
+                            notify(res.message);
+                          } finally {
+                            setPushEnableBusy(false);
+                          }
+                        }}
+                      >
+                        {pushEnableBusy ? 'Wait…' : 'Allow'}
+                      </button>
+                    )}
+                  </div>
+                )}
                 <div className="notification-toolbar">
                   <span>{notifications.filter((n) => !n.read).length} unread</span>
                   <button type="button" onClick={() => void markAllRead()}>
@@ -3972,7 +4878,12 @@ function App() {
               {authBootState === 'signed_in' ? 'Opening your account…' : 'Your party starts here'}
             </p>
             {authBootState === 'signed_out' ? (
-              <button className="entry-primary welcome-cta-reveal" onClick={()=>setEntryStage('auth')}>GET STARTED <span>→</span></button>
+              <div className="welcome-cta-stack">
+                <PWAInstallButton variant="entry" onInstalledNotice={notify} />
+                <button className="entry-primary welcome-cta-reveal" onClick={()=>setEntryStage('auth')}>
+                  {pwaInstall.isStandalone ? 'OPEN PARDAIS PARTY' : 'GET STARTED'} <span>→</span>
+                </button>
+              </div>
             ) : (
               <div className="welcome-loading-slot" aria-hidden="true" />
             )}
@@ -4004,6 +4915,11 @@ function App() {
                 placeholder="Enter invite code (e.g. PP7A9K2M)"
               />
             </div>
+            {(pwaInstall.showIphoneInstall || pwaInstall.showAndroidInstall) && (
+              <div className="pp-auth-install-wrap">
+                <PWAInstallButton variant="entry" onInstalledNotice={notify} />
+              </div>
+            )}
             <button className="google-auth" onClick={handleGoogleLogin} disabled={authBusy}>{authBusy?<span>Connecting to Google…</span>:<><b>G</b> Continue with Google</>}</button>
             <div className="auth-divider"><span>OR CONTINUE WITH EMAIL</span></div>
             <form className="auth-form" onSubmit={submitEmailAuth}>
@@ -4208,23 +5124,47 @@ function App() {
         <>
       {active !== 'Home' && active !== 'Reels' && renderHeader()}
       <main className="main-content">{renderActiveScreen()}</main>
-      {!liveExperience && <nav className="bottom-nav">
-        {tabs.map(({ label, icon: Icon }) => (
-          <button
-            key={label}
-            className={active === label ? 'nav-item selected' : 'nav-item'}
-            onClick={() => setActive(label)}
-          >
-            <span className="pp-nav-icon-wrap">
-              <Icon />
-              {label === 'Chat' && chatUnreadCount > 0 && (
-                <em className="pp-nav-unread-badge">{chatUnreadCount > 99 ? '99+' : chatUnreadCount}</em>
-              )}
-            </span>
-            <span>{label}</span>
-          </button>
-        ))}
-      </nav>}
+      {!liveExperience && (
+        <nav
+          className={'bottom-nav' + (navVisible ? ' is-visible' : ' is-hidden')}
+          aria-hidden={!navVisible}
+        >
+          {tabs.map(({ label, icon: Icon }) => (
+            <button
+              key={label}
+              type="button"
+              tabIndex={navVisible ? 0 : -1}
+              className={active === label ? 'nav-item selected' : 'nav-item'}
+              onClick={(e) => {
+                e.stopPropagation();
+                handleBottomNavTabPress(label);
+              }}
+            >
+              <span className="pp-nav-icon-wrap">
+                <Icon />
+                {label === 'Chat' && chatUnreadCount > 0 && (
+                  <em className="pp-nav-unread-badge">{chatUnreadCount > 99 ? '99+' : chatUnreadCount}</em>
+                )}
+              </span>
+              <span>{label}</span>
+            </button>
+          ))}
+        </nav>
+      )}
+      {!liveExperience && !navVisible && (
+        <button
+          type="button"
+          className="pp-nav-reveal-zone"
+          aria-label="Show navigation bar"
+          title="Tap to show navigation"
+          onClick={(e) => {
+            e.stopPropagation();
+            showNavTemporarily(3800);
+          }}
+        >
+          <span className="pp-nav-reveal-pill" />
+        </button>
+      )}
       {goLiveOpen && <div className="party-modal-backdrop" onClick={()=>setGoLiveOpen(false)}><section className="party-modal solo-live-modal" onClick={e=>e.stopPropagation()}><div className="party-modal-head"><div><span className="eyebrow">PARDAIS PARTY BROADCAST</span><h2><Video/> Start Solo Live</h2></div><button onClick={()=>setGoLiveOpen(false)}><X/></button></div><div className="solo-live-preview"><div className="solo-live-rings"><Video/></div><b>Your camera & microphone preview</b><small>Your profile name will appear automatically</small></div><div className="party-form-section"><label>What is your live about?</label><input autoFocus className="party-room-name-input" value={soloLiveTitle} onChange={e=>setSoloLiveTitle(e.target.value)} maxLength={55} placeholder="e.g. Music, Friendly Chat, Q&A..."/><small className="party-input-hint">{soloLiveTitle.length}/55 characters</small></div><div className="party-create-summary"><span>SOLO LIVE</span><span>Profile name automatic</span><span>Public broadcast</span></div><button className="party-submit-create" onClick={()=>{if(!soloLiveTitle.trim()){notify('Please enter a title for your live broadcast');return;}setGoLiveOpen(false);setLiveExperience('solo');}}><Radio/> Start Solo Live</button><p className="leader-demo-note">When you start, other users can find and watch your live in real time.</p></section></div>}
       {showCreateParty && <div className="party-modal-backdrop" onClick={()=>setShowCreateParty(false)}><section className="party-modal create-party-modal" onClick={e=>e.stopPropagation()}><div className="party-modal-head"><div><span className="eyebrow">START YOUR LOUNGE</span><h2><Radio/> Create Party</h2></div><button onClick={()=>setShowCreateParty(false)}><X/></button></div><div className="party-form-section"><label>1. Choose privacy & region</label><div className="privacy-choice"><button type="button" className={partyPrivacy==='Public'?'chosen':''} onClick={()=>setPartyPrivacy('Public')}><Users/><b>Public Party</b><small>Anyone can find and join</small></button><button type="button" className={partyPrivacy==='Private'?'chosen':''} onClick={()=>setPartyPrivacy('Private')}><Lock/><b>Private Party</b><small>Invite-only room</small></button></div><div className="privacy-choice" style={{marginTop:8}}><button type="button" className={partyRegion==='Pakistan'?'chosen':''} onClick={()=>setPartyRegion('Pakistan')}><b>🇵🇰 Pakistan</b><small>Pakistan party lounge</small></button><button type="button" className={partyRegion==='Global'?'chosen':''} onClick={()=>setPartyRegion('Global')}><b>🌐 Global</b><small>Worldwide discovery</small></button></div></div><div className="party-form-section"><label>2. Select room size</label><div className="room-style-grid">{['4 Seats','8 Seats','12 Seats','16 Seats'].map((s,i)=><button type="button" key={s} className={partyRoomStyle===s?'chosen':''} onClick={()=>setPartyRoomStyle(s)}><span>{['◫','▦','▩','▦'][i]}</span><b>{s} + Host</b><small>{['Compact lounge','Popular lounge','Large lounge','Mega lounge'][i]}</small></button>)}</div></div><div className="party-form-section"><label>3. Choose room cover</label><label className="party-cover-picker">{partyCover?<img src={partyCover} alt="Selected cover"/>:<span className="cover-placeholder"><Camera/><b>Select cover from gallery</b><small>Shows as animated cover on your room card</small></span>}<input type="file" accept="image/*" onChange={async e=>{const f=e.target.files?.[0];if(f){try{const compressed=await compressRoomCover(f);setPartyCover(compressed);}catch(err){notify(err instanceof Error?err.message:'Could not load cover photo');}}}}/></label></div><div className="party-form-section"><label htmlFor="party-room-name-root">4. Room name</label><input autoFocus id="party-room-name-root" className="party-room-name-input" maxLength={80} value={partyRoomName} onChange={e=>setPartyRoomName(e.target.value)} placeholder="Enter your party name..."/><small className="party-input-hint">{partyRoomName.length}/80 characters</small></div><div className="party-form-section"><label htmlFor="party-room-description-root">5. Room description</label><textarea id="party-room-description-root" className="party-room-description-input" rows={4} maxLength={500} value={partyRoomDescription} onChange={e=>setPartyRoomDescription(e.target.value)} placeholder="Describe your party, music, topic and what members can expect…"/><small className="party-input-hint">{partyRoomDescription.length}/500 characters</small></div><div className="party-create-summary"><span>{partyPrivacy} · {partyRegion}</span><span>{partyRoomStyle}</span><span>{partyCover?'Cover ready':'Host cover'}</span></div><button className="party-submit-create" disabled={partyRoomName.trim().length<3} onClick={async()=>{if(partyRoomName.trim().length<3){notify('Room name must be at least 3 characters');return;}try{const firebaseToken=await auth.currentUser?.getIdToken();if(!firebaseToken)throw new Error('Please sign in first');const r=await api.post('/api/party/room/create',{firebaseToken,title:partyRoomName.trim(),description:partyRoomDescription.trim(),privacy:partyPrivacy,region:partyRegion,coverUrl:partyCover,seats:Number(partyRoomStyle.split(' ')[0])||8});api.get('/api/party/rooms').then(res=>{const items=Array.isArray(res.data?.rooms)?res.data.rooms:[];setPartyRooms(items.filter((room:any)=>room.privacy!=='Private'));}).catch(()=>undefined);setActivePartyId(r.data.roomId);setActivePartyTitle(r.data.title);setActivePartyLayout(r.data.seats);setActivePartyIsHost(true);setActivePartyCover(String(r.data.coverUrl || partyCover || ''));setActivePartyHost({uid:auth.currentUser?.uid || '',name:profileName || auth.currentUser?.displayName || 'Host',photoURL:profilePhoto || auth.currentUser?.photoURL || '',level:myLevel,vipLabel:myVipLabel === 'Member' ? '' : myVipLabel});setShowCreateParty(false);setLiveExperience('party');}catch(e){notify(e instanceof Error?e.message:'Could not create party room');}}}><Plus/> Create Room</button></section></div>}
       {levelBadgesOpen && renderLevelBadgeGallery()}
@@ -4300,6 +5240,95 @@ function App() {
         </div>
       )}
       {liveExperience && <div className="live-experience-backdrop">{liveExperience==='solo' ? <LiveBroadcast title={soloLiveTitle || 'Pardais Party Live'} onClose={()=>setLiveExperience(null)} onVisitProfile={(u)=>setSelectedPublicUser(u)} onOpenChat={()=>{setLiveExperience(null);setActive('Chat');}} notify={notify}/> : liveExperience==='viewer' ? <LiveViewerConnected live={viewerHost} onClose={()=>setLiveExperience(null)} onOpenWallet={()=>{setLiveExperience(null);setActive('Wallet');}} onVisitProfile={(u)=>setSelectedPublicUser(u)} onOpenChat={()=>{setLiveExperience(null);setActive('Chat');}} notify={notify}/> : <PartyRoomConnected roomId={activePartyId} roomTitle={activePartyTitle} layout={activePartyLayout} initialIsHost={activePartyIsHost} initialCoverUrl={activePartyCover} initialHost={activePartyHost} onClose={()=>setLiveExperience(null)} onOpenWallet={()=>{setLiveExperience(null);setActive('Wallet');}} onVisitProfile={(u)=>setSelectedPublicUser(u)} onOpenChat={()=>{setLiveExperience(null);setActive('Chat');}} notify={notify}/>}</div>}
+      <VoiceCallOverlay
+        activeCall={activeVoiceCall}
+        onUpdateCall={setActiveVoiceCall}
+        notify={notify}
+      />
+      {entryStage === 'app' && !liveExperience && mediaOnboardingOpen && (
+        <div
+          className="pp-media-access-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Allow Microphone and Camera"
+        >
+          <div className="pp-media-access-card">
+            <div className="pp-media-access-icons">
+              <span><Mic2 size={24} /></span>
+              <span><Camera size={24} /></span>
+            </div>
+            <h3>{mediaOnboardingIframeBlocked ? 'Open Directly for Live Mic' : 'Allow Microphone & Camera'}</h3>
+            <p>
+              {mediaOnboardingIframeBlocked
+                ? 'Your device permission is ready, but this embedded preview frame restricts browser microphone access. Launch Pardais Party directly in Chrome/Safari to activate live voice & camera.'
+                : 'Allow once so your microphone and camera connect automatically in Party Rooms, Solo/PK Live, and Voice Calls without asking again.'}
+            </p>
+            {mediaOnboardingDenied && !mediaOnboardingIframeBlocked && (
+              <ol className="pp-media-access-steps">
+                {getSettingsInstructions('microphone').steps.map((step, idx) => (
+                  <li key={idx}>{step}</li>
+                ))}
+              </ol>
+            )}
+            {mediaOnboardingError && (
+              <p className="pp-media-access-err">{mediaOnboardingError}</p>
+            )}
+            <div className="pp-media-access-actions">
+              {mediaOnboardingIframeBlocked && typeof window !== 'undefined' ? (
+                <a
+                  href={window.location.href}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="pp-media-access-primary"
+                  onClick={() => {
+                    markMediaOnboardingDone();
+                    setMediaOnboardingOpen(false);
+                  }}
+                >
+                  <ExternalLink size={16} />
+                  <span>Open Full App in Browser</span>
+                </a>
+              ) : (
+                <button
+                  type="button"
+                  className="pp-media-access-primary"
+                  disabled={mediaOnboardingBusy}
+                  onClick={() => void handleGrantInitialMediaAccess()}
+                >
+                  <Mic2 size={16} />
+                  <span>
+                    {mediaOnboardingBusy
+                      ? 'Requesting Access…'
+                      : mediaOnboardingDenied
+                        ? 'Retry Access'
+                        : 'Allow Mic & Camera'}
+                  </span>
+                </button>
+              )}
+              {mediaOnboardingIframeBlocked && (
+                <button
+                  type="button"
+                  className="pp-media-access-skip"
+                  disabled={mediaOnboardingBusy}
+                  onClick={() => void handleGrantInitialMediaAccess()}
+                >
+                  {mediaOnboardingBusy ? 'Checking…' : 'Retry Inside Preview'}
+                </button>
+              )}
+              <button
+                type="button"
+                className="pp-media-access-skip"
+                onClick={() => {
+                  markMediaOnboardingDone();
+                  setMediaOnboardingOpen(false);
+                }}
+              >
+                {mediaOnboardingIframeBlocked ? 'Continue Inside Preview' : 'Not Now'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
       {entryStage === 'app' && !isSuperAdmin && sessionRestrictions && (sessionRestrictions.banned || sessionRestrictions.suspended || sessionRestrictions.deviceBlocked || sessionRestrictions.maintenanceMode) && (
         <div className="pp-restricted-gate" role="alertdialog" aria-modal="true">
           <div className="pp-restricted-card">

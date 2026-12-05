@@ -3,21 +3,36 @@ import { auth } from '../firebase';
 
 type EventHandler = (data: any) => void;
 
+function isSameOriginPreviewHost(hostname: string): boolean {
+  const host = String(hostname || '').toLowerCase();
+  return (
+    host === 'localhost' ||
+    host === '127.0.0.1' ||
+    host === '0.0.0.0' ||
+    host.endsWith('.run.app') ||
+    host.includes('ais-dev-') ||
+    host.includes('ais-pre-')
+  );
+}
+
 function resolveWebSocketUrl(): string {
   const explicit = String(import.meta.env?.VITE_API_BASE_URL || '').trim().replace(/\/$/, '');
-  if (explicit) {
-    return explicit.replace(/^http/i, 'ws') + '/ws/realtime';
-  }
   try {
     if (Capacitor.isNativePlatform()) {
-      return 'wss://api.pardaisparty.soulverseapps.com/ws/realtime';
+      return (explicit ? explicit.replace(/^http/i, 'ws') : 'wss://api.pardaisparty.soulverseapps.com') + '/ws/realtime';
     }
     if (typeof window !== 'undefined') {
       const host = String(window.location.hostname || '').toLowerCase();
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      if (isSameOriginPreviewHost(host)) {
+        return `${proto}//${window.location.host}/ws/realtime`;
+      }
+      if (explicit) {
+        return explicit.replace(/^http/i, 'ws') + '/ws/realtime';
+      }
       if (host.endsWith('pardaisparty.soulverseapps.com')) {
         return 'wss://api.pardaisparty.soulverseapps.com/ws/realtime';
       }
-      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       return `${proto}//${window.location.host}/ws/realtime`;
     }
   } catch {
@@ -119,6 +134,41 @@ class PardaisRealtimeClient {
   sendTyping(targetUid: string, isTyping: boolean) {
     if (!targetUid) return;
     this.send('chat:typing', { targetUid, isTyping });
+  }
+
+  sendCallInvite(targetUid: string, callId: string, channel: string, callerProfile: Record<string, any>) {
+    if (!targetUid || !callId || !channel) return false;
+    return this.send('call:invite', { targetUid, callId, channel, callerProfile });
+  }
+
+  sendCallRinging(targetUid: string, callId: string) {
+    if (!targetUid || !callId) return false;
+    return this.send('call:ringing', { targetUid, callId });
+  }
+
+  sendCallAccept(targetUid: string, callId: string, channel: string) {
+    if (!targetUid || !callId) return false;
+    return this.send('call:accept', { targetUid, callId, channel });
+  }
+
+  sendCallDecline(targetUid: string, callId: string, reason = 'declined') {
+    if (!targetUid || !callId) return false;
+    return this.send('call:decline', { targetUid, callId, reason });
+  }
+
+  sendCallCancel(targetUid: string, callId: string) {
+    if (!targetUid || !callId) return false;
+    return this.send('call:cancel', { targetUid, callId });
+  }
+
+  sendCallEnd(targetUid: string, callId: string, durationSec = 0) {
+    if (!targetUid || !callId) return false;
+    return this.send('call:end', { targetUid, callId, durationSec });
+  }
+
+  sendCallMute(targetUid: string, callId: string, muted: boolean) {
+    if (!targetUid || !callId) return false;
+    return this.send('call:mute', { targetUid, callId, muted });
   }
 
   private async openSocket() {

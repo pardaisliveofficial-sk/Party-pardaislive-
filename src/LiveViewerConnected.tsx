@@ -1,7 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import type { IAgoraRTCClient, IRemoteVideoTrack } from 'agora-rtc-sdk-ng';
-import { createLiveAgoraClient, safeLeaveAgoraClient } from './lib/agoraClient';
+import AgoraRTC, { type IAgoraRTCClient, type IRemoteAudioTrack, type IRemoteVideoTrack } from 'agora-rtc-sdk-ng';
+import {
+  createLiveAgoraClient,
+  joinAgoraChannelSafely,
+  registerRemoteAudioTrack,
+  safeLeaveAgoraClient,
+  unlockAgoraAudioPlayback,
+  unregisterRemoteAudioTrack,
+  type AgoraJoinCreds,
+} from './lib/agoraClient';
 import { api, resolveMediaUrl } from './lib/apiClient';
 import { auth } from './firebase';
 import { useScreenWakeLock } from './lib/wakeLock';
@@ -79,6 +87,8 @@ export default function LiveViewerConnected({ live, onClose, onOpenWallet, notif
   const rightVideoRef = useRef<HTMLDivElement>(null);
   const clientRef = useRef<IAgoraRTCClient | null>(null);
   const remoteVideoMapRef = useRef<Map<number, IRemoteVideoTrack>>(new Map());
+  const remoteAudioMapRef = useRef<Map<number, IRemoteAudioTrack>>(new Map());
+  const roomHostUidRef = useRef<string>(String(live.ownerUid || ''));
   const activeChannelRef = useRef('');
   const switchingChannelRef = useRef(false);
   const cachedTokenRef = useRef('');
@@ -152,7 +162,45 @@ export default function LiveViewerConnected({ live, onClose, onOpenWallet, notif
   onCloseRef.current = onClose;
 
   const isCohost = Boolean(cohostSession && cohostSession.status !== 'ended');
+  const roomPrimaryHostUid = String(host.uid || live.ownerUid || '');
+  roomHostUidRef.current = roomPrimaryHostUid;
   const firebaseToken = () => auth.currentUser?.getIdToken();
+
+  const getViewerOpponentMuteState = useCallback((session: PkSessionData | null) => {
+    if (!session || session.status === 'ended') {
+      return { muted: false, opponentAgoraUid: 0 };
+    }
+    const rHostUid = roomHostUidRef.current;
+    if (rHostUid && String(session.rightUid || '') === rHostUid) {
+      return {
+        muted: Boolean(session.rightMutedLeft),
+        opponentAgoraUid: Number(session.leftAgoraUid || 0),
+      };
+    }
+    if (rHostUid && String(session.leftUid || '') === rHostUid) {
+      return {
+        muted: Boolean(session.leftMutedRight),
+        opponentAgoraUid: Number(session.rightAgoraUid || 0),
+      };
+    }
+    return { muted: false, opponentAgoraUid: 0 };
+  }, []);
+
+  const syncViewerRemoteAudioMute = useCallback(
+    (sessionOverride?: PkSessionData | null) => {
+      const session = sessionOverride !== undefined ? sessionOverride : cohostSessionRef.current;
+      const { muted, opponentAgoraUid } = getViewerOpponentMuteState(session);
+      for (const [rUid, audioTrack] of remoteAudioMapRef.current.entries()) {
+        try {
+          const shouldSilence = Boolean(muted && opponentAgoraUid > 0 && rUid === opponentAgoraUid);
+          audioTrack.setVolume(shouldSilence ? 0 : 100);
+        } catch {
+          // ignore transient track volume error
+        }
+      }
+    },
+    [getViewerOpponentMuteState]
+  );
 
   const playRemoteVideos = useCallback(() => {
     const session = cohostSessionRef.current;
@@ -168,8 +216,12 @@ export default function LiveViewerConnected({ live, onClose, onOpenWallet, notif
       }
       return;
     }
-    const leftTrack = remoteVideoMapRef.current.get(Number(session.leftAgoraUid));
-    const rightTrack = remoteVideoMapRef.current.get(Number(session.rightAgoraUid));
+    const rHostUid = roomHostUidRef.current;
+    const isSwapped = Boolean(rHostUid && String(session.rightUid || '') === rHostUid);
+    const vLeftAgoraUid = Number(isSwapped ? session.rightAgoraUid : session.leftAgoraUid);
+    const vRightAgoraUid = Number(isSwapped ? session.leftAgoraUid : session.rightAgoraUid);
+    const leftTrack = remoteVideoMapRef.current.get(vLeftAgoraUid);
+    const rightTrack = remoteVideoMapRef.current.get(vRightAgoraUid);
     if (leftTrack && leftVideoRef.current) {
       try {
         leftTrack.play(leftVideoRef.current);
@@ -182,39 +234,94 @@ export default function LiveViewerConnected({ live, onClose, onOpenWallet, notif
     }
   }, []);
 
-  const attachViewerListeners = useCallback((client: IAgoraRTCClient) => {
-    client.on('user-published', async (remote, media) => {
-      try {
-        await client.subscribe(remote, media);
+  const attachViewerListeners = useCallback(
+    (client: IAgoraRTCClient) => {
+      client.on('user-published', async (remote, media) => {
+        try {
+          await client.subscribe(remote, media);
+          const rUid = Number(remote.uid);
+          if (media === 'video' && remote.videoTrack) {
+            remoteVideoMapRef.current.set(rUid, remote.videoTrack as IRemoteVideoTrack);
+            setRemoteTick((t) => t + 1);
+          }
+          if (media === 'audio' && remote.audioTrack) {
+            remoteAudioMapRef.current.set(rUid, remote.audioTrack);
+            registerRemoteAudioTrack(remote.audioTrack);
+            unlockAgoraAudioPlayback();
+            const { muted, opponentAgoraUid } = getViewerOpponentMuteState(cohostSessionRef.current);
+            const shouldSilence = Boolean(muted && opponentAgoraUid > 0 && rUid === opponentAgoraUid);
+            remote.audioTrack.setVolume(shouldSilence ? 0 : 100);
+            remote.audioTrack.play();
+            setRemoteTick((t) => t + 1);
+          }
+        } catch {
+          /* ignore transient subscribe errors */
+        }
+      });
+      client.on('user-unpublished', (remote, media) => {
         const rUid = Number(remote.uid);
-        if (media === 'video' && remote.videoTrack) {
-          remoteVideoMapRef.current.set(rUid, remote.videoTrack as IRemoteVideoTrack);
+        if (media === 'video') {
+          remoteVideoMapRef.current.delete(rUid);
           setRemoteTick((t) => t + 1);
         }
-        if (media === 'audio') remote.audioTrack?.play();
-      } catch {
-        /* ignore transient subscribe errors */
-      }
-    });
-    client.on('user-unpublished', (remote, media) => {
-      if (media === 'video') {
-        remoteVideoMapRef.current.delete(Number(remote.uid));
+        if (media === 'audio') {
+          unregisterRemoteAudioTrack(remoteAudioMapRef.current.get(rUid));
+          remoteAudioMapRef.current.delete(rUid);
+        }
+      });
+      client.on('user-left', (remote) => {
+        const rUid = Number(remote.uid);
+        unregisterRemoteAudioTrack(remoteAudioMapRef.current.get(rUid));
+        remoteVideoMapRef.current.delete(rUid);
+        remoteAudioMapRef.current.delete(rUid);
         setRemoteTick((t) => t + 1);
+      });
+    },
+    [getViewerOpponentMuteState]
+  );
+
+  const subscribeExistingRemoteUsers = useCallback(
+    async (client: IAgoraRTCClient) => {
+      for (const ru of client.remoteUsers || []) {
+        const rUid = Number(ru.uid);
+        if (ru.hasVideo) {
+          if (!ru.videoTrack) {
+            await client.subscribe(ru, 'video').catch(() => undefined);
+          }
+          if (ru.videoTrack) {
+            remoteVideoMapRef.current.set(rUid, ru.videoTrack as IRemoteVideoTrack);
+          }
+        }
+        if (ru.hasAudio) {
+          if (!ru.audioTrack) {
+            await client.subscribe(ru, 'audio').catch(() => undefined);
+          }
+          if (ru.audioTrack) {
+            remoteAudioMapRef.current.set(rUid, ru.audioTrack);
+            registerRemoteAudioTrack(ru.audioTrack);
+            const { muted, opponentAgoraUid } = getViewerOpponentMuteState(cohostSessionRef.current);
+            const shouldSilence = Boolean(muted && opponentAgoraUid > 0 && rUid === opponentAgoraUid);
+            ru.audioTrack.setVolume(shouldSilence ? 0 : 100);
+            try {
+              ru.audioTrack.play();
+            } catch {
+              // ignore autoplay block until next gesture
+            }
+          }
+        }
       }
-    });
-    client.on('user-left', (remote) => {
-      remoteVideoMapRef.current.delete(Number(remote.uid));
-      setRemoteTick((t) => t + 1);
-    });
-  }, []);
+    },
+    [getViewerOpponentMuteState]
+  );
 
   const switchViewerChannel = useCallback(
-    async (rtc: { appId: string; channel: string; token: string; uid: number }) => {
+    async (rtc: AgoraJoinCreds) => {
       if (!rtc.channel || rtc.channel === activeChannelRef.current || switchingChannelRef.current) return;
       switchingChannelRef.current = true;
       try {
         const oldClient = clientRef.current;
         remoteVideoMapRef.current.clear();
+        remoteAudioMapRef.current.clear();
         if (oldClient) {
           clientRef.current = null;
           await safeLeaveAgoraClient(oldClient);
@@ -223,8 +330,12 @@ export default function LiveViewerConnected({ live, onClose, onOpenWallet, notif
         clientRef.current = nextClient;
         attachViewerListeners(nextClient);
         await nextClient.setClientRole('audience');
-        await nextClient.join(rtc.appId, rtc.channel, rtc.token, rtc.uid);
+        const joinOutcome = await joinAgoraChannelSafely(nextClient, rtc, { role: 'audience' });
+        if (!joinOutcome.ok) {
+          throw new Error(joinOutcome.message);
+        }
         activeChannelRef.current = rtc.channel;
+        await subscribeExistingRemoteUsers(nextClient);
         setRemoteTick((t) => t + 1);
       } catch {
         // ignore transient reconnect failure
@@ -232,13 +343,25 @@ export default function LiveViewerConnected({ live, onClose, onOpenWallet, notif
         switchingChannelRef.current = false;
       }
     },
-    [attachViewerListeners]
+    [attachViewerListeners, subscribeExistingRemoteUsers]
   );
+
+  useEffect(() => {
+    syncViewerRemoteAudioMute(cohostSession);
+  }, [
+    isCohost,
+    cohostSession,
+    cohostSession?.leftMutedRight,
+    cohostSession?.rightMutedLeft,
+    roomPrimaryHostUid,
+    remoteTick,
+    syncViewerRemoteAudioMute,
+  ]);
 
   useEffect(() => {
     const id = window.setTimeout(() => playRemoteVideos(), 60);
     return () => window.clearTimeout(id);
-  }, [isCohost, cohostSession?.status, cohostSession?.id, remoteTick, playRemoteVideos]);
+  }, [isCohost, cohostSession?.status, cohostSession?.id, roomPrimaryHostUid, remoteTick, playRemoteVideos]);
 
   const refreshLiveGiftWallet = async () => {
     try {
@@ -393,8 +516,23 @@ export default function LiveViewerConnected({ live, onClose, onOpenWallet, notif
           await safeLeaveAgoraClient(client);
           return;
         }
-        await client.join(data.appId, data.channel, data.token, data.uid);
+        const joinOutcome = await joinAgoraChannelSafely(
+          client,
+          {
+            appId: data.appId,
+            channel: data.channel,
+            token: data.token,
+            uid: data.uid,
+            fallbackRtc: data.fallbackRtc || null,
+          },
+          { role: 'audience' },
+        );
+        if (!joinOutcome.ok) {
+          throw new Error(joinOutcome.message);
+        }
         activeChannelRef.current = data.channel;
+        await subscribeExistingRemoteUsers(client);
+        setRemoteTick((t) => t + 1);
         if (cancelled) {
           clientRef.current = null;
           await safeLeaveAgoraClient(client);
@@ -412,13 +550,14 @@ export default function LiveViewerConnected({ live, onClose, onOpenWallet, notif
     return () => {
       cancelled = true;
       remoteVideoMapRef.current.clear();
+      remoteAudioMapRef.current.clear();
       if (exitTimer.current) window.clearTimeout(exitTimer.current);
       if (dtFlushTimerRef.current) window.clearTimeout(dtFlushTimerRef.current);
       const activeClient = clientRef.current;
       clientRef.current = null;
       void safeLeaveAgoraClient(activeClient);
     };
-  }, [live.id, live.ownerUid, attachViewerListeners, notify]);
+  }, [live.id, live.ownerUid, attachViewerListeners, subscribeExistingRemoteUsers, notify]);
 
   // Keep cached auth token fresh and immediately decrement viewership if viewer closes app/tab
   useEffect(() => {
@@ -804,6 +943,7 @@ export default function LiveViewerConnected({ live, onClose, onOpenWallet, notif
     <section
       className={`live-experience solo-experience solo-viewer-broadcast pp-live-active ${isCohost ? 'is-cohost-mode' : ''} ${commentFocused ? 'is-comment-typing' : ''}`}
       style={{ height: `${stableHeight}px`, minHeight: `${stableHeight}px`, maxHeight: `${stableHeight}px` }}
+      onPointerDownCapture={() => unlockAgoraAudioPlayback()}
       onDoubleClick={handleDoubleTap}
     >
       <audio ref={musicAudioRef} playsInline />
@@ -838,6 +978,7 @@ export default function LiveViewerConnected({ live, onClose, onOpenWallet, notif
             session={cohostSession!}
             isHost={false}
             currentUid={currentUid}
+            primaryHostUid={roomPrimaryHostUid}
             leftVideoRef={leftVideoRef}
             rightVideoRef={rightVideoRef}
             mvps={mvps}
@@ -1162,6 +1303,11 @@ export default function LiveViewerConnected({ live, onClose, onOpenWallet, notif
               {drawerTab === 'boosters' && isCohost && cohostSession ? (
                 <div className="pp-viewer-booster-panel">
                   {(() => {
+                    const isSwapped = Boolean(roomPrimaryHostUid && String(cohostSession.rightUid || '') === roomPrimaryHostUid);
+                    const vLeftSide: 'left' | 'right' = isSwapped ? 'right' : 'left';
+                    const vRightSide: 'left' | 'right' = isSwapped ? 'left' : 'right';
+                    const vLeftHost = isSwapped ? cohostSession.rightHost : cohostSession.leftHost;
+                    const vRightHost = isSwapped ? cohostSession.leftHost : cohostSession.rightHost;
                     const milestoneTarget = Number(cohostSession.pkConfig?.gifterMilestoneCoins ?? 50000);
                     const myMatchCoins = Number(cohostSession.gifterMatchCoins?.[currentUid] || 0);
                     const pct = Math.min(100, Math.round((myMatchCoins / Math.max(1, milestoneTarget)) * 100));
@@ -1192,19 +1338,19 @@ export default function LiveViewerConnected({ live, onClose, onOpenWallet, notif
                           <span>Boost Host:</span>
                           <button
                             type="button"
-                            className={`pp-pk-target-btn is-left ${boosterTargetSide === 'left' ? 'selected' : ''}`}
-                            onClick={() => { setBoosterTargetSide('left'); setBoosterConfirming(false); }}
+                            className={`pp-pk-target-btn is-left ${boosterTargetSide === vLeftSide ? 'selected' : ''}`}
+                            onClick={() => { setBoosterTargetSide(vLeftSide); setBoosterConfirming(false); }}
                           >
-                            <img src={resolveMediaUrl(cohostSession.leftHost?.photoURL || '') || '/resources/pardais-party-app-icon.png'} alt="" referrerPolicy="no-referrer" />
-                            <b>{cohostSession.leftHost?.displayName}</b>
+                            <img src={resolveMediaUrl(vLeftHost?.photoURL || '') || '/resources/pardais-party-app-icon.png'} alt="" referrerPolicy="no-referrer" />
+                            <b>{vLeftHost?.displayName}</b>
                           </button>
                           <button
                             type="button"
-                            className={`pp-pk-target-btn is-right ${boosterTargetSide === 'right' ? 'selected' : ''}`}
-                            onClick={() => { setBoosterTargetSide('right'); setBoosterConfirming(false); }}
+                            className={`pp-pk-target-btn is-right ${boosterTargetSide === vRightSide ? 'selected' : ''}`}
+                            onClick={() => { setBoosterTargetSide(vRightSide); setBoosterConfirming(false); }}
                           >
-                            <img src={resolveMediaUrl(cohostSession.rightHost?.photoURL || '') || '/resources/pardais-party-app-icon.png'} alt="" referrerPolicy="no-referrer" />
-                            <b>{cohostSession.rightHost?.displayName}</b>
+                            <img src={resolveMediaUrl(vRightHost?.photoURL || '') || '/resources/pardais-party-app-icon.png'} alt="" referrerPolicy="no-referrer" />
+                            <b>{vRightHost?.displayName}</b>
                           </button>
                         </div>
 
@@ -1250,38 +1396,47 @@ export default function LiveViewerConnected({ live, onClose, onOpenWallet, notif
                     <div className="party-gift-recipient-strip">
                       <div className="party-gift-recipients">
                         {isCohost && cohostSession ? (
-                          <>
-                            <button
-                              type="button"
-                              className={giftTargetUid === cohostSession.leftUid ? 'selected' : ''}
-                              onClick={() => setGiftTargetUid(cohostSession.leftUid)}
-                              title={cohostSession.leftHost?.displayName || 'Host 1'}
-                            >
-                              <span>
-                                <img
-                                  src={resolveMediaUrl(cohostSession.leftHost?.photoURL || '') || '/resources/pardais-party-app-icon.png'}
-                                  alt=""
-                                  referrerPolicy="no-referrer"
-                                />
-                              </span>
-                              {giftTargetUid === cohostSession.leftUid && <i>✓</i>}
-                            </button>
-                            <button
-                              type="button"
-                              className={giftTargetUid === cohostSession.rightUid ? 'selected' : ''}
-                              onClick={() => setGiftTargetUid(cohostSession.rightUid)}
-                              title={cohostSession.rightHost?.displayName || 'Host 2'}
-                            >
-                              <span>
-                                <img
-                                  src={resolveMediaUrl(cohostSession.rightHost?.photoURL || '') || '/resources/pardais-party-app-icon.png'}
-                                  alt=""
-                                  referrerPolicy="no-referrer"
-                                />
-                              </span>
-                              {giftTargetUid === cohostSession.rightUid && <i>✓</i>}
-                            </button>
-                          </>
+                          (() => {
+                            const isSwapped = Boolean(roomPrimaryHostUid && String(cohostSession.rightUid || '') === roomPrimaryHostUid);
+                            const vLeftUid = isSwapped ? cohostSession.rightUid : cohostSession.leftUid;
+                            const vRightUid = isSwapped ? cohostSession.leftUid : cohostSession.rightUid;
+                            const vLeftHost = isSwapped ? cohostSession.rightHost : cohostSession.leftHost;
+                            const vRightHost = isSwapped ? cohostSession.leftHost : cohostSession.rightHost;
+                            return (
+                              <>
+                                <button
+                                  type="button"
+                                  className={giftTargetUid === vLeftUid ? 'selected' : ''}
+                                  onClick={() => setGiftTargetUid(vLeftUid)}
+                                  title={vLeftHost?.displayName || 'Host 1'}
+                                >
+                                  <span>
+                                    <img
+                                      src={resolveMediaUrl(vLeftHost?.photoURL || '') || '/resources/pardais-party-app-icon.png'}
+                                      alt=""
+                                      referrerPolicy="no-referrer"
+                                    />
+                                  </span>
+                                  {giftTargetUid === vLeftUid && <i>✓</i>}
+                                </button>
+                                <button
+                                  type="button"
+                                  className={giftTargetUid === vRightUid ? 'selected' : ''}
+                                  onClick={() => setGiftTargetUid(vRightUid)}
+                                  title={vRightHost?.displayName || 'Host 2'}
+                                >
+                                  <span>
+                                    <img
+                                      src={resolveMediaUrl(vRightHost?.photoURL || '') || '/resources/pardais-party-app-icon.png'}
+                                      alt=""
+                                      referrerPolicy="no-referrer"
+                                    />
+                                  </span>
+                                  {giftTargetUid === vRightUid && <i>✓</i>}
+                                </button>
+                              </>
+                            );
+                          })()
                         ) : (
                           <button
                             type="button"

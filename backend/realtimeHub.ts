@@ -297,6 +297,86 @@ export function attachRealtimeWebSocketServer(
         return;
       }
 
+      if (type === 'call:invite') {
+        const targetUid = String(data?.targetUid || '').trim();
+        const callId = String(data?.callId || '').trim();
+        const channel = String(data?.channel || '').trim();
+        if (targetUid && targetUid !== ws.uid && callId && channel) {
+          emitToUser(targetUid, 'chat:call_incoming', {
+            callId,
+            fromUid: ws.uid,
+            toUid: targetUid,
+            channel,
+            callerProfile: data?.callerProfile && typeof data.callerProfile === 'object' ? data.callerProfile : {},
+            ts: Date.now(),
+          });
+        }
+        return;
+      }
+
+      if (type === 'call:ringing') {
+        const targetUid = String(data?.targetUid || '').trim();
+        const callId = String(data?.callId || '').trim();
+        if (targetUid && targetUid !== ws.uid && callId) {
+          emitToUser(targetUid, 'chat:call_ringing', {
+            callId,
+            fromUid: ws.uid,
+            ts: Date.now(),
+          });
+        }
+        return;
+      }
+
+      if (type === 'call:accept') {
+        const targetUid = String(data?.targetUid || '').trim();
+        const callId = String(data?.callId || '').trim();
+        const channel = String(data?.channel || '').trim();
+        if (targetUid && targetUid !== ws.uid && callId) {
+          emitToUser(targetUid, 'chat:call_accepted', {
+            callId,
+            fromUid: ws.uid,
+            channel,
+            ts: Date.now(),
+          });
+        }
+        return;
+      }
+
+      if (type === 'call:decline' || type === 'call:cancel' || type === 'call:end') {
+        const targetUid = String(data?.targetUid || '').trim();
+        const callId = String(data?.callId || '').trim();
+        const reason =
+          type === 'call:decline'
+            ? String(data?.reason || 'declined')
+            : type === 'call:cancel'
+              ? 'missed'
+              : 'ended';
+        if (targetUid && targetUid !== ws.uid && callId) {
+          emitToUser(targetUid, 'chat:call_ended', {
+            callId,
+            fromUid: ws.uid,
+            reason,
+            durationSec: Math.max(0, Math.floor(Number(data?.durationSec || 0))),
+            ts: Date.now(),
+          });
+        }
+        return;
+      }
+
+      if (type === 'call:mute') {
+        const targetUid = String(data?.targetUid || '').trim();
+        const callId = String(data?.callId || '').trim();
+        if (targetUid && targetUid !== ws.uid && callId) {
+          emitToUser(targetUid, 'chat:call_peer_state', {
+            callId,
+            fromUid: ws.uid,
+            muted: Boolean(data?.muted),
+            ts: Date.now(),
+          });
+        }
+        return;
+      }
+
       if (type === 'presence:query') {
         const requestedUids = Array.isArray(data?.uids) ? data.uids.map((u: any) => String(u || '')).filter(Boolean) : [];
         const status: Record<string, boolean> = {};
@@ -572,6 +652,18 @@ export async function dispatchNotification(
 
   // 2) Real Web Push delivery (works even when app/tab is minimized or closed!)
   if (prefs.pushEnabled !== false) {
+    let unreadCount = 1;
+    try {
+      const unreadSnap = await db
+        .collection('ppUserNotifications')
+        .where('uid', '==', uid)
+        .where('read', '==', false)
+        .limit(50)
+        .get();
+      unreadCount = Math.max(1, unreadSnap.size || 1);
+    } catch {
+      unreadCount = 1;
+    }
     void sendWebPushToUser(db, uid, {
       id,
       title: record.title,
@@ -584,6 +676,9 @@ export async function dispatchNotification(
       actionType: record.actionType,
       actionTarget: record.actionTarget,
       actorUid: record.actorUid,
+      actorName: record.actorName,
+      actorPhoto: record.actorPhoto,
+      unreadCount,
     });
   }
 
@@ -617,7 +712,12 @@ async function sendWebPushToUser(db: any, uid: string, payload: Record<string, a
               },
             },
             jsonPayload,
-            { TTL: 3600 },
+            {
+              TTL: 3600,
+              headers: {
+                Urgency: 'high',
+              },
+            },
           );
         } catch (err: any) {
           const status = Number(err?.statusCode || 0);

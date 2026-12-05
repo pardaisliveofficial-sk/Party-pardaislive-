@@ -25,6 +25,7 @@ const config: CapacitorConfig = {
       showSpinner: false,
     },
     FirebaseAuthentication: {
+      authDomain: 'gen-lang-client-0468444352.firebaseapp.com',
       skipNativeAuth: true,
       providers: ['google.com'],
     },

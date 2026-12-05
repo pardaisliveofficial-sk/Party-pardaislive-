@@ -2,6 +2,7 @@ import type { Express, Request, Response } from 'express';
 
 export interface RouteContext {
   body: any;
+  rawBody?: Buffer;
   params: Record<string, string>;
   query: Record<string, any>;
   headers: Record<string, string | string[] | undefined>;
@@ -86,6 +87,7 @@ export function mountRouter(app: Express, appRouter: AppRouter): void {
     registrar.call(app, routePath, async (req: Request, res: Response) => {
       const ctx: RouteContext = {
         body: req.body ?? {},
+        rawBody: Buffer.isBuffer((req as any).rawBody) ? (req as any).rawBody : undefined,
         params: req.params as Record<string, string>,
         query: req.query as Record<string, any>,
         headers: req.headers,

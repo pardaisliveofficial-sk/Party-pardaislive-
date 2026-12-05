@@ -22,27 +22,28 @@ body,
 }
 
 .reels-mode .main-content {
-  position: fixed !important;
-  z-index: 120 !important;
-  inset: 0 !important;
-  width: 100vw !important;
-  max-width: none !important;
-  height: 100dvh !important;
-  min-height: 100dvh !important;
+  position: relative !important;
+  z-index: 20 !important;
+  inset: auto !important;
+  flex: 1 1 0% !important;
+  min-height: 0 !important;
+  width: 100% !important;
+  max-width: 100% !important;
+  height: auto !important;
   margin: 0 !important;
   padding: 0 !important;
   overflow: hidden !important;
   background: #000 !important;
 }
 
-/* Root Stage */
+/* Root Stage — strictly partitioned above the bottom navigation divider line */
 .tt-reels-root {
-  --tt-nav-height: calc(68px + env(safe-area-inset-bottom, 0px));
-  --tt-overlay-bottom: calc(86px + env(safe-area-inset-bottom, 0px));
-  position: fixed;
-  inset: 0;
-  width: 100vw;
-  height: 100dvh;
+  --tt-nav-height: 0px;
+  --tt-overlay-bottom: 14px;
+  position: relative;
+  inset: auto;
+  width: 100%;
+  height: 100%;
   background: #000;
   color: #fff;
   display: flex;
@@ -57,7 +58,7 @@ body,
 .tt-stage {
   position: relative;
   width: 100%;
-  height: 100dvh;
+  height: 100%;
   display: flex;
   flex-direction: column;
   background: #000;
@@ -1297,10 +1298,10 @@ body,
   }
 
   .tt-stage {
-    width: min(460px, 100vw);
-    height: 100dvh;
-    border-inline: 1px solid rgba(255, 255, 255, 0.08);
-    box-shadow: 0 0 60px rgba(0, 0, 0, 0.75);
+    width: 100%;
+    height: 100%;
+    border-inline: 0;
+    box-shadow: none;
   }
 
   .tt-desktop-controls {

@@ -194,7 +194,7 @@ export async function enforceUserAccess(
 
 type Deps = {
   verifiedUser: (ctx: RouteContext) => Promise<any>;
-  services: () => Promise<{ db: any; projectId?: string; isFallback?: boolean }>;
+  services: () => Promise<{ db: any; projectId?: string; databaseId?: string; isFallback?: boolean }>;
   databaseId: string;
 };
 
@@ -1927,7 +1927,7 @@ export function createSuperAdminRoutes({ verifiedUser, services, databaseId }: D
           aboutApp: { ...DEFAULT_ABOUT_APP, ...(aboutSnap.exists ? aboutSnap.data() || {} : {}) },
           systemApis: {
             firebaseProject: svc.projectId || 'Connected',
-            firestoreDatabase: databaseId,
+            firestoreDatabase: svc.databaseId || databaseId,
             firestoreMode: svc.isFallback ? 'Local Fallback' : 'Cloud Firestore Live',
             agoraConfigured: Boolean(process.env.AGORA_APP_ID && process.env.AGORA_APP_CERTIFICATE),
             agoraAppIdMasked: maskId(String(process.env.AGORA_APP_ID || '')),

@@ -1,4 +1,4 @@
-/* Pardais Party native/WebView scroll recovery. Keep horizontal clipping but never trap vertical page scroll. */
+/* Pardais Party native/WebView scroll recovery with strict above-nav partitioning */
 html, body, #root {
   height: auto !important;
   min-height: 100dvh !important;
@@ -11,20 +11,38 @@ body {
   overscroll-behavior-y: auto;
   touch-action: pan-y;
 }
-#root { display: block !important; }
-.app-shell {
+#root { display: flex !important; justify-content: center !important; }
+
+/* Welcome / Auth screens keep document scroll */
+.app-shell:not(.in-app-shell) {
   height: auto !important;
   min-height: 100dvh !important;
   overflow-x: clip !important;
   overflow-y: visible !important;
   touch-action: pan-y;
 }
-.app-shell .main-content, .main-content {
-  height: auto !important;
-  min-height: 0 !important;
-  overflow: visible !important;
-  overscroll-behavior-y: auto;
-  touch-action: pan-y;
-  -webkit-overflow-scrolling: touch;
+
+/* Main App Shell: hard-partitioned flex viewport so NOTHING ever slips behind .bottom-nav */
+.app-shell.in-app-shell {
+  height: 100dvh !important;
+  max-height: 100dvh !important;
+  display: flex !important;
+  flex-direction: column !important;
+  overflow: hidden !important;
 }
-/* Do not change intentionally scrollable sheets, chat panes, reels or live-room panels. */
+
+.app-shell.in-app-shell > .main-content {
+  flex: 1 1 0% !important;
+  min-height: 0 !important;
+  height: auto !important;
+  overflow-y: auto !important;
+  overflow-x: hidden !important;
+  overscroll-behavior-y: contain !important;
+  touch-action: pan-y !important;
+  -webkit-overflow-scrolling: touch !important;
+}
+
+.app-shell.in-app-shell.reels-mode > .main-content,
+.app-shell.in-app-shell.chat-thread-active > .main-content {
+  overflow: hidden !important;
+}

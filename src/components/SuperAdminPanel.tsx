@@ -92,6 +92,7 @@ export function SuperAdminPanel({ onClose, onConfigUpdated, notify }: Props) {
 
   const [tab, setTab] = useState<AdminTab>('dashboard');
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState('');
   const [busyKey, setBusyKey] = useState('');
 
   // Dashboard
@@ -247,6 +248,7 @@ export function SuperAdminPanel({ onClose, onConfigUpdated, notify }: Props) {
     async (targetTab: AdminTab) => {
       if (!authorized) return;
       setLoading(true);
+      setLoadError('');
       try {
         if (targetTab === 'dashboard') {
           const res = await adminPost('/api/super-admin/dashboard');
@@ -337,7 +339,9 @@ export function SuperAdminPanel({ onClose, onConfigUpdated, notify }: Props) {
           if (res.data?.systemApis) setSystemApis(res.data.systemApis);
         }
       } catch (e) {
-        notify(e instanceof Error ? e.message : 'Failed to load Super Admin data.');
+        const msg = e instanceof Error ? e.message : 'Failed to load Super Admin data.';
+        setLoadError(msg);
+        notify(msg);
       } finally {
         setLoading(false);
       }
@@ -363,6 +367,16 @@ export function SuperAdminPanel({ onClose, onConfigUpdated, notify }: Props) {
   useEffect(() => {
     void loadTab(tab);
   }, [tab, loadTab]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
 
   const loadUserDetail = useCallback(
     async (targetUid: string) => {
@@ -458,7 +472,13 @@ export function SuperAdminPanel({ onClose, onConfigUpdated, notify }: Props) {
             >
               <RefreshCw size={16} className={loading ? 'pp-spin' : ''} />
             </button>
-            <button type="button" aria-label="Close Super Admin" onClick={onClose}>
+            <button
+              type="button"
+              className="pp-sa-close-btn"
+              aria-label="Close Super Admin"
+              title="Close"
+              onClick={onClose}
+            >
               <X size={18} />
             </button>
           </div>
@@ -479,6 +499,14 @@ export function SuperAdminPanel({ onClose, onConfigUpdated, notify }: Props) {
         </nav>
 
         <div className="pp-sa-body">
+          {loadError && (
+            <div className="pp-sa-error-banner" role="alert">
+              <span>{loadError}</span>
+              <button type="button" onClick={() => void loadTab(tab)}>
+                Retry
+              </button>
+            </div>
+          )}
           {/* ==================== 1. DASHBOARD ==================== */}
           {tab === 'dashboard' && (
             <div className="pp-sa-section">

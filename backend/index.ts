@@ -56,6 +56,14 @@ import {
   saveUserNotificationPreferences,
 } from './realtimeHub.ts';
 import {
+  buildChatPreviewText,
+  createChatMediaAndCallRoutes,
+  readChatMedia,
+  sanitizeRichChatPayload,
+  storeChatMedia,
+  type ChatMediaKind,
+} from './chatMediaAndCalls.ts';
+import {
   type EmailOtpPurpose,
   checkLoginLockout,
   clearLoginFailures,
@@ -70,6 +78,17 @@ import {
   verifyAndConsumeEmailOtp,
   verifyPassword,
 } from './emailAuth.ts';
+import {
+  SAFEPAY_COIN_PACKAGES,
+  createSafepayCheckoutSession,
+  fetchSafepayPaymentStatus,
+  findSafepayCoinPackage,
+  getSafepayConfig,
+  isSafepayFailedState,
+  isSafepayPaidState,
+  resolveSafePublicOrigin,
+  verifySafepayWebhookSignature,
+} from './safepay.ts';
 
 function loadAppletConfig(): { projectId: string; databaseId: string } {
   try {
@@ -87,14 +106,16 @@ function loadAppletConfig(): { projectId: string; databaseId: string } {
 }
 
 const APPLET_CONFIG = loadAppletConfig();
-const LEGACY_DATABASE_ID = 'ai-studio-sehrlive-472fb6a7-1901-43d4-8fd3-710376199072';
+const PRIMARY_PROJECT_ID = APPLET_CONFIG.projectId || 'gen-lang-client-0468444352';
+const PRIMARY_DATABASE_ID = APPLET_CONFIG.databaseId || 'ai-studio-pardaistesting-3e1d8283-1bdc-4e3c-9325-17e09f68f6af';
 function resolveDatabaseId(projectId: string): string {
+  // Explicit Railway / server environment variable ALWAYS takes highest priority (supports "(default)" or named DB ID)
   const explicit = String(process.env.FIREBASE_DATABASE_ID || '').trim();
   if (explicit) return explicit;
-  if (projectId && APPLET_CONFIG.projectId && projectId === APPLET_CONFIG.projectId && APPLET_CONFIG.databaseId) {
-    return APPLET_CONFIG.databaseId;
+  if (!projectId || projectId === PRIMARY_PROJECT_ID) {
+    return PRIMARY_DATABASE_ID;
   }
-  return LEGACY_DATABASE_ID;
+  return PRIMARY_DATABASE_ID;
 }
 let adminApp: any;
 let adminProjectId = '';
@@ -212,6 +233,8 @@ function enrichPkSessionPayload(id: string, sd: Record<string, any>, nowMs: numb
     leftBoosterRemainingSec: leftRes.boosterRemainingSec,
     rightBoosterActive: rightRes.boosterActive,
     rightBoosterRemainingSec: rightRes.boosterRemainingSec,
+    leftMutedRight: Boolean(sd.leftMutedRight),
+    rightMutedLeft: Boolean(sd.rightMutedLeft),
     pkConfig: cfg,
   };
 }
@@ -1009,6 +1032,7 @@ const EXTRA_AUTH_PROJECT_IDS = new Set(
 if (APPLET_PROJECT_ID) {
   EXTRA_AUTH_PROJECT_IDS.add(APPLET_PROJECT_ID);
 }
+EXTRA_AUTH_PROJECT_IDS.add(PRIMARY_PROJECT_ID);
 
 function parseServiceAccountJson(raw: string): Record<string, any> {
   const trimmed = raw.trim();
@@ -1044,22 +1068,47 @@ async function services() {
   if (!rawCreds) {
     if (!fallbackWarned) {
       fallbackWarned = true;
-      console.warn('[Pardais Party] FIREBASE_ADMIN_SERVICE_ACCOUNT_JSON not configured — using local in-memory fallback store.');
+      console.warn(`[Pardais Party] FIREBASE_ADMIN_SERVICE_ACCOUNT_JSON not configured for ${PRIMARY_PROJECT_ID} — using local in-memory fallback store.`);
     }
-    return getLocalFallbackServices();
+    const fallback = getLocalFallbackServices();
+    return {
+      ...fallback,
+      projectId: PRIMARY_PROJECT_ID,
+      databaseId: resolveDatabaseId(PRIMARY_PROJECT_ID),
+    };
   }
   if (!adminApp) {
     const serviceAccount = parseServiceAccountJson(rawCreds);
-    adminProjectId = String(serviceAccount.project_id || '');
+    const parsedProjectId = String(serviceAccount.project_id || '').trim();
+    if (parsedProjectId && parsedProjectId !== PRIMARY_PROJECT_ID) {
+      if (!fallbackWarned) {
+        fallbackWarned = true;
+        console.warn(
+          `[Pardais Party] Ignoring legacy FIREBASE_ADMIN_SERVICE_ACCOUNT_JSON for project "${parsedProjectId}" — active Firebase project is "${PRIMARY_PROJECT_ID}". Update FIREBASE_ADMIN_SERVICE_ACCOUNT_JSON to "${PRIMARY_PROJECT_ID}" to connect server-side Firestore live.`
+        );
+      }
+      const fallback = getLocalFallbackServices();
+      return {
+        ...fallback,
+        projectId: PRIMARY_PROJECT_ID,
+        databaseId: resolveDatabaseId(PRIMARY_PROJECT_ID),
+      };
+    }
+    adminProjectId = parsedProjectId || PRIMARY_PROJECT_ID;
     const defaultApp = getApps().find((a) => a.name === '[DEFAULT]');
-    adminApp = defaultApp || initializeApp({ credential: cert(serviceAccount) });
+    adminApp = defaultApp || initializeApp({ credential: cert(serviceAccount), projectId: adminProjectId });
   }
   const dbId = resolveDatabaseId(adminProjectId);
   const db =
     !dbId || dbId === '(default)'
       ? getFirestore(adminApp)
       : getFirestore(adminApp, dbId);
-  return { auth: getAuth(adminApp), db, isFallback: false as const, projectId: adminProjectId };
+  return { auth: getAuth(adminApp), db, isFallback: false as const, projectId: adminProjectId, databaseId: dbId };
+}
+
+export async function isBackendInFallbackMode(): Promise<boolean> {
+  const svc = await services();
+  return Boolean(svc.isFallback);
 }
 async function notifyRoomSeatDesign(roomId: string, seatDesign: string) {
   try {
@@ -1318,6 +1367,35 @@ export async function fetchGiftMediaByParam(mediaParam: string) {
   const { db } = await services();
   return readGiftMedia(db, mediaParam, r2);
 }
+export async function uploadChatMediaViaServerProxy(params: {
+  authorizationHeader: string;
+  kind: string;
+  fileName: string;
+  contentType: string;
+  buffer: Buffer;
+}) {
+  const user = await verifiedUser({
+    body: {},
+    event: { headers: { authorization: params.authorizationHeader } },
+  });
+  const kind = String(params.kind || '') as ChatMediaKind;
+  if (!['image', 'voice', 'video'].includes(kind)) {
+    throw new Error('Invalid chat media type.');
+  }
+  const { db } = await services();
+  return storeChatMedia(db, {
+    uid: user.uid,
+    kind,
+    contentType: params.contentType,
+    fileName: params.fileName,
+    buffer: params.buffer,
+    getR2: r2,
+  });
+}
+export async function fetchChatMediaById(mediaId: string) {
+  const { db } = await services();
+  return readChatMedia(db, mediaId, r2);
+}
 function hmac(key, value, encoding) {
   const digest = createHmac('sha256', key).update(value, 'utf8');
   return encoding === 'hex' ? digest.digest('hex') : digest.digest();
@@ -1392,19 +1470,30 @@ function createR2PostPolicy({ accountId, accessKeyId, secretAccessKey, bucket, k
     fields,
   };
 }
-async function agoraCredentials(channel, uid, role) {
+export async function agoraCredentials(channel, uid, role) {
   const [appId, certificate] = await Promise.all([
-    secrets.readSecret('AGORA_APP_ID'),
-    secrets.readSecret('AGORA_APP_CERTIFICATE'),
+    readFirstSecret(['AGORA_APP_ID']),
+    readFirstSecret(['AGORA_APP_CERTIFICATE']),
   ]);
   const ttl = 3600;
+  const token =
+    appId && certificate
+      ? RtcTokenBuilder.buildTokenWithUid(
+          appId,
+          certificate,
+          channel,
+          uid,
+          role === 'audience' ? RtcRole.SUBSCRIBER : RtcRole.PUBLISHER,
+          ttl,
+          ttl,
+        )
+      : null;
   return {
-    appId, channel, uid, expiresIn: ttl,
-    token: RtcTokenBuilder.buildTokenWithUid(
-      appId, certificate, channel, uid,
-      role === 'audience' ? RtcRole.SUBSCRIBER : RtcRole.PUBLISHER,
-      ttl, ttl
-    ),
+    appId,
+    channel,
+    uid,
+    expiresIn: ttl,
+    token,
   };
 }
 export const handler = router({
@@ -1870,10 +1959,26 @@ export const handler = router({
       return error(e instanceof Error ? e.message : 'Could not update password.', 400);
     }
   }],
+  'GET /api/public/runtime-config': [async () => {
+    const svc = await services().catch(() => null);
+    const activeProjectId = svc?.projectId || adminProjectId || PRIMARY_PROJECT_ID;
+    const activeDatabaseId = svc?.databaseId || resolveDatabaseId(activeProjectId);
+    return json({
+      ok: true,
+      projectId: activeProjectId,
+      authProjectId: PRIMARY_PROJECT_ID,
+      databaseId: activeDatabaseId,
+      storageBucket: `${PRIMARY_PROJECT_ID}.firebasestorage.app`,
+      oAuthClientId: '723931015485-qp013uftulftmkk56odo4em0166uk02b.apps.googleusercontent.com',
+      androidPackageName: 'com.pardaisparty.app',
+      firestoreMode: svc && !svc.isFallback ? 'cloud_firestore' : 'local_fallback',
+    });
+  }],
   'POST /api/auth/bootstrap': [async (ctx) => {
     try {
       const user = await verifiedUser(ctx);
-      const { db } = await services();
+      const svc = await services();
+      const { db } = svc;
       const userRef = db.collection('ppUsers').doc(user.uid);
       const permanentPublicId = generatePermanentPublicId(user.uid);
       const now = new Date();
@@ -1998,6 +2103,8 @@ export const handler = router({
         ok: true,
         isNewUser: Boolean(profileData.isNewUser),
         isSuperAdmin: isSuperAdminEmail(user.email),
+        firestoreMode: svc.isFallback ? 'local_fallback' : 'cloud_firestore',
+        databaseId: svc.databaseId || resolveDatabaseId(adminProjectId),
         publicId: String(profileData.publicId || profileData.uniqueId || permanentPublicId),
         profile: {
           uid: user.uid,
@@ -3477,6 +3584,8 @@ export const handler = router({
           winnerSide: null,
           finalized: false,
           hostWinBoosterAwarded: false,
+          leftMutedRight: false,
+          rightMutedLeft: false,
           createdAt: now,
           updatedAt: now,
         };
@@ -3733,6 +3842,37 @@ export const handler = router({
       });
       return json({ returnedToCohost: true });
     } catch (e) { return error(e instanceof Error ? e.message : 'Could not reset PK state.', 500); }
+  }],
+  'POST /api/live/pk/mute-opponent': [async (ctx) => {
+    try {
+      const user = await verifiedUser(ctx);
+      const body = (ctx.body || {}) as { sessionId?: string; muted?: boolean };
+      const sessionId = String(body.sessionId || '').trim();
+      if (!sessionId || typeof body.muted !== 'boolean') {
+        return error('PK session ID and mute state are required.', 400);
+      }
+      const { db } = await services();
+      const sRef = db.collection('ppLivePkSessions').doc(sessionId);
+      const sSnap = await sRef.get();
+      if (!sSnap.exists || sSnap.data()?.status === 'ended') {
+        return error('1 vs 1 session not found.', 404);
+      }
+      const sd = sSnap.data()!;
+      const isLeft = String(sd.leftUid || '') === user.uid;
+      const isRight = String(sd.rightUid || '') === user.uid;
+      if (!isLeft && !isRight) {
+        return error('Only 1 vs 1 hosts can mute their opponent.', 403);
+      }
+      const field = isLeft ? 'leftMutedRight' : 'rightMutedLeft';
+      const now = new Date();
+      await sRef.update({ [field]: body.muted, updatedAt: now });
+      const nextData = { ...sd, [field]: body.muted };
+      return json({
+        muted: body.muted,
+        field,
+        session: enrichPkSessionPayload(sRef.id, nextData, Date.now()),
+      });
+    } catch (e) { return error(e instanceof Error ? e.message : 'Could not update opponent mute.', 500); }
   }],
   'POST /api/live/pk/double-tap': [async (ctx) => {
     try {
@@ -5456,12 +5596,13 @@ export const handler = router({
       if (targetUid === room.ownerUid) {
         updates.hostMicOn = nextMic;
       }
+      const hostForceMute = Boolean(isHost && targetUid !== room.ownerUid && !nextMic);
       updates.members = members.map((m: any) => {
         if (m.uid !== targetUid) return m;
         if (body.kickSeat && isHost && targetUid !== room.ownerUid) {
-          return { ...m, seat: null, micOn: false };
+          return { ...m, seat: null, micOn: false, mutedByHost: false };
         }
-        return { ...m, micOn: nextMic };
+        return { ...m, micOn: nextMic, mutedByHost: hostForceMute };
       });
       if (body.kickSeat && isHost && targetUid !== room.ownerUid) {
         const target = members.find((m: any) => m.uid === targetUid);
@@ -5784,7 +5925,7 @@ export const handler = router({
       const isModerator = modUids.has(user.uid);
       const next = members.map((m: any) =>
         m.uid === user.uid
-          ? { ...m, name: myName, username: myUsername, publicId: myPublicId, photoURL: myPhoto, level: myLevel, vipLabel: myVip, agencyBadge: myAgency, isModerator, seat, micOn: true }
+          ? { ...m, name: myName, username: myUsername, publicId: myPublicId, photoURL: myPhoto, level: myLevel, vipLabel: myVip, agencyBadge: myAgency, isModerator, seat, micOn: true, mutedByHost: false }
           : m
       );
       if (!next.some((m: any) => m.uid === user.uid)) {
@@ -5801,6 +5942,7 @@ export const handler = router({
           isModerator,
           seat,
           micOn: true,
+          mutedByHost: false,
           giftCoins: 0,
           joinedAt: new Date(),
         });
@@ -7691,22 +7833,54 @@ export const handler = router({
   }],
   'POST /api/chat/send': [async (ctx) => {
     try {
-      const user=await verifiedUser(ctx);const body=(ctx.body||{}) as {targetUid?:string;text?:string;clientMsgId?:string};const text=String(body.text||'').trim().slice(0,2000);
+      const user = await verifiedUser(ctx);
+      const body = (ctx.body || {}) as Record<string, any>;
       const targetUid = String(body.targetUid || '').trim();
-      if(!targetUid||targetUid===user.uid||!text)return error('A valid member and message are required.',400);
-      const {db}=await services();
+      const rich = sanitizeRichChatPayload(body);
+      const hasAttachment =
+        (rich.messageType === 'image' && Boolean(rich.mediaUrl)) ||
+        (rich.messageType === 'voice' && Boolean(rich.mediaUrl)) ||
+        (rich.messageType === 'video' && Boolean(rich.mediaUrl)) ||
+        (rich.messageType === 'link' && Boolean(rich.linkUrl)) ||
+        rich.messageType === 'call';
+      const previewText = buildChatPreviewText(rich);
+      if (!targetUid || targetUid === user.uid || (!rich.text && !hasAttachment)) {
+        return error('A valid member and message are required.', 400);
+      }
+      const { db } = await services();
       const chatId = [user.uid, targetUid].sort().join('_');
-      const ref=db.collection('ppChats').doc(chatId);
+      const ref = db.collection('ppChats').doc(chatId);
       const [snap, senderSnap] = await Promise.all([ref.get(), db.collection('ppUsers').doc(user.uid).get()]);
-      if(!snap.exists||(snap.data()?.participants||[]).indexOf(user.uid)<0)return error('Accept the message request before chatting.',403);
+      if (!snap.exists || (snap.data()?.participants || []).indexOf(user.uid) < 0) {
+        return error('Accept the message request before chatting.', 403);
+      }
       const now = new Date();
       const nowMs = now.getTime();
-      const msgRef = await ref.collection('messages').add({fromUid:user.uid,text,createdAt:now,createdAtMs:nowMs});
+      const messageDoc: Record<string, any> = {
+        fromUid: user.uid,
+        messageType: rich.messageType,
+        text: previewText,
+        createdAt: now,
+        createdAtMs: nowMs,
+      };
+      if (rich.mediaUrl) messageDoc.mediaUrl = rich.mediaUrl;
+      if (rich.mediaThumbUrl) messageDoc.mediaThumbUrl = rich.mediaThumbUrl;
+      if (rich.mediaMime) messageDoc.mediaMime = rich.mediaMime;
+      if (rich.mediaSize > 0) messageDoc.mediaSize = rich.mediaSize;
+      if (rich.mediaDurationSec > 0) messageDoc.mediaDurationSec = rich.mediaDurationSec;
+      if (rich.mediaWaveform.length > 0) messageDoc.mediaWaveform = rich.mediaWaveform;
+      if (rich.linkUrl) messageDoc.linkUrl = rich.linkUrl;
+      if (rich.linkTitle) messageDoc.linkTitle = rich.linkTitle;
+      if (rich.callId) messageDoc.callId = rich.callId;
+      if (rich.callStatus) messageDoc.callStatus = rich.callStatus;
+      if (rich.callDurationSec > 0) messageDoc.callDurationSec = rich.callDurationSec;
+
+      const msgRef = await ref.collection('messages').add(messageDoc);
       const prevData = snap.data() || {};
       const prevUnread = Number(prevData.unreadByUid?.[targetUid] || 0);
       await ref.set({
         updatedAt: now,
-        lastMessageText: text,
+        lastMessageText: previewText,
         lastMessageAtMs: nowMs,
         unreadByUid: { ...(prevData.unreadByUid || {}), [targetUid]: prevUnread + 1, [user.uid]: 0 },
         lastReadByUid: { ...(prevData.lastReadByUid || {}), [user.uid]: nowMs },
@@ -7722,7 +7896,19 @@ export const handler = router({
         chatId,
         fromUid: user.uid,
         toUid: targetUid,
-        text,
+        messageType: rich.messageType,
+        text: previewText,
+        mediaUrl: rich.mediaUrl || undefined,
+        mediaThumbUrl: rich.mediaThumbUrl || undefined,
+        mediaMime: rich.mediaMime || undefined,
+        mediaSize: rich.mediaSize || undefined,
+        mediaDurationSec: rich.mediaDurationSec || undefined,
+        mediaWaveform: rich.mediaWaveform.length ? rich.mediaWaveform : undefined,
+        linkUrl: rich.linkUrl || undefined,
+        linkTitle: rich.linkTitle || undefined,
+        callId: rich.callId || undefined,
+        callStatus: rich.callStatus || undefined,
+        callDurationSec: rich.callDurationSec || undefined,
         createdAt: now.toISOString(),
         createdAtMs: nowMs,
         senderName,
@@ -7735,7 +7921,7 @@ export const handler = router({
         category: 'messages',
         type: 'Message',
         title: senderName,
-        body: text.slice(0, 140),
+        body: previewText.slice(0, 140),
         actorUid: user.uid,
         actorName: senderName,
         actorPhoto: senderPhoto,
@@ -7744,8 +7930,10 @@ export const handler = router({
         relatedId: msgRef.id,
         tag: `chat_${chatId}`,
       });
-      return json({sent:true, message: messagePayload});
-    } catch(e){return error(e instanceof Error?e.message:'Could not send message.',500);}
+      return json({ sent: true, message: messagePayload });
+    } catch (e) {
+      return error(e instanceof Error ? e.message : 'Could not send message.', 500);
+    }
   }],
   // ==================== REAL-TIME NOTIFICATIONS & PUSH PREFERENCES ====================
   'GET /api/push/vapid-public-key': [async () => {
@@ -8148,6 +8336,490 @@ export const handler = router({
       });
       return json(result);
     } catch (e) { return error(e instanceof Error ? e.message : 'Could not exchange Diamonds.', 400); }
+  }],
+  'GET /api/payments/safepay/config': [async () => {
+    const cfg = getSafepayConfig();
+    return json({
+      provider: 'safepay',
+      providerName: 'Safepay Pakistan',
+      currency: 'PKR',
+      configured: cfg.configured,
+      webhookConfigured: cfg.webhookConfigured,
+      environment: cfg.env,
+      supportedMethods: ['Visa', 'Mastercard', 'UnionPay', 'Pakistani Debit/Credit Cards'],
+      packages: SAFEPAY_COIN_PACKAGES,
+    });
+  }],
+  'POST /api/payments/safepay/checkout': [async (ctx) => {
+    try {
+      const user = await verifiedUser(ctx);
+      const body = (ctx.body || {}) as { packageId?: string; coins?: number };
+      const pkg = findSafepayCoinPackage(body.packageId ?? body.coins);
+      if (!pkg) {
+        return error('Please select a valid official Coin package.', 400);
+      }
+
+      const cfg = getSafepayConfig();
+      if (!cfg.configured) {
+        return error(
+          'Safepay card checkout is not configured yet. Add SAFEPAY_API_KEY and SAFEPAY_SECRET_KEY in your server environment variables.',
+          503,
+        );
+      }
+
+      const { db } = await services();
+      await enforceUserAccess(db, user, ctx, 'wallet');
+
+      const orderId = `sp_${Date.now()}_${randomUUID().replace(/-/g, '').slice(0, 10)}`;
+      const origin = resolveSafePublicOrigin(ctx.headers);
+      const redirectUrl = `${origin}/?payment=safepay&orderId=${encodeURIComponent(orderId)}&status=success`;
+      const cancelUrl = `${origin}/?payment=safepay&orderId=${encodeURIComponent(orderId)}&status=cancelled`;
+
+      const session = await createSafepayCheckoutSession({
+        amountPaisas: pkg.amountPaisas,
+        orderId,
+        redirectUrl,
+        cancelUrl,
+      });
+
+      const now = new Date();
+      await db.collection('ppPaymentOrders').doc(orderId).set({
+        orderId,
+        uid: user.uid,
+        provider: 'safepay',
+        environment: session.env,
+        packageId: pkg.id,
+        coins: pkg.coins,
+        amountPkr: pkg.amountPkr,
+        amountPaisas: pkg.amountPaisas,
+        currency: 'PKR',
+        tracker: session.tracker,
+        status: 'pending',
+        credited: false,
+        createdAt: now,
+        updatedAt: now,
+      });
+
+      return json({
+        orderId,
+        tracker: session.tracker,
+        checkoutUrl: session.checkoutUrl,
+        packageId: pkg.id,
+        coins: pkg.coins,
+        amountPkr: pkg.amountPkr,
+        currency: 'PKR',
+        environment: session.env,
+      });
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : 'Could not start Safepay card checkout.';
+      const statusCode = msg === 'Sign in is required.' ? 401 : 400;
+      return error(msg, statusCode);
+    }
+  }],
+  'POST /api/payments/safepay/verify': [async (ctx) => {
+    try {
+      const user = await verifiedUser(ctx);
+      const body = (ctx.body || {}) as { orderId?: string; cancelled?: boolean };
+      const orderId = String(body.orderId || '').trim();
+      if (!orderId || !/^sp_[a-zA-Z0-9_-]{8,64}$/.test(orderId)) {
+        return error('Invalid payment order reference.', 400);
+      }
+
+      const { db } = await services();
+      await enforceUserAccess(db, user, ctx, 'wallet');
+
+      const orderRef = db.collection('ppPaymentOrders').doc(orderId);
+      const orderSnap = await orderRef.get();
+      if (!orderSnap.exists) {
+        return error('Payment order not found.', 404);
+      }
+      const order = orderSnap.data() || {};
+      if (String(order.uid || '') !== user.uid) {
+        return error('You do not have permission to verify this payment order.', 403);
+      }
+
+      // Already credited (e.g. webhook arrived first)
+      if (order.credited === true) {
+        const userSnap = await db.collection('ppUsers').doc(user.uid).get();
+        const userData = userSnap.data() || {};
+        const coinBalance = Math.max(0, Math.floor(Number(userData.coinBalance ?? userData.coinsBalance ?? 0)));
+        return json({
+          paid: true,
+          alreadyCredited: true,
+          orderId,
+          coins: Number(order.coins || 0),
+          amountPkr: Number(order.amountPkr || 0),
+          coinBalance,
+          status: 'paid',
+        });
+      }
+
+      if (body.cancelled === true) {
+        await orderRef.set({ status: 'cancelled', updatedAt: new Date() }, { merge: true });
+        return json({
+          paid: false,
+          status: 'cancelled',
+          orderId,
+          coins: Number(order.coins || 0),
+          amountPkr: Number(order.amountPkr || 0),
+        });
+      }
+
+      const tracker = String(order.tracker || '').trim();
+      if (!tracker) {
+        return error('Payment tracker is missing for this order.', 400);
+      }
+
+      const providerStatus = await fetchSafepayPaymentStatus(tracker);
+      if (providerStatus.paid) {
+        // Verify currency and paid amount strictly match our server-created order
+        if (providerStatus.currency && providerStatus.currency !== 'PKR') {
+          return error('Payment currency mismatch detected.', 400);
+        }
+        const expectedPaisas = Number(order.amountPaisas || 0);
+        const expectedPkr = Number(order.amountPkr || 0);
+        if (
+          providerStatus.amountPaisas !== null &&
+          providerStatus.amountPaisas !== expectedPaisas &&
+          providerStatus.amountPaisas !== expectedPkr
+        ) {
+          return error('Paid amount does not match the ordered Coin package.', 400);
+        }
+
+        const creditResult = await db.runTransaction(async (tx) => {
+          const freshOrderSnap = await tx.get(orderRef);
+          if (!freshOrderSnap.exists) throw new Error('Payment order not found.');
+          const freshOrder = freshOrderSnap.data() || {};
+          const userRef = db.collection('ppUsers').doc(user.uid);
+          const userSnap = await tx.get(userRef);
+          const userData = userSnap.exists ? userSnap.data() || {} : {};
+          const currentCoins = Math.max(0, Math.floor(Number(userData.coinBalance ?? userData.coinsBalance ?? 0)));
+
+          if (freshOrder.credited === true) {
+            return {
+              alreadyCredited: true,
+              coins: Number(freshOrder.coins || 0),
+              amountPkr: Number(freshOrder.amountPkr || 0),
+              coinBalance: currentCoins,
+            };
+          }
+
+          const coinsToAdd = Math.max(0, Math.floor(Number(freshOrder.coins || 0)));
+          const amountPkr = Math.max(0, Math.floor(Number(freshOrder.amountPkr || 0)));
+          if (coinsToAdd <= 0) throw new Error('Invalid Coin package on payment order.');
+
+          const nextCoins = currentCoins + coinsToAdd;
+          const now = new Date();
+
+          tx.set(
+            userRef,
+            {
+              coinBalance: nextCoins,
+              updatedAt: now,
+            },
+            { merge: true },
+          );
+
+          tx.set(
+            orderRef,
+            {
+              status: 'paid',
+              credited: true,
+              paidAt: now,
+              updatedAt: now,
+              verifiedVia: 'server_verify',
+              providerState: providerStatus.state,
+              providerReference: providerStatus.reference || tracker,
+            },
+            { merge: true },
+          );
+
+          const walletTxRef = db.collection('ppWalletTransactions').doc(`sp_${orderId}`);
+          tx.set(walletTxRef, {
+            transactionId: walletTxRef.id,
+            uid: user.uid,
+            walletType: 'gifting',
+            type: 'safepay_card_purchase',
+            amount: coinsToAdd,
+            coinDelta: coinsToAdd,
+            diamondDelta: 0,
+            amountPkr,
+            currency: 'PKR',
+            previousBalance: currentCoins,
+            newBalance: nextCoins,
+            status: 'completed',
+            qualifyingSpend: false,
+            relatedId: orderId,
+            provider: 'safepay',
+            providerTracker: tracker,
+            providerReference: providerStatus.reference || tracker,
+            description: `Purchased +${coinsToAdd.toLocaleString()} Coins via Safepay Card (Rs. ${amountPkr.toLocaleString()})`,
+            note: `Safepay Card Top-up (+${coinsToAdd.toLocaleString()} Coins)`,
+            createdAt: now,
+          });
+
+          return {
+            alreadyCredited: false,
+            coins: coinsToAdd,
+            amountPkr,
+            coinBalance: nextCoins,
+          };
+        });
+
+        if (!creditResult.alreadyCredited) {
+          void dispatchNotification(db, {
+            uid: user.uid,
+            category: 'official',
+            type: 'Wallet',
+            title: 'Coins Credited via Safepay',
+            body: `+${creditResult.coins.toLocaleString()} Gifting Coins (Rs. ${creditResult.amountPkr.toLocaleString()}) have been added to your wallet.`,
+          });
+        }
+
+        return json({
+          paid: true,
+          alreadyCredited: creditResult.alreadyCredited,
+          orderId,
+          coins: creditResult.coins,
+          amountPkr: creditResult.amountPkr,
+          coinBalance: creditResult.coinBalance,
+          status: 'paid',
+        });
+      }
+
+      if (providerStatus.failed) {
+        await orderRef.set(
+          {
+            status: 'failed',
+            providerState: providerStatus.state,
+            updatedAt: new Date(),
+          },
+          { merge: true },
+        );
+        return json({
+          paid: false,
+          status: 'failed',
+          state: providerStatus.state,
+          orderId,
+        });
+      }
+
+      return json({
+        paid: false,
+        status: 'pending',
+        state: providerStatus.state,
+        orderId,
+      });
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : 'Could not verify Safepay payment.';
+      const statusCode = msg === 'Sign in is required.' ? 401 : 400;
+      return error(msg, statusCode);
+    }
+  }],
+  'POST /api/payments/safepay/webhook': [async (ctx) => {
+    try {
+      const verification = verifySafepayWebhookSignature({
+        rawBody: ctx.rawBody,
+        headers: ctx.headers,
+        parsedBody: ctx.body,
+      });
+
+      if (!verification.valid) {
+        return error(verification.reason || 'Invalid Safepay webhook signature.', 401);
+      }
+
+      const payload = (ctx.body || {}) as Record<string, any>;
+      const dataObj = (payload.data && typeof payload.data === 'object' ? payload.data : {}) as Record<string, any>;
+      const notifObj = (
+        dataObj.notification && typeof dataObj.notification === 'object' ? dataObj.notification : dataObj
+      ) as Record<string, any>;
+
+      const eventType = String(payload.type || payload.event || '').trim().toLowerCase();
+      const providerState = String(
+        notifObj.state || notifObj.status || dataObj.state || dataObj.status || '',
+      )
+        .trim()
+        .toUpperCase();
+
+      const tracker = String(
+        notifObj.tracker || dataObj.tracker?.token || dataObj.tracker || payload.tracker || '',
+      ).trim();
+
+      const orderIdFromPayload = String(
+        notifObj.metadata?.order_id ||
+          notifObj.order_id ||
+          dataObj.metadata?.order_id ||
+          dataObj.order_id ||
+          '',
+      ).trim();
+
+      const rawEventId = ctx.headers['x-sfpy-event-id'];
+      const webhookEventId = String(Array.isArray(rawEventId) ? rawEventId[0] : rawEventId || '').trim();
+
+      const { db } = await services();
+
+      let orderDocRef: any = null;
+      if (orderIdFromPayload && /^sp_[a-zA-Z0-9_-]{8,64}$/.test(orderIdFromPayload)) {
+        const directRef = db.collection('ppPaymentOrders').doc(orderIdFromPayload);
+        const directSnap = await directRef.get();
+        if (directSnap.exists) {
+          orderDocRef = directRef;
+        }
+      }
+
+      if (!orderDocRef && tracker) {
+        const querySnap = await db
+          .collection('ppPaymentOrders')
+          .where('tracker', '==', tracker)
+          .limit(1)
+          .get();
+        if (!querySnap.empty) {
+          orderDocRef = querySnap.docs[0].ref;
+        }
+      }
+
+      if (!orderDocRef) {
+        return json({ received: true, matched: false });
+      }
+
+      const isPaidEvent =
+        eventType === 'payment.succeeded' ||
+        eventType === 'payment.completed' ||
+        eventType === 'tracker.ended' ||
+        isSafepayPaidState(providerState);
+
+      const isFailedEvent =
+        eventType === 'payment.failed' ||
+        eventType === 'payment.cancelled' ||
+        eventType === 'tracker.cancelled' ||
+        isSafepayFailedState(providerState);
+
+      if (isPaidEvent) {
+        const webhookCurrency = String(notifObj.currency || dataObj.currency || '').trim().toUpperCase();
+        const rawWebhookAmount = notifObj.amount ?? notifObj.net ?? dataObj.amount ?? null;
+        const webhookAmount = rawWebhookAmount !== null && rawWebhookAmount !== undefined ? Number(rawWebhookAmount) : null;
+        const providerReference = String(
+          notifObj.reference || notifObj.reference_code || dataObj.reference || tracker || orderDocRef.id,
+        ).trim();
+
+        const txResult = await db.runTransaction(async (tx) => {
+          const freshOrderSnap = await tx.get(orderDocRef);
+          if (!freshOrderSnap.exists) return null;
+          const freshOrder = freshOrderSnap.data() || {};
+          const uid = String(freshOrder.uid || '').trim();
+          if (!uid) return null;
+
+          if (freshOrder.credited === true) {
+            return { alreadyCredited: true, uid, orderId: freshOrderSnap.id, coins: Number(freshOrder.coins || 0), amountPkr: Number(freshOrder.amountPkr || 0) };
+          }
+
+          if (webhookCurrency && webhookCurrency !== 'PKR') {
+            throw new Error('Webhook currency mismatch.');
+          }
+          const expectedPaisas = Number(freshOrder.amountPaisas || 0);
+          const expectedPkr = Number(freshOrder.amountPkr || 0);
+          if (
+            webhookAmount !== null &&
+            Number.isFinite(webhookAmount) &&
+            webhookAmount !== expectedPaisas &&
+            webhookAmount !== expectedPkr
+          ) {
+            throw new Error('Webhook payment amount mismatch.');
+          }
+
+          const coinsToAdd = Math.max(0, Math.floor(Number(freshOrder.coins || 0)));
+          const amountPkr = Math.max(0, Math.floor(Number(freshOrder.amountPkr || 0)));
+          if (coinsToAdd <= 0) return null;
+
+          const userRef = db.collection('ppUsers').doc(uid);
+          const userSnap = await tx.get(userRef);
+          const userData = userSnap.exists ? userSnap.data() || {} : {};
+          const currentCoins = Math.max(0, Math.floor(Number(userData.coinBalance ?? userData.coinsBalance ?? 0)));
+          const nextCoins = currentCoins + coinsToAdd;
+          const now = new Date();
+
+          tx.set(userRef, { coinBalance: nextCoins, updatedAt: now }, { merge: true });
+          tx.set(
+            orderDocRef,
+            {
+              status: 'paid',
+              credited: true,
+              paidAt: now,
+              updatedAt: now,
+              verifiedVia: 'webhook',
+              providerState: providerState || eventType.toUpperCase() || 'PAID',
+              providerReference,
+              ...(webhookEventId ? { webhookEventId } : {}),
+            },
+            { merge: true },
+          );
+
+          const walletTxRef = db.collection('ppWalletTransactions').doc(`sp_${freshOrderSnap.id}`);
+          tx.set(walletTxRef, {
+            transactionId: walletTxRef.id,
+            uid,
+            walletType: 'gifting',
+            type: 'safepay_card_purchase',
+            amount: coinsToAdd,
+            coinDelta: coinsToAdd,
+            diamondDelta: 0,
+            amountPkr,
+            currency: 'PKR',
+            previousBalance: currentCoins,
+            newBalance: nextCoins,
+            status: 'completed',
+            qualifyingSpend: false,
+            relatedId: freshOrderSnap.id,
+            provider: 'safepay',
+            providerTracker: tracker || String(freshOrder.tracker || ''),
+            providerReference,
+            description: `Purchased +${coinsToAdd.toLocaleString()} Coins via Safepay Card (Rs. ${amountPkr.toLocaleString()})`,
+            note: `Safepay Card Top-up (+${coinsToAdd.toLocaleString()} Coins)`,
+            createdAt: now,
+          });
+
+          return {
+            alreadyCredited: false,
+            uid,
+            orderId: freshOrderSnap.id,
+            coins: coinsToAdd,
+            amountPkr,
+          };
+        });
+
+        if (txResult && !txResult.alreadyCredited) {
+          void dispatchNotification(db, {
+            uid: txResult.uid,
+            category: 'official',
+            type: 'Wallet',
+            title: 'Coins Credited via Safepay',
+            body: `+${txResult.coins.toLocaleString()} Gifting Coins (Rs. ${txResult.amountPkr.toLocaleString()}) have been added to your wallet.`,
+          });
+        }
+
+        return json({ received: true, matched: true, status: 'paid', orderId: orderDocRef.id });
+      }
+
+      if (isFailedEvent) {
+        const snap = await orderDocRef.get();
+        if (snap.exists && snap.data()?.credited !== true) {
+          await orderDocRef.set(
+            {
+              status: 'failed',
+              providerState: providerState || eventType.toUpperCase() || 'FAILED',
+              updatedAt: new Date(),
+              ...(webhookEventId ? { webhookEventId } : {}),
+            },
+            { merge: true },
+          );
+        }
+        return json({ received: true, matched: true, status: 'failed', orderId: orderDocRef.id });
+      }
+
+      return json({ received: true, matched: true, status: 'ignored', orderId: orderDocRef.id });
+    } catch (e) {
+      return error(e instanceof Error ? e.message : 'Webhook processing failed.', 400);
+    }
   }],
   'POST /api/wallet/withdraw': [async (ctx) => {
     try {
@@ -8797,6 +9469,15 @@ export const handler = router({
       return error(e instanceof Error ? e.message : 'Could not apply invite code.', 400);
     }
   }],
+  ...createChatMediaAndCallRoutes({
+    verifiedUser,
+    services,
+    getR2: r2,
+    agoraCredentials,
+    makeUid,
+    json,
+    error,
+  }),
   ...createSuperAdminRoutes({
     verifiedUser,
     services,

@@ -36,4 +36,21 @@
 .pp-auth-preview-otp{display:flex;align-items:center;justify-content:space-between;padding:9px 13px;border-radius:11px;border:1px dashed #e879f9;background:rgba(168,85,247,.18);font-size:12.5px;color:#f5d0fe}
 .pp-auth-preview-otp strong{font-size:17px;letter-spacing:4px;color:#fff;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace}
 
+/* iPhone PWA Install CTA on Welcome & Login Screens */
+.welcome-intro{max-height:calc(100dvh - 24px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));overflow-y:auto;scrollbar-width:none;padding:4px 0}
+.welcome-intro::-webkit-scrollbar{display:none}
+.welcome-cta-stack{display:flex;flex-direction:column;gap:10px;width:100%}
+.pp-auth-install-wrap{margin:0 0 12px;width:100%}
+.pp-iphone-install-cta{position:relative;overflow:hidden;width:100%;min-height:52px;padding:9px 15px;border-radius:16px;border:1px solid rgba(192,132,252,.52);background:linear-gradient(135deg,#2e1065 0%,#6d28d9 48%,#9333ea 100%);color:#fff;display:flex;align-items:center;justify-content:space-between;gap:12px;cursor:pointer;box-shadow:0 10px 26px rgba(124,58,237,.42),inset 0 1px 0 rgba(255,255,255,.28);transition:transform .18s cubic-bezier(.16,1,.3,1),box-shadow .2s ease;animation:entryRise .45s cubic-bezier(.2,.8,.2,1) both}
+.pp-iphone-install-cta:before{content:"";position:absolute;inset:0;background:linear-gradient(110deg,transparent 25%,rgba(255,255,255,.22) 50%,transparent 75%);transform:translateX(-110%);animation:ppIphoneSheen 3.8s ease-in-out infinite;pointer-events:none}
+.pp-iphone-install-cta:active{transform:scale(.975)}
+.pp-iphone-install-icon{width:34px;height:34px;flex:none;border-radius:11px;background:rgba(15,10,30,.42);border:1px solid rgba(255,255,255,.22);display:grid;place-items:center;color:#f5d0fe}
+.pp-iphone-install-copy{flex:1;min-width:0;text-align:left;display:flex;flex-direction:column;gap:1px}
+.pp-iphone-install-copy strong{font-size:14.5px;font-weight:800;letter-spacing:.01em;color:#fff;line-height:1.2}
+.pp-iphone-install-copy small{font-size:11px;color:rgba(243,232,255,.82);line-height:1.2}
+.pp-iphone-install-arrow{font-size:22px;font-weight:700;color:rgba(255,255,255,.86);line-height:1;flex:none}
+.pp-android-entry-install-cta{width:100%;min-height:46px;padding:9px 16px;border-radius:15px;border:1px solid rgba(52,211,153,.45);background:linear-gradient(135deg,rgba(16,185,129,.22),rgba(5,150,105,.32));color:#ecfdf5;font-size:14px;font-weight:800;display:flex;align-items:center;justify-content:center;gap:8px;cursor:pointer;box-shadow:0 8px 20px rgba(16,185,129,.22);transition:transform .16s ease}
+.pp-android-entry-install-cta:active{transform:scale(.98)}
+@keyframes ppIphoneSheen{0%,60%{transform:translateX(-120%)}100%{transform:translateX(140%)}}
+
 

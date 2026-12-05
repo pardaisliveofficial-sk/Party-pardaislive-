@@ -13,6 +13,8 @@ import {
   browserLocalPersistence,
   browserSessionPersistence,
   signInWithPopup,
+  signInWithRedirect,
+  getRedirectResult,
   type User,
 } from 'firebase/auth';
 import {
@@ -29,8 +31,46 @@ import { api } from './lib/apiClient';
 
 const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
 
+function resolveClientDatabaseId(): string {
+  const explicit = String(import.meta.env?.VITE_FIREBASE_DATABASE_ID || '').trim();
+  if (explicit) return explicit;
+  return String(firebaseConfig.firestoreDatabaseId || '').trim();
+}
+
+function getFirestoreInstance(databaseId: string) {
+  return !databaseId || databaseId === '(default)'
+    ? getFirestore(app)
+    : getFirestore(app, databaseId);
+}
+
+let activeDatabaseId = resolveClientDatabaseId();
+
 export const auth = getAuth(app);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+export let db = getFirestoreInstance(activeDatabaseId);
+
+export function getActiveFirestoreDatabaseId(): string {
+  return activeDatabaseId;
+}
+
+// Keep client Firestore DB ID synchronized when frontend and backend share the exact same Firebase project
+if (typeof window !== 'undefined') {
+  void api
+    .get<{ databaseId?: string; projectId?: string }>('/api/public/runtime-config')
+    .then((res) => {
+      const serverDbId = String(res.data?.databaseId || '').trim();
+      const serverProjectId = String(res.data?.projectId || '').trim();
+      if (
+        serverDbId &&
+        serverDbId !== activeDatabaseId &&
+        serverProjectId &&
+        serverProjectId === firebaseConfig.projectId
+      ) {
+        activeDatabaseId = serverDbId;
+        db = getFirestoreInstance(serverDbId);
+      }
+    })
+    .catch(() => undefined);
+}
 
 export enum OperationType {
   CREATE = 'create',
@@ -98,12 +138,60 @@ void testConnection();
 const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
-export async function signInWithGoogle() {
-  await setPersistence(auth, browserLocalPersistence);
+const GOOGLE_REDIRECT_PENDING_KEY = 'pp_google_redirect_pending';
 
-  // Android/iOS: use the native Google account picker instead of WebView
-  // redirect/popup, then exchange the returned Google tokens with the
-  // Firebase JavaScript SDK used by the app's Firestore/profile code.
+async function applyResilientPersistence(rememberMe = true) {
+  const preferred = rememberMe ? browserLocalPersistence : browserSessionPersistence;
+  try {
+    await setPersistence(auth, preferred);
+  } catch {
+    // Fallback for strict iOS Private Browsing / restricted web storage contexts
+    await setPersistence(auth, browserSessionPersistence).catch(() => undefined);
+  }
+}
+
+if (typeof window !== 'undefined' && !Capacitor.isNativePlatform()) {
+  void applyResilientPersistence(true);
+}
+
+export function hasPendingGoogleRedirect(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.sessionStorage.getItem(GOOGLE_REDIRECT_PENDING_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export async function consumeGoogleRedirectResult(): Promise<{
+  user: User | null;
+  error: unknown | null;
+}> {
+  if (typeof window === 'undefined' || Capacitor.isNativePlatform()) {
+    return { user: null, error: null };
+  }
+  try {
+    const result = await getRedirectResult(auth);
+    try {
+      window.sessionStorage.removeItem(GOOGLE_REDIRECT_PENDING_KEY);
+    } catch {
+      // Ignore storage access errors
+    }
+    return { user: result?.user ?? null, error: null };
+  } catch (error) {
+    try {
+      window.sessionStorage.removeItem(GOOGLE_REDIRECT_PENDING_KEY);
+    } catch {
+      // Ignore storage access errors
+    }
+    return { user: null, error };
+  }
+}
+
+export async function signInWithGoogle() {
+  await applyResilientPersistence(true);
+
+  // Android/iOS native Capacitor: keep existing native Google account picker untouched
   if (Capacitor.isNativePlatform()) {
     const nativeResult = await FirebaseAuthentication.signInWithGoogle({
       skipNativeAuth: true,
@@ -119,8 +207,33 @@ export async function signInWithGoogle() {
     return signInWithCredential(auth, credential);
   }
 
-  // Browser: retain the existing web popup flow.
-  return signInWithPopup(auth, googleProvider);
+  // Web, iOS Safari, and iOS Standalone PWA:
+  // Try popup first (works on desktop, Android Chrome, and modern iOS 16+ SFSafariViewController);
+  // automatically fall back to redirect when Safari / standalone iOS blocks popups.
+  try {
+    return await signInWithPopup(auth, googleProvider);
+  } catch (err: any) {
+    const code = String(err?.code || '');
+    const msg = String(err?.message || '').toLowerCase();
+    const shouldFallbackToRedirect =
+      code === 'auth/popup-blocked' ||
+      code === 'auth/operation-not-supported-in-this-environment' ||
+      code === 'auth/web-storage-unsupported' ||
+      msg.includes('popup blocked') ||
+      msg.includes('unable to establish a connection with the popup');
+
+    if (shouldFallbackToRedirect) {
+      try {
+        window.sessionStorage.setItem(GOOGLE_REDIRECT_PENDING_KEY, '1');
+      } catch {
+        // Ignore storage restrictions
+      }
+      await signInWithRedirect(auth, googleProvider);
+      return null;
+    }
+
+    throw err;
+  }
 }
 
 export async function completeEmailAuthSession(params: {
@@ -131,14 +244,27 @@ export async function completeEmailAuthSession(params: {
   rememberMe?: boolean;
   isNewSignup?: boolean;
 }) {
-  await setPersistence(auth, params.rememberMe === false ? browserSessionPersistence : browserLocalPersistence);
+  await applyResilientPersistence(params.rememberMe !== false);
 
   if (params.customToken) {
-    const cred = await signInWithCustomToken(auth, params.customToken);
-    if (params.displayName && !cred.user.displayName) {
-      await updateProfile(cred.user, { displayName: params.displayName }).catch(() => undefined);
+    try {
+      const cred = await signInWithCustomToken(auth, params.customToken);
+      if (params.displayName && !cred.user.displayName) {
+        await updateProfile(cred.user, { displayName: params.displayName }).catch(() => undefined);
+      }
+      return cred;
+    } catch (tokenErr: any) {
+      const code = String(tokenErr?.code || '');
+      const msg = String(tokenErr?.message || '').toLowerCase();
+      const isCrossProjectMismatch =
+        code === 'auth/custom-token-mismatch' ||
+        code === 'auth/invalid-custom-token' ||
+        msg.includes('custom-token-mismatch') ||
+        msg.includes('different firebase project');
+      if (!isCrossProjectMismatch) {
+        throw tokenErr;
+      }
     }
-    return cred;
   }
 
   // Fallback for local preview environments without Firebase Admin service account
@@ -290,18 +416,29 @@ export async function ensureUserProfile(user: User): Promise<Record<string, any>
   // so user-chosen photos NEVER disappear or revert across logouts, device changes, or updates.
   const [bootstrapResult, firestoreProfileSnap, firestoreMedia] = await Promise.all([
     (async () => {
-      try {
-        const token = await user.getIdToken();
-        const res = await api.post('/api/auth/bootstrap', { firebaseToken: token });
-        if (res.data?.profile) {
-          return {
-            ...res.data.profile,
-            levelProgress: res.data.levelProgress || null,
-            isSuperAdmin: Boolean(res.data.isSuperAdmin),
-          };
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        try {
+          const token = await user.getIdToken(attempt === 2);
+          const res = await api.post(
+            '/api/auth/bootstrap',
+            { firebaseToken: token },
+            { Authorization: `Bearer ${token}` }
+          );
+          if (res.data?.profile) {
+            return {
+              ...res.data.profile,
+              levelProgress: res.data.levelProgress || null,
+              isSuperAdmin: Boolean(res.data.isSuperAdmin),
+              __firestoreMode: String(res.data.firestoreMode || 'cloud_firestore'),
+            };
+          }
+        } catch (err) {
+          if (attempt === 2) {
+            console.warn('Bootstrap API fallback to direct Firestore profile read:', err);
+          } else {
+            await new Promise((r) => window.setTimeout(r, 400));
+          }
         }
-      } catch (err) {
-        console.warn('Bootstrap API fallback to direct Firestore profile read:', err);
       }
       return null;
     })(),
@@ -361,19 +498,28 @@ export async function ensureUserProfile(user: User): Promise<Record<string, any>
     }
   }
 
-  const merged: Record<string, any> = {
-    ...(directData || {}),
-    ...(bootstrapResult || {}),
-  };
+  const isFallbackBootstrap = bootstrapResult?.__firestoreMode === 'local_fallback';
+  const merged: Record<string, any> = isFallbackBootstrap && directData
+    ? {
+        ...(bootstrapResult || {}),
+        ...directData,
+        isSuperAdmin: Boolean(bootstrapResult?.isSuperAdmin || directData.isSuperAdmin),
+        levelProgress: bootstrapResult?.levelProgress || null,
+      }
+    : {
+        ...(directData || {}),
+        ...(bootstrapResult || {}),
+      };
+  delete merged.__firestoreMode;
 
   // Preserve custom profile text fields from real Firestore if bootstrap came from an empty local fallback
   if (directData) {
     if (!merged.bio && directData.bio) merged.bio = directData.bio;
     if (!merged.dateOfBirth && directData.dateOfBirth) merged.dateOfBirth = directData.dateOfBirth;
-    if (directData.displayName && (!bootstrapResult || bootstrapResult.isNewUser)) {
+    if (directData.displayName && (!bootstrapResult || bootstrapResult.isNewUser || isFallbackBootstrap)) {
       merged.displayName = directData.displayName;
     }
-    if (directData.username && (!bootstrapResult || bootstrapResult.isNewUser)) {
+    if (directData.username && (!bootstrapResult || bootstrapResult.isNewUser || isFallbackBootstrap)) {
       merged.username = directData.username;
     }
   }

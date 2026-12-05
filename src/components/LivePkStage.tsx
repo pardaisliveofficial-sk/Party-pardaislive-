@@ -1,5 +1,20 @@
 import { useEffect, useRef, useState, type RefObject } from 'react';
-import { Crown, Flame, Gift, Heart, MicOff, Plus, RotateCcw, Sparkles, Swords, Trophy, VideoOff, Zap } from 'lucide-react';
+import {
+  Crown,
+  Flame,
+  Gift,
+  Heart,
+  MicOff,
+  Plus,
+  RotateCcw,
+  Sparkles,
+  Swords,
+  Trophy,
+  VideoOff,
+  Volume2,
+  VolumeX,
+  Zap,
+} from 'lucide-react';
 import { resolveMediaUrl } from '../lib/apiClient';
 
 export type PkHostInfo = {
@@ -106,6 +121,8 @@ export type PkSessionData = {
   hostWinBoosterAwarded?: boolean;
   leftStreakAfter?: number;
   rightStreakAfter?: number;
+  leftMutedRight?: boolean;
+  rightMutedLeft?: boolean;
   pkConfig?: PkSessionConfig;
   serverNowMs?: number;
 };
@@ -132,17 +149,21 @@ type Props = {
   session: PkSessionData;
   isHost: boolean;
   currentUid: string;
+  primaryHostUid?: string;
   leftVideoRef: RefObject<HTMLDivElement | null>;
   rightVideoRef: RefObject<HTMLDivElement | null>;
   showPreMatchInviteCard?: boolean;
   pkBusy?: boolean;
+  opponentMuted?: boolean;
+  muteBusy?: boolean;
   mvps: PkMvpItem[];
   onSendPkRequest?: () => void;
   onCancelPreMatchCard?: () => void;
   onRespondPk?: (decision: 'accept' | 'decline' | 'cancel') => void;
   onReturnToCohost?: () => void;
   onFollowHost?: (uid: string) => void;
-  onSideDoubleTap?: (side: 'left' | 'right') => void;
+  onSideDoubleTap?: (canonicalSide: 'left' | 'right') => void;
+  onToggleMuteOpponent?: () => void;
 };
 
 function formatCompact(n: number): string {
@@ -186,10 +207,13 @@ export default function LivePkStage({
   session,
   isHost,
   currentUid,
+  primaryHostUid,
   leftVideoRef,
   rightVideoRef,
   showPreMatchInviteCard = false,
   pkBusy = false,
+  opponentMuted,
+  muteBusy = false,
   mvps,
   onSendPkRequest,
   onCancelPreMatchCard,
@@ -197,6 +221,7 @@ export default function LivePkStage({
   onReturnToCohost,
   onFollowHost,
   onSideDoubleTap,
+  onToggleMuteOpponent,
 }: Props) {
   const clockOffsetRef = useRef(0);
   const lastBeepSecRef = useRef(0);
@@ -294,10 +319,19 @@ export default function LivePkStage({
     session.rightBooster?.endsAtMs,
   ]);
 
-  const leftScore = Math.max(0, Math.floor(Number(session.leftScore || 0)));
-  const rightScore = Math.max(0, Math.floor(Number(session.rightScore || 0)));
-  const totalScore = leftScore + rightScore;
-  const leftPercent = totalScore > 0 ? Math.min(86, Math.max(14, Math.round((leftScore / totalScore) * 100))) : 50;
+  // Perspective normalization: the room's primary host is ALWAYS rendered on the LEFT,
+  // and the opponent host is ALWAYS rendered on the RIGHT.
+  const roomHostUid = String(primaryHostUid || (isHost ? currentUid : '') || '');
+  const swapPerspective = Boolean(roomHostUid && String(session.rightUid || '') === roomHostUid);
+  const canonicalLeftSide: 'left' | 'right' = swapPerspective ? 'right' : 'left';
+  const canonicalRightSide: 'left' | 'right' = swapPerspective ? 'left' : 'right';
+
+  const rawLeftScore = Math.max(0, Math.floor(Number(session.leftScore || 0)));
+  const rawRightScore = Math.max(0, Math.floor(Number(session.rightScore || 0)));
+  const vLeftScore = canonicalLeftSide === 'left' ? rawLeftScore : rawRightScore;
+  const vRightScore = canonicalRightSide === 'left' ? rawLeftScore : rawRightScore;
+  const totalScore = vLeftScore + vRightScore;
+  const vLeftPercent = totalScore > 0 ? Math.min(86, Math.max(14, Math.round((vLeftScore / totalScore) * 100))) : 50;
 
   const isPkActive = session.status === 'pk_active';
   const isPkPending = session.status === 'pk_pending';
@@ -310,7 +344,7 @@ export default function LivePkStage({
   const boostMult = Number(session.pkConfig?.boosterMultiplier ?? 3);
   const dtBasePts = Number(session.pkConfig?.doubleTapBasePoints ?? 3);
 
-  const leftEffectiveMult = isPkActive
+  const rawLeftMult = isPkActive
     ? Math.min(
         maxMult,
         Math.max(
@@ -320,7 +354,7 @@ export default function LivePkStage({
         )
       )
     : 1;
-  const rightEffectiveMult = isPkActive
+  const rawRightMult = isPkActive
     ? Math.min(
         maxMult,
         Math.max(
@@ -331,28 +365,58 @@ export default function LivePkStage({
       )
     : 1;
 
-  const leftName = session.leftHost?.displayName || 'Host A';
-  const rightName = session.rightHost?.displayName || 'Host B';
-  const partnerName = currentUid === session.leftUid ? rightName : leftName;
-  const myName = currentUid === session.leftUid ? leftName : rightName;
+  const vLeftEffectiveMult = canonicalLeftSide === 'left' ? rawLeftMult : rawRightMult;
+  const vRightEffectiveMult = canonicalRightSide === 'left' ? rawLeftMult : rawRightMult;
 
-  const leftStreak = Math.max(0, Number(session.leftHost?.winStreak ?? session.leftStreakAfter ?? 0));
-  const rightStreak = Math.max(0, Number(session.rightHost?.winStreak ?? session.rightStreakAfter ?? 0));
+  const vLeftUid = canonicalLeftSide === 'left' ? session.leftUid : session.rightUid;
+  const vRightUid = canonicalRightSide === 'left' ? session.leftUid : session.rightUid;
+  const vLeftHost = canonicalLeftSide === 'left' ? session.leftHost : session.rightHost;
+  const vRightHost = canonicalRightSide === 'left' ? session.leftHost : session.rightHost;
+  const vLeftBooster = canonicalLeftSide === 'left' ? session.leftBooster : session.rightBooster;
+  const vRightBooster = canonicalRightSide === 'left' ? session.leftBooster : session.rightBooster;
+  const vLeftBoosterRemainingSec = canonicalLeftSide === 'left' ? tickState.leftBoosterRemainingSec : tickState.rightBoosterRemainingSec;
+  const vRightBoosterRemainingSec = canonicalRightSide === 'left' ? tickState.leftBoosterRemainingSec : tickState.rightBoosterRemainingSec;
 
-  const leftHearts = Math.max(0, Number(session.leftFloatingHearts || 0));
-  const rightHearts = Math.max(0, Number(session.rightFloatingHearts || 0));
+  const vLeftName = vLeftHost?.displayName || 'Host A';
+  const vRightName = vRightHost?.displayName || 'Host B';
+  const rawLeftName = session.leftHost?.displayName || 'Host A';
+  const rawRightName = session.rightHost?.displayName || 'Host B';
+  const partnerName = currentUid === session.leftUid ? rawRightName : rawLeftName;
+  const myName = currentUid === session.leftUid ? rawLeftName : rawRightName;
 
-  const leftGifters = Array.isArray(session.leftTopGifters) ? session.leftTopGifters.slice(0, 3) : [];
-  const rightGifters = Array.isArray(session.rightTopGifters) ? session.rightTopGifters.slice(0, 3) : [];
+  const rawLeftStreak = Math.max(0, Number(session.leftHost?.winStreak ?? session.leftStreakAfter ?? 0));
+  const rawRightStreak = Math.max(0, Number(session.rightHost?.winStreak ?? session.rightStreakAfter ?? 0));
+  const vLeftStreak = canonicalLeftSide === 'left' ? rawLeftStreak : rawRightStreak;
+  const vRightStreak = canonicalRightSide === 'left' ? rawLeftStreak : rawRightStreak;
+
+  const rawLeftHearts = Math.max(0, Number(session.leftFloatingHearts || 0));
+  const rawRightHearts = Math.max(0, Number(session.rightFloatingHearts || 0));
+  const vLeftHearts = canonicalLeftSide === 'left' ? rawLeftHearts : rawRightHearts;
+  const vRightHearts = canonicalRightSide === 'left' ? rawLeftHearts : rawRightHearts;
+
+  const rawLeftGifters = Array.isArray(session.leftTopGifters) ? session.leftTopGifters.slice(0, 3) : [];
+  const rawRightGifters = Array.isArray(session.rightTopGifters) ? session.rightTopGifters.slice(0, 3) : [];
+  const vLeftGifters = canonicalLeftSide === 'left' ? rawLeftGifters : rawRightGifters;
+  const vRightGifters = canonicalRightSide === 'left' ? rawLeftGifters : rawRightGifters;
 
   const latestGift =
     session.latestGift && Date.now() - Number(session.latestGift.createdAtMs || 0) < 12000
       ? session.latestGift
       : null;
+  const latestGiftVisualSide: 'left' | 'right' | null = latestGift
+    ? (latestGift.targetSide === canonicalLeftSide ? 'left' : 'right')
+    : null;
 
   const gloveAssetUrl = session.pkConfig?.gloveAssetUrl || '';
 
-  const triggerSideDoubleTap = (side: 'left' | 'right', e: React.MouseEvent<HTMLDivElement>) => {
+  const isOpponentMuted =
+    typeof opponentMuted === 'boolean'
+      ? opponentMuted
+      : canonicalLeftSide === 'left'
+        ? Boolean(session.leftMutedRight)
+        : Boolean(session.rightMutedLeft);
+
+  const triggerSideDoubleTap = (visualSide: 'left' | 'right', e: React.MouseEvent<HTMLDivElement>) => {
     if (!isPkActive || tickState.remainingSec <= 0 || !onSideDoubleTap) return;
     if ((e.target as HTMLElement).closest('button,a,input')) return;
     e.stopPropagation();
@@ -360,36 +424,44 @@ export default function LivePkStage({
     const rect = e.currentTarget.getBoundingClientRect();
     const xPct = Math.min(84, Math.max(16, ((e.clientX - rect.left) / Math.max(1, rect.width)) * 100));
     const yPct = Math.min(78, Math.max(20, ((e.clientY - rect.top) / Math.max(1, rect.height)) * 100));
-    const mult = side === 'left' ? leftEffectiveMult : rightEffectiveMult;
+    const mult = visualSide === 'left' ? vLeftEffectiveMult : vRightEffectiveMult;
     const pts = dtBasePts * mult;
 
     const burstId = Date.now() + Math.random();
-    setTapBursts((prev) => [...prev.slice(-14), { id: burstId, side, points: pts, mult, xPct, yPct }]);
-    onSideDoubleTap(side);
+    setTapBursts((prev) => [...prev.slice(-14), { id: burstId, side: visualSide, points: pts, mult, xPct, yPct }]);
+    onSideDoubleTap(visualSide === 'left' ? canonicalLeftSide : canonicalRightSide);
   };
 
-  const handleSidePointerTap = (side: 'left' | 'right', e: React.MouseEvent<HTMLDivElement>) => {
+  const handleSidePointerTap = (visualSide: 'left' | 'right', e: React.MouseEvent<HTMLDivElement>) => {
     if (!isPkActive || tickState.remainingSec <= 0 || !onSideDoubleTap) return;
     if ((e.target as HTMLElement).closest('button,a,input')) return;
     const now = Date.now();
-    const prev = lastTapRef.current[side];
+    const prev = lastTapRef.current[visualSide];
     if (now - prev > 40 && now - prev < 340) {
-      lastTapRef.current[side] = 0;
-      triggerSideDoubleTap(side, e);
+      lastTapRef.current[visualSide] = 0;
+      triggerSideDoubleTap(visualSide, e);
     } else {
-      lastTapRef.current[side] = now;
+      lastTapRef.current[visualSide] = now;
     }
   };
 
-  // Match result perspective
-  const mySide: 'left' | 'right' | null =
+  // Match result perspective mapped cleanly into visual left/right
+  const rawWinnerSide = session.winnerSide || null;
+  const vWinnerSide: 'left' | 'right' | 'draw' | null =
+    !rawWinnerSide
+      ? null
+      : rawWinnerSide === 'draw'
+        ? 'draw'
+        : rawWinnerSide === canonicalLeftSide
+          ? 'left'
+          : 'right';
+  const myCanonicalSide: 'left' | 'right' | null =
     currentUid === session.leftUid ? 'left' : currentUid === session.rightUid ? 'right' : null;
-  const winnerSide = session.winnerSide || null;
-  const iWon = Boolean(isPkEnded && mySide && winnerSide === mySide);
-  const iLost = Boolean(isPkEnded && mySide && winnerSide && winnerSide !== 'draw' && winnerSide !== mySide);
-  const isDraw = Boolean(isPkEnded && winnerSide === 'draw');
-  const winnerName = winnerSide === 'left' ? leftName : winnerSide === 'right' ? rightName : '';
-  const winnerStreak = winnerSide === 'left' ? leftStreak : winnerSide === 'right' ? rightStreak : 0;
+  const iWon = Boolean(isPkEnded && myCanonicalSide && rawWinnerSide === myCanonicalSide);
+  const iLost = Boolean(isPkEnded && myCanonicalSide && rawWinnerSide && rawWinnerSide !== 'draw' && rawWinnerSide !== myCanonicalSide);
+  const isDraw = Boolean(isPkEnded && rawWinnerSide === 'draw');
+  const winnerName = vWinnerSide === 'left' ? vLeftName : vWinnerSide === 'right' ? vRightName : '';
+  const winnerStreak = vWinnerSide === 'left' ? vLeftStreak : vWinnerSide === 'right' ? vRightStreak : 0;
 
   // Arrange MVP podium: #2 left, #1 center, #3 right
   const podiumOrder: (PkMvpItem | null)[] = [mvps[1] || null, mvps[0] || null, mvps[2] || null];
@@ -400,20 +472,20 @@ export default function LivePkStage({
       {(isPkActive || isPkEnded) && (
         <div className="pp-pk-score-wrap">
           <div className="pp-pk-score-bar">
-            <div className="pp-pk-bar-left" style={{ width: `${leftPercent}%` }}>
-              <span>{leftScore.toLocaleString()}</span>
-              {isPkActive && leftEffectiveMult > 1 && (
-                <em className="pp-pk-bar-mult">{leftEffectiveMult}X</em>
+            <div className="pp-pk-bar-left" style={{ width: `${vLeftPercent}%` }}>
+              <span>{vLeftScore.toLocaleString()}</span>
+              {isPkActive && vLeftEffectiveMult > 1 && (
+                <em className="pp-pk-bar-mult">{vLeftEffectiveMult}X</em>
               )}
             </div>
-            <div className="pp-pk-bar-spark" style={{ left: `${leftPercent}%` }}>
+            <div className="pp-pk-bar-spark" style={{ left: `${vLeftPercent}%` }}>
               <Zap size={12} fill="currentColor" />
             </div>
-            <div className="pp-pk-bar-right" style={{ width: `${100 - leftPercent}%` }}>
-              {isPkActive && rightEffectiveMult > 1 && (
-                <em className="pp-pk-bar-mult">{rightEffectiveMult}X</em>
+            <div className="pp-pk-bar-right" style={{ width: `${100 - vLeftPercent}%` }}>
+              {isPkActive && vRightEffectiveMult > 1 && (
+                <em className="pp-pk-bar-mult">{vRightEffectiveMult}X</em>
               )}
-              <span>{rightScore.toLocaleString()}</span>
+              <span>{vRightScore.toLocaleString()}</span>
             </div>
           </div>
           <div className={`pp-pk-timer-pill ${tickState.auto3xActive ? 'is-3x-hot' : ''} ${isPkActive && tickState.remainingSec <= 5 ? 'is-final-5' : ''}`}>
@@ -433,37 +505,37 @@ export default function LivePkStage({
         </div>
       )}
 
-      {/* 50/50 Split-Screen Dual Video Grid */}
+      {/* Edge-to-Edge 50/50 Split-Screen Dual Video Grid (Top & Bottom Borders, No Rounded Box) */}
       <div className="pp-pk-split-grid">
-        {/* LEFT HOST SIDE */}
+        {/* LEFT HOST SIDE (Always Self / Room's Primary Host) */}
         <div
-          className={`pp-pk-half is-left ${leftEffectiveMult > 1 ? 'is-boosted-3x' : ''} ${isPkEnded && winnerSide === 'left' ? 'is-winner' : ''} ${isPkEnded && winnerSide === 'right' ? 'is-loser' : ''}`}
+          className={`pp-pk-half is-left ${vLeftEffectiveMult > 1 ? 'is-boosted-3x' : ''} ${isPkEnded && vWinnerSide === 'left' ? 'is-winner' : ''} ${isPkEnded && vWinnerSide === 'right' ? 'is-loser' : ''}`}
           onClick={(e) => handleSidePointerTap('left', e)}
         >
           <div className="pp-pk-video-slot" ref={leftVideoRef} />
-          {session.leftHost?.cameraOn === false && (
+          {vLeftHost?.cameraOn === false && (
             <div className="pp-pk-cam-off pp-pk-cam-off-full">
               <img
-                src={resolveMediaUrl(session.leftHost?.photoURL || '') || '/resources/pardais-party-app-icon.png'}
-                alt={leftName}
+                src={resolveMediaUrl(vLeftHost?.photoURL || '') || '/resources/pardais-party-app-icon.png'}
+                alt={vLeftName}
                 referrerPolicy="no-referrer"
               />
             </div>
           )}
-          {(session.leftHost?.cameraOn === false || session.leftHost?.micOn === false) && (
+          {(vLeftHost?.cameraOn === false || vLeftHost?.micOn === false) && (
             <div className="pp-pk-media-badges is-left">
-              {session.leftHost?.cameraOn === false && (
+              {vLeftHost?.cameraOn === false && (
                 <span className="pp-media-status-pill"><VideoOff size={11} /> Cam Off</span>
               )}
-              {session.leftHost?.micOn === false && (
+              {vLeftHost?.micOn === false && (
                 <span className="pp-media-status-pill is-mic"><MicOff size={11} /> Mic Off</span>
               )}
             </div>
           )}
 
           {/* Left Circular Glowing Lightning Glove Booster Indicator */}
-          {isPkActive && tickState.leftBoosterRemainingSec > 0 && (
-            <div className="pp-pk-glove-orb is-left" title={`3X Booster by ${session.leftBooster?.activatedByName || leftName}`}>
+          {isPkActive && vLeftBoosterRemainingSec > 0 && (
+            <div className="pp-pk-glove-orb is-left" title={`3X Booster by ${vLeftBooster?.activatedByName || vLeftName}`}>
               <div className="pp-pk-glove-ring">
                 {gloveAssetUrl ? (
                   <img src={gloveAssetUrl} alt="3X Glove" className="pp-pk-glove-img" />
@@ -473,7 +545,7 @@ export default function LivePkStage({
               </div>
               <div className="pp-pk-glove-meta">
                 <strong>3X GLOVE</strong>
-                <span>{tickState.leftBoosterRemainingSec}s</span>
+                <span>{vLeftBoosterRemainingSec}s</span>
               </div>
             </div>
           )}
@@ -494,70 +566,91 @@ export default function LivePkStage({
 
           <div className="pp-pk-host-tag is-left">
             <div className="pp-pk-host-name">
-              <b>{leftName}</b>
+              <b>{vLeftName}</b>
               <Crown size={12} className="pp-pk-crown-gold" />
             </div>
             <div className="pp-pk-host-badges">
-              <span className="pp-pk-lv-badge">LV.{Number(session.leftHost?.level ?? 0)}</span>
-              {leftStreak > 0 && (
+              <span className="pp-pk-lv-badge">LV.{Number(vLeftHost?.level ?? 0)}</span>
+              {vLeftStreak > 0 && (
                 <span className="pp-pk-streak-pill" title="Winning Streak">
-                  <Flame size={10} fill="currentColor" /> {leftStreak}
+                  <Flame size={10} fill="currentColor" /> {vLeftStreak}
                 </span>
               )}
               {isPkActive && (
-                <span className={`pp-pk-mult-pill ${leftEffectiveMult > 1 ? 'is-3x' : ''}`}>
-                  {leftEffectiveMult}X
+                <span className={`pp-pk-mult-pill ${vLeftEffectiveMult > 1 ? 'is-3x' : ''}`}>
+                  {vLeftEffectiveMult}X
                 </span>
               )}
-              {isPkActive && leftHearts > 0 && (
+              {isPkActive && vLeftHearts > 0 && (
                 <span className="pp-pk-hearts-pill" title="Floating Hearts (visual)">
-                  ♥ {formatCompact(leftHearts)}
+                  ♥ {formatCompact(vLeftHearts)}
                 </span>
               )}
             </div>
           </div>
 
           {isPkActive && !isHost && (
-            <div className="pp-pk-tap-hint is-left">2× Tap +{dtBasePts * leftEffectiveMult}</div>
+            <div className="pp-pk-tap-hint is-left">2× Tap +{dtBasePts * vLeftEffectiveMult}</div>
           )}
 
-          {isPkEnded && winnerSide === 'left' && (
+          {isPkEnded && vWinnerSide === 'left' && (
             <div className="pp-pk-win-stamp"><Trophy size={13} /> WINNER 👑</div>
           )}
-          {isPkEnded && winnerSide === 'right' && (
+          {isPkEnded && vWinnerSide === 'right' && (
             <div className="pp-pk-lose-stamp">😢 DEFEATED</div>
           )}
         </div>
 
-        {/* RIGHT HOST SIDE */}
+        {/* RIGHT HOST SIDE (Always Opponent Host) */}
         <div
-          className={`pp-pk-half is-right ${rightEffectiveMult > 1 ? 'is-boosted-3x' : ''} ${isPkEnded && winnerSide === 'right' ? 'is-winner' : ''} ${isPkEnded && winnerSide === 'left' ? 'is-loser' : ''}`}
+          className={`pp-pk-half is-right ${vRightEffectiveMult > 1 ? 'is-boosted-3x' : ''} ${isPkEnded && vWinnerSide === 'right' ? 'is-winner' : ''} ${isPkEnded && vWinnerSide === 'left' ? 'is-loser' : ''}`}
           onClick={(e) => handleSidePointerTap('right', e)}
         >
           <div className="pp-pk-video-slot" ref={rightVideoRef} />
-          {session.rightHost?.cameraOn === false && (
+          {vRightHost?.cameraOn === false && (
             <div className="pp-pk-cam-off pp-pk-cam-off-full">
               <img
-                src={resolveMediaUrl(session.rightHost?.photoURL || '') || '/resources/pardais-party-app-icon.png'}
-                alt={rightName}
+                src={resolveMediaUrl(vRightHost?.photoURL || '') || '/resources/pardais-party-app-icon.png'}
+                alt={vRightName}
                 referrerPolicy="no-referrer"
               />
             </div>
           )}
-          {(session.rightHost?.cameraOn === false || session.rightHost?.micOn === false) && (
-            <div className="pp-pk-media-badges is-right">
-              {session.rightHost?.cameraOn === false && (
+          {(vRightHost?.cameraOn === false || vRightHost?.micOn === false || (!isHost && isOpponentMuted)) && (
+            <div className={`pp-pk-media-badges is-right ${isHost && onToggleMuteOpponent ? 'has-mute-btn' : ''}`}>
+              {vRightHost?.cameraOn === false && (
                 <span className="pp-media-status-pill"><VideoOff size={11} /> Cam Off</span>
               )}
-              {session.rightHost?.micOn === false && (
-                <span className="pp-media-status-pill is-mic"><MicOff size={11} /> Mic Off</span>
+              {(vRightHost?.micOn === false || isOpponentMuted) && (
+                <span className="pp-media-status-pill is-mic">
+                  {isOpponentMuted ? <VolumeX size={11} /> : <MicOff size={11} />}
+                  {isOpponentMuted ? 'Muted' : 'Mic Off'}
+                </span>
               )}
             </div>
           )}
 
+          {/* Host-Only Independent Mute / Unmute Opponent Button */}
+          {isHost && onToggleMuteOpponent && (
+            <button
+              type="button"
+              className={`pp-pk-mute-opp-btn ${isOpponentMuted ? 'is-muted' : ''}`}
+              disabled={muteBusy}
+              onClick={(e) => {
+                e.stopPropagation();
+                onToggleMuteOpponent();
+              }}
+              aria-label={isOpponentMuted ? `Unmute ${vRightName}` : `Mute ${vRightName}`}
+              title={isOpponentMuted ? `Unmute ${vRightName} for you & your viewers` : `Mute ${vRightName} for you & your viewers`}
+            >
+              {isOpponentMuted ? <VolumeX size={14} /> : <Volume2 size={14} />}
+              <span>{isOpponentMuted ? 'Muted' : 'Audio'}</span>
+            </button>
+          )}
+
           {/* Right Circular Glowing Lightning Glove Booster Indicator */}
-          {isPkActive && tickState.rightBoosterRemainingSec > 0 && (
-            <div className="pp-pk-glove-orb is-right" title={`3X Booster by ${session.rightBooster?.activatedByName || rightName}`}>
+          {isPkActive && vRightBoosterRemainingSec > 0 && (
+            <div className="pp-pk-glove-orb is-right" title={`3X Booster by ${vRightBooster?.activatedByName || vRightName}`}>
               <div className="pp-pk-glove-ring">
                 {gloveAssetUrl ? (
                   <img src={gloveAssetUrl} alt="3X Glove" className="pp-pk-glove-img" />
@@ -567,7 +660,7 @@ export default function LivePkStage({
               </div>
               <div className="pp-pk-glove-meta">
                 <strong>3X GLOVE</strong>
-                <span>{tickState.rightBoosterRemainingSec}s</span>
+                <span>{vRightBoosterRemainingSec}s</span>
               </div>
             </div>
           )}
@@ -588,13 +681,13 @@ export default function LivePkStage({
 
           <div className="pp-pk-host-tag is-right">
             <div className="pp-pk-host-name">
-              <b>{rightName}</b>
+              <b>{vRightName}</b>
               {!isHost && onFollowHost ? (
                 <button
                   type="button"
                   className="pp-pk-mini-follow"
-                  onClick={() => onFollowHost(session.rightUid)}
-                  aria-label={`Follow ${rightName}`}
+                  onClick={() => onFollowHost(vRightUid)}
+                  aria-label={`Follow ${vRightName}`}
                 >
                   <Plus size={11} />
                 </button>
@@ -603,33 +696,33 @@ export default function LivePkStage({
               )}
             </div>
             <div className="pp-pk-host-badges is-right">
-              {isPkActive && rightHearts > 0 && (
+              {isPkActive && vRightHearts > 0 && (
                 <span className="pp-pk-hearts-pill" title="Floating Hearts (visual)">
-                  ♥ {formatCompact(rightHearts)}
+                  ♥ {formatCompact(vRightHearts)}
                 </span>
               )}
               {isPkActive && (
-                <span className={`pp-pk-mult-pill ${rightEffectiveMult > 1 ? 'is-3x' : ''}`}>
-                  {rightEffectiveMult}X
+                <span className={`pp-pk-mult-pill ${vRightEffectiveMult > 1 ? 'is-3x' : ''}`}>
+                  {vRightEffectiveMult}X
                 </span>
               )}
-              {rightStreak > 0 && (
+              {vRightStreak > 0 && (
                 <span className="pp-pk-streak-pill" title="Winning Streak">
-                  <Flame size={10} fill="currentColor" /> {rightStreak}
+                  <Flame size={10} fill="currentColor" /> {vRightStreak}
                 </span>
               )}
-              <span className="pp-pk-lv-badge">LV.{Number(session.rightHost?.level ?? 0)}</span>
+              <span className="pp-pk-lv-badge">LV.{Number(vRightHost?.level ?? 0)}</span>
             </div>
           </div>
 
           {isPkActive && !isHost && (
-            <div className="pp-pk-tap-hint is-right">2× Tap +{dtBasePts * rightEffectiveMult}</div>
+            <div className="pp-pk-tap-hint is-right">2× Tap +{dtBasePts * vRightEffectiveMult}</div>
           )}
 
-          {isPkEnded && winnerSide === 'right' && (
+          {isPkEnded && vWinnerSide === 'right' && (
             <div className="pp-pk-win-stamp"><Trophy size={13} /> WINNER 👑</div>
           )}
-          {isPkEnded && winnerSide === 'left' && (
+          {isPkEnded && vWinnerSide === 'left' && (
             <div className="pp-pk-lose-stamp">😢 DEFEATED</div>
           )}
         </div>
@@ -659,10 +752,10 @@ export default function LivePkStage({
       {(isPkActive || isPkEnded) && (
         <div className="pp-pk-top-gifters-row">
           <div className="pp-pk-gifters-side is-left">
-            {leftGifters.length === 0 ? (
+            {vLeftGifters.length === 0 ? (
               <span className="pp-pk-gifters-empty">Top gifters</span>
             ) : (
-              leftGifters.map((g, idx) => (
+              vLeftGifters.map((g, idx) => (
                 <span key={g.uid} className={`pp-pk-gifter-avatar rank-${idx + 1}`} title={`${g.name} · ${g.coins.toLocaleString()} Coins`}>
                   <img src={g.photoURL || '/resources/pardais-party-app-icon.png'} alt={g.name} referrerPolicy="no-referrer" />
                 </span>
@@ -670,10 +763,10 @@ export default function LivePkStage({
             )}
           </div>
           <div className="pp-pk-gifters-side is-right">
-            {rightGifters.length === 0 ? (
+            {vRightGifters.length === 0 ? (
               <span className="pp-pk-gifters-empty">Top gifters</span>
             ) : (
-              rightGifters.map((g, idx) => (
+              vRightGifters.map((g, idx) => (
                 <span key={g.uid} className={`pp-pk-gifter-avatar rank-${idx + 1}`} title={`${g.name} · ${g.coins.toLocaleString()} Coins`}>
                   <img src={g.photoURL || '/resources/pardais-party-app-icon.png'} alt={g.name} referrerPolicy="no-referrer" />
                 </span>
@@ -684,8 +777,8 @@ export default function LivePkStage({
       )}
 
       {/* Floating Live Gift Banner (includes 3X Score indicator when multiplied) */}
-      {latestGift && !showPreMatchOverlay && (
-        <div className={`pp-pk-gift-banner is-${latestGift.targetSide}`}>
+      {latestGift && latestGiftVisualSide && !showPreMatchOverlay && (
+        <div className={`pp-pk-gift-banner is-${latestGiftVisualSide}`}>
           <img
             src={latestGift.senderPhoto || '/resources/pardais-party-app-icon.png'}
             alt={latestGift.senderName}
@@ -727,7 +820,7 @@ export default function LivePkStage({
             ) : isHost && isPkPending && iAmRequester ? (
               <>
                 <h3>1 vs 1 PK</h3>
-                <p>{leftName} <b>VS</b> {rightName}</p>
+                <p>{vLeftName} <b>VS</b> {vRightName}</p>
                 <div className="pp-pk-waiting-row">
                   <span className="pp-pk-spinner" />
                   <span>Waiting for {partnerName} to accept…</span>
@@ -755,7 +848,7 @@ export default function LivePkStage({
               <>
                 <h3>1 vs 1 PK</h3>
                 <small className="pp-pk-sub-meta">PK Challenge</small>
-                <p className="pp-pk-vs-names">{leftName} <b>VS</b> {rightName}</p>
+                <p className="pp-pk-vs-names">{vLeftName} <b>VS</b> {vRightName}</p>
                 <div className="pp-pk-waiting-row">
                   <span className="pp-pk-spinner" />
                   <span>Waiting for opponent…</span>
@@ -827,16 +920,16 @@ export default function LivePkStage({
                   : `${winnerName} WON THE PK!`}
           </h3>
 
-          {/* Explicit Side-by-Side Score Comparison */}
+          {/* Explicit Side-by-Side Score Comparison (Visual Left vs Visual Right) */}
           <div className="pp-pk-result-scoreboard">
-            <div className={`pp-pk-rs-col ${winnerSide === 'left' ? 'is-winner' : ''}`}>
-              <small>{leftName}</small>
-              <strong>{leftScore.toLocaleString()}</strong>
+            <div className={`pp-pk-rs-col ${vWinnerSide === 'left' ? 'is-winner' : ''}`}>
+              <small>{vLeftName}</small>
+              <strong>{vLeftScore.toLocaleString()}</strong>
             </div>
             <span className="pp-pk-rs-vs">VS</span>
-            <div className={`pp-pk-rs-col ${winnerSide === 'right' ? 'is-winner' : ''}`}>
-              <small>{rightName}</small>
-              <strong>{rightScore.toLocaleString()}</strong>
+            <div className={`pp-pk-rs-col ${vWinnerSide === 'right' ? 'is-winner' : ''}`}>
+              <small>{vRightName}</small>
+              <strong>{vRightScore.toLocaleString()}</strong>
             </div>
           </div>
 
@@ -885,13 +978,13 @@ export default function LivePkStage({
             <Trophy size={16} />
             <div>
               <b>
-                {winnerSide === 'left'
-                  ? `${leftName} Won the 1 vs 1 PK!`
-                  : winnerSide === 'right'
-                    ? `${rightName} Won the 1 vs 1 PK!`
+                {vWinnerSide === 'left'
+                  ? `${vLeftName} Won the 1 vs 1 PK!`
+                  : vWinnerSide === 'right'
+                    ? `${vRightName} Won the 1 vs 1 PK!`
                     : '1 vs 1 PK Match Draw!'}
               </b>
-              <small>{leftScore.toLocaleString()} VS {rightScore.toLocaleString()} PK Points</small>
+              <small>{vLeftScore.toLocaleString()} VS {vRightScore.toLocaleString()} PK Points</small>
             </div>
           </div>
           <button type="button" className="pp-pk-btn-cancel compact" onClick={() => setHideResultOverlay(false)}>

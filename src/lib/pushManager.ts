@@ -189,32 +189,146 @@ export async function unsubscribeFromDevicePush(): Promise<void> {
   }
 }
 
-export function showNativeBrowserNotification(title: string, body: string, tag?: string) {
+export async function syncDevicePushSubscriptionSilently(): Promise<boolean> {
+  if (typeof window === 'undefined' || !('Notification' in window)) return false;
+  if (Notification.permission !== 'granted') return false;
+  if (!('serviceWorker' in navigator) || !('PushManager' in window)) return false;
+
+  const firebaseToken = await auth.currentUser?.getIdToken().catch(() => '');
+  if (!firebaseToken) return false;
+
+  try {
+    const vapidRes = await api.get('/api/push/vapid-public-key');
+    const publicKey = String(vapidRes.data?.publicKey || '').trim();
+    if (!publicKey) return false;
+
+    const registration = await Promise.race([
+      navigator.serviceWorker.ready,
+      new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 5000)),
+    ]);
+    if (!registration || !registration.pushManager) return false;
+
+    let subscription = await registration.pushManager.getSubscription();
+    if (!subscription) {
+      subscription = await registration.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: urlBase64ToUint8Array(publicKey),
+      });
+    }
+    const subJson = subscription.toJSON();
+    await api.post('/api/notifications/push/subscribe', {
+      firebaseToken,
+      subscription: subJson,
+      userAgent: navigator.userAgent,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function syncAppBadgeCount(unreadCount: number) {
+  if (typeof navigator === 'undefined') return;
+  try {
+    const nav = navigator as Navigator & {
+      setAppBadge?: (count?: number) => Promise<void>;
+      clearAppBadge?: () => Promise<void>;
+    };
+    const count = Math.max(0, Math.floor(Number(unreadCount || 0)));
+    if (count > 0 && typeof nav.setAppBadge === 'function') {
+      void nav.setAppBadge(count).catch(() => undefined);
+    } else if (count === 0 && typeof nav.clearAppBadge === 'function') {
+      void nav.clearAppBadge().catch(() => undefined);
+    }
+  } catch {
+    // Badge API not supported on this browser
+  }
+}
+
+export interface NativeNotificationMeta {
+  tag?: string;
+  actionType?: string;
+  actionTarget?: string;
+  actorUid?: string;
+  actorName?: string;
+  actorPhoto?: string;
+  notificationId?: string;
+  allowWhileVisible?: boolean;
+}
+
+export function showNativeBrowserNotification(
+  title: string,
+  body: string,
+  tagOrMeta?: string | NativeNotificationMeta,
+) {
   if (typeof window === 'undefined' || !('Notification' in window)) return;
   if (Notification.permission !== 'granted') return;
-  // Only fire direct OS notification if the tab is in the background or hidden (avoids double noise if SW didn't handle it)
-  if (!document.hidden) return;
+
+  const meta: NativeNotificationMeta =
+    typeof tagOrMeta === 'string' ? { tag: tagOrMeta } : tagOrMeta || {};
+
+  // Show real OS notification tray banner whenever app is hidden OR explicitly requested (e.g. Android outside banner)
+  if (!document.hidden && !meta.allowWhileVisible) return;
+
+  const actionType = String(meta.actionType || 'notifications').toLowerCase();
+  const primaryActionTitle =
+    actionType === 'live'
+      ? 'Join Live'
+      : actionType === 'party'
+        ? 'Join Party'
+        : actionType === 'chat'
+          ? 'Open Chat'
+          : 'Open';
+
+  const notifData = {
+    url: '/',
+    actionType: meta.actionType || 'notifications',
+    actionTarget: meta.actionTarget || '',
+    actorUid: meta.actorUid || '',
+    actorName: meta.actorName || '',
+    actorPhoto: meta.actorPhoto || '',
+    notificationId: meta.notificationId || '',
+  };
+
+  // Prefer ServiceWorkerRegistration.showNotification (required on Android Chrome & PWA!)
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.ready
+      .then((reg) =>
+        reg.showNotification(title, {
+          body,
+          icon: '/pwa-192x192.png',
+          badge: '/pwa-192x192.png',
+          tag: meta.tag || 'pardais-realtime',
+          renotify: true,
+          vibrate: [120, 60, 120],
+          actions: [{ action: 'open', title: primaryActionTitle }],
+          data: notifData,
+        } as NotificationOptions),
+      )
+      .catch(() => {
+        try {
+          new Notification(title, {
+            body,
+            icon: '/pwa-192x192.png',
+            badge: '/pwa-192x192.png',
+            tag: meta.tag || 'pardais-realtime',
+          });
+        } catch {
+          // ignore
+        }
+      });
+    return;
+  }
+
   try {
     new Notification(title, {
       body,
       icon: '/pwa-192x192.png',
       badge: '/pwa-192x192.png',
-      tag: tag || 'pardais-realtime',
+      tag: meta.tag || 'pardais-realtime',
     });
   } catch {
-    // Some mobile browsers require ServiceWorkerRegistration.showNotification
-    if ('serviceWorker' in navigator) {
-      navigator.serviceWorker.ready
-        .then((reg) =>
-          reg.showNotification(title, {
-            body,
-            icon: '/pwa-192x192.png',
-            badge: '/pwa-192x192.png',
-            tag: tag || 'pardais-realtime',
-          }),
-        )
-        .catch(() => undefined);
-    }
+    // ignore
   }
 }
 

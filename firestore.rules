@@ -23,8 +23,9 @@ service cloud.firestore {
       return request.auth != null;
     }
 
-    function isVerifiedUser() {
-      return isSignedIn() && request.auth.token.email_verified == true;
+    function isAuthenticatedAccount() {
+      return isSignedIn()
+        && (!('firebase' in request.auth.token) || request.auth.token.firebase.sign_in_provider != 'anonymous');
     }
 
     function isOwner(userId) {
@@ -170,7 +171,7 @@ service cloud.firestore {
       allow get: if isOwner(userId) && isValidId(userId);
       allow list: if false;
 
-      allow create: if isVerifiedUser()
+      allow create: if isAuthenticatedAccount()
         && isOwner(userId)
         && isValidId(userId)
         && isValidUserProfileCreate(incoming())
@@ -178,7 +179,7 @@ service cloud.firestore {
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
 
-      allow update: if isVerifiedUser()
+      allow update: if isAuthenticatedAccount()
         && isOwner(userId)
         && isValidId(userId)
         && isValidUserProfileUpdate(incoming())
@@ -217,15 +218,15 @@ service cloud.firestore {
     match /ppUserMedia/{mediaId} {
       // Non-PII profile avatar & cover banner image store:
       // Any signed-in member may fetch a specific avatar/cover by ID; collection listing is denied.
-      // Only the verified owner can create or replace their own {uid}_avatar or {uid}_cover document.
+      // Only the authenticated account owner can create or replace their own {uid}_avatar or {uid}_cover document.
       allow get: if isSignedIn() && isValidId(mediaId);
       allow list: if false;
 
-      allow create: if isVerifiedUser()
+      allow create: if isAuthenticatedAccount()
         && isValidId(mediaId)
         && isValidUserMedia(incoming(), mediaId);
 
-      allow update: if isVerifiedUser()
+      allow update: if isAuthenticatedAccount()
         && isValidId(mediaId)
         && isValidUserMedia(incoming(), mediaId)
         && incoming().uid == existing().uid

@@ -8,6 +8,10 @@ self.addEventListener('push', function (event) {
     tag: 'pardais-party-alert',
     actionType: 'notifications',
     actionTarget: '',
+    actorUid: '',
+    actorName: '',
+    actorPhoto: '',
+    unreadCount: 1,
   };
 
   if (event.data) {
@@ -25,34 +29,69 @@ self.addEventListener('push', function (event) {
     }
   }
 
+  const actionType = String(payload.actionType || 'notifications').toLowerCase();
+  const primaryActionTitle =
+    actionType === 'live'
+      ? 'Join Live'
+      : actionType === 'party'
+        ? 'Join Party'
+        : actionType === 'chat'
+          ? 'Open Chat'
+          : 'Open';
+
   const options = {
     body: payload.body,
     icon: payload.icon || '/pwa-192x192.png',
     badge: payload.badge || '/pwa-192x192.png',
     tag: payload.tag || 'pardais-party-alert',
     renotify: true,
-    vibrate: [120, 60, 120],
+    vibrate: [140, 60, 140],
+    timestamp: Date.now(),
+    actions: [{ action: 'open', title: primaryActionTitle }],
     data: {
       url: '/',
       actionType: payload.actionType || 'notifications',
       actionTarget: payload.actionTarget || '',
       actorUid: payload.actorUid || '',
+      actorName: payload.actorName || '',
+      actorPhoto: payload.actorPhoto || '',
       notificationId: payload.id || '',
     },
   };
 
-  event.waitUntil(self.registration.showNotification(payload.title || 'Pardais Party', options));
+  const badgePromise = (function () {
+    try {
+      if (self.navigator && typeof self.navigator.setAppBadge === 'function') {
+        const count = Number(payload.unreadCount || 1);
+        return self.navigator.setAppBadge(count > 0 ? count : 1).catch(function () {});
+      }
+    } catch (_e) {
+      // ignore unsupported badge API
+    }
+    return Promise.resolve();
+  })();
+
+  event.waitUntil(
+    Promise.all([
+      self.registration.showNotification(payload.title || 'Pardais Party', options),
+      badgePromise,
+    ]),
+  );
 });
 
 self.addEventListener('notificationclick', function (event) {
   event.notification.close();
   const data = (event.notification && event.notification.data) || {};
-  const targetUrl =
-    data.actionType && data.actionType !== 'notifications'
-      ? '/?open=' +
-        encodeURIComponent(String(data.actionType)) +
-        (data.actionTarget ? '&target=' + encodeURIComponent(String(data.actionTarget)) : '')
-      : '/';
+  const actionType = String(data.actionType || 'notifications');
+  const actionTarget = String(data.actionTarget || '');
+  const queryParts = [];
+  if (actionType && actionType !== 'notifications') {
+    queryParts.push('open=' + encodeURIComponent(actionType));
+    if (actionTarget) queryParts.push('target=' + encodeURIComponent(actionTarget));
+    if (data.actorName) queryParts.push('actorName=' + encodeURIComponent(String(data.actorName)));
+    if (data.notificationId) queryParts.push('nid=' + encodeURIComponent(String(data.notificationId)));
+  }
+  const targetUrl = queryParts.length ? '/?' + queryParts.join('&') : '/';
 
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(function (clientList) {
@@ -61,9 +100,11 @@ self.addEventListener('notificationclick', function (event) {
         if ('focus' in client) {
           client.postMessage({
             type: 'PARDAIS_PUSH_CLICK',
-            actionType: data.actionType || 'notifications',
-            actionTarget: data.actionTarget || '',
+            actionType: actionType,
+            actionTarget: actionTarget,
             actorUid: data.actorUid || '',
+            actorName: data.actorName || '',
+            actorPhoto: data.actorPhoto || '',
             notificationId: data.notificationId || '',
           });
           return client.focus();

@@ -6,18 +6,35 @@ export interface ApiResponse<T = any> {
   status: number;
 }
 
+function isSameOriginPreviewHost(hostname: string): boolean {
+  const host = String(hostname || '').toLowerCase();
+  return (
+    host === 'localhost' ||
+    host === '127.0.0.1' ||
+    host === '0.0.0.0' ||
+    host.endsWith('.run.app') ||
+    host.includes('ais-dev-') ||
+    host.includes('ais-pre-')
+  );
+}
+
 function detectApiBaseUrl(): string {
   const explicit = String(import.meta.env?.VITE_API_BASE_URL || '').trim();
-  if (explicit) return explicit.replace(/\/$/, '');
   try {
     if (Capacitor.isNativePlatform()) {
-      return 'https://api.pardaisparty.soulverseapps.com';
+      return (explicit || 'https://api.pardaisparty.soulverseapps.com').replace(/\/$/, '');
     }
     if (typeof window !== 'undefined') {
       const host = String(window.location.hostname || '').toLowerCase();
+      if (isSameOriginPreviewHost(host)) {
+        return '';
+      }
+      if (explicit) return explicit.replace(/\/$/, '');
       if (host.endsWith('pardaisparty.soulverseapps.com')) {
         return 'https://api.pardaisparty.soulverseapps.com';
       }
+    } else if (explicit) {
+      return explicit.replace(/\/$/, '');
     }
   } catch {
     // Fallback to same-origin
@@ -166,6 +183,47 @@ export const api = {
     } catch {
       // ignore beacon errors during unload
     }
+  },
+  uploadBinaryWithProgress: <T = any>(
+    url: string,
+    blob: Blob,
+    headers: Record<string, string>,
+    onProgress?: (pct: number) => void
+  ): Promise<ApiResponse<T>> => {
+    const targetUrl = resolveApiUrl(url);
+    const isCrossOrigin = Boolean(API_BASE_URL) && targetUrl.startsWith(API_BASE_URL);
+    const deviceId = getClientDeviceId();
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', targetUrl, true);
+      xhr.withCredentials = isCrossOrigin;
+      if (deviceId) xhr.setRequestHeader('X-Device-Id', deviceId);
+      Object.entries(headers || {}).forEach(([k, v]) => {
+        if (v) xhr.setRequestHeader(k, v);
+      });
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && onProgress) {
+          onProgress(Math.min(99, Math.round((ev.loaded / Math.max(1, ev.total)) * 100)));
+        }
+      };
+      xhr.onload = () => {
+        let data: any = null;
+        try {
+          data = xhr.responseText ? JSON.parse(xhr.responseText) : null;
+        } catch {
+          data = xhr.responseText || null;
+        }
+        if (xhr.status >= 200 && xhr.status < 300) {
+          onProgress?.(100);
+          resolve({ data: data as T, status: xhr.status });
+        } else {
+          const msg = (data && typeof data === 'object' && (data.error || data.message)) || `Upload failed (${xhr.status})`;
+          reject(new Error(String(msg)));
+        }
+      };
+      xhr.onerror = () => reject(new Error('Network error while uploading media.'));
+      xhr.send(blob);
+    });
   },
 };
 

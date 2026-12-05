@@ -24,6 +24,19 @@ export function isEmbeddedIframe(): boolean {
   }
 }
 
+export function isPolicyBlockingFeature(kind: MediaPermissionKind): boolean {
+  try {
+    const docAny = typeof document !== 'undefined' ? (document as any) : null;
+    const policy = docAny?.permissionsPolicy || docAny?.featurePolicy;
+    if (policy && typeof policy.allowsFeature === 'function') {
+      return policy.allowsFeature(kind) === false;
+    }
+  } catch {
+    // Ignore unsupported Permissions-Policy JS API
+  }
+  return false;
+}
+
 export function getCachedPermission(kind: MediaPermissionKind): MediaPermissionStatus | null {
   try {
     const raw = localStorage.getItem(STORAGE_PREFIX + kind);
@@ -57,12 +70,12 @@ export function getSettingsInstructions(kind: MediaPermissionKind): {
 
   if (platform === 'android') {
     return {
-      title: `Enable ${label} in Android Settings`,
+      title: `Enable ${label} in Browser Site Settings`,
       platformLabel: 'Android',
       steps: [
-        'Tap the lock or tune icon in your browser address bar, or open Android Settings.',
-        `Go to Site Settings → ${label} (or Apps → Browser → Permissions → ${label}).`,
-        `Switch ${label} to Allow, then return and tap Retry.`,
+        'Tap the lock or tune icon next to the website URL in Chrome.',
+        `Open Permissions → ${label} and set it to Allow (even if Android App permission is already on).`,
+        'Return here and tap Retry Access.',
       ],
     };
   }
@@ -155,38 +168,38 @@ export async function requestMediaPermission(kind: MediaPermissionKind): Promise
     const name = String(err?.name || '');
     const rawMsg = String(err?.message || '');
     const lowerMsg = rawMsg.toLowerCase();
-
-    const docAny = typeof document !== 'undefined' ? (document as any) : null;
-    const policy = docAny?.permissionsPolicy || docAny?.featurePolicy;
-    const policyBlocks =
-      policy && typeof policy.allowsFeature === 'function'
-        ? policy.allowsFeature(kind) === false
-        : false;
+    const policyBlocks = isPolicyBlockingFeature(kind);
+    const isPermissionErr =
+      name === 'NotAllowedError' ||
+      name === 'PermissionDeniedError' ||
+      name === 'SecurityError' ||
+      lowerMsg.includes('permission denied') ||
+      lowerMsg.includes('not allowed');
 
     if (
       policyBlocks ||
       (isEmbeddedIframe() &&
-        (lowerMsg.includes('permissions policy') ||
+        (isPermissionErr ||
+          lowerMsg.includes('permissions policy') ||
           lowerMsg.includes('feature policy') ||
-          lowerMsg.includes('not allowed in this document') ||
-          name === 'SecurityError'))
+          lowerMsg.includes('not allowed in this document')))
     ) {
       return {
         status: 'denied',
         iframeBlocked: true,
         errorMessage:
-          'Microphone permission is restricted in this embedded frame. Reload the preview after granting permission, or open the app URL directly in Chrome/Safari.',
+          'This embedded preview blocks microphone/camera access even when device permission is granted. Open the full app directly in Chrome or Safari.',
       };
     }
 
-    if (name === 'NotAllowedError' || name === 'PermissionDeniedError' || name === 'SecurityError') {
+    if (isPermissionErr) {
       saveCachedPermission(kind, 'denied');
       return {
         status: 'denied',
         errorMessage:
           kind === 'microphone'
-            ? 'Microphone permission was blocked. Tap Allow in your browser/device settings and retry.'
-            : 'Camera permission was blocked. Enable it in browser/device settings to use video.',
+            ? 'Microphone site permission is blocked in this browser. Tap the lock/tune icon in the address bar → Permissions → Allow Microphone, then retry.'
+            : 'Camera site permission is blocked in this browser. Enable it in browser site settings to use video.',
       };
     }
 
@@ -238,3 +251,148 @@ export function subscribeMediaPermissionChanges(
     permStatus?.removeEventListener?.('change', handler);
   };
 }
+
+const ONBOARDING_STORAGE_KEY = 'pp_media_onboarding_v1';
+
+export function hasCompletedMediaOnboarding(): boolean {
+  try {
+    return localStorage.getItem(ONBOARDING_STORAGE_KEY) === 'done';
+  } catch {
+    return false;
+  }
+}
+
+export function markMediaOnboardingDone(): void {
+  try {
+    localStorage.setItem(ONBOARDING_STORAGE_KEY, 'done');
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+/**
+ * Requests Microphone FIRST (independently) and then opportunistically Camera ONCE on first app login/entry.
+ * Separating Microphone from Camera ensures a denied/missing/iframe-restricted camera NEVER blocks microphone access
+ * when device microphone permission is already granted.
+ */
+export async function requestInitialAppMediaPermissions(): Promise<{
+  micGranted: boolean;
+  camGranted: boolean;
+  denied: boolean;
+  iframeBlocked?: boolean;
+  errorMessage?: string;
+}> {
+  if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+    markMediaOnboardingDone();
+    return {
+      micGranted: false,
+      camGranted: false,
+      denied: false,
+      errorMessage: 'Open Pardais Party in Chrome or Safari over HTTPS to enable microphone & camera.',
+    };
+  }
+
+  const stopTracks = (stream: MediaStream) => {
+    stream.getTracks().forEach((track) => {
+      try {
+        track.stop();
+      } catch {
+        // Ignore
+      }
+    });
+  };
+
+  // Step 1: Request Microphone independently FIRST — never let a camera refusal block live voice!
+  let micGranted = false;
+  let micError: any = null;
+  try {
+    const audioStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+    micGranted = audioStream.getAudioTracks().length > 0;
+    stopTracks(audioStream);
+    if (micGranted) {
+      saveCachedPermission('microphone', 'granted');
+    }
+  } catch (err: any) {
+    micError = err;
+  }
+
+  // Step 2: If Microphone succeeded, opportunistically request Camera (never fail onboarding if Camera is unavailable/denied)
+  if (micGranted) {
+    let camGranted = false;
+    if (!isPolicyBlockingFeature('camera')) {
+      try {
+        const videoStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+        camGranted = videoStream.getVideoTracks().length > 0;
+        stopTracks(videoStream);
+        if (camGranted) {
+          saveCachedPermission('camera', 'granted');
+        }
+      } catch {
+        // Camera is optional for Party Rooms & Voice Calls — Mic is already granted!
+      }
+    }
+    markMediaOnboardingDone();
+    return { micGranted: true, camGranted, denied: false };
+  }
+
+  // Microphone itself failed — diagnose whether it's an embedded preview iframe restriction vs browser site permission
+  const name = String(micError?.name || '');
+  const rawMsg = String(micError?.message || '');
+  const lowerMsg = rawMsg.toLowerCase();
+  const isDenied =
+    name === 'NotAllowedError' ||
+    name === 'PermissionDeniedError' ||
+    name === 'SecurityError' ||
+    lowerMsg.includes('permission denied') ||
+    lowerMsg.includes('not allowed');
+  const policyBlocks = isPolicyBlockingFeature('microphone');
+  const embedded = isEmbeddedIframe();
+
+  if (
+    policyBlocks ||
+    (embedded &&
+      (isDenied ||
+        lowerMsg.includes('permissions policy') ||
+        lowerMsg.includes('feature policy') ||
+        lowerMsg.includes('not allowed in this document')))
+  ) {
+    return {
+      micGranted: false,
+      camGranted: false,
+      denied: false,
+      iframeBlocked: true,
+      errorMessage:
+        'Even with device permission granted, this embedded preview frame blocks cross-origin microphone access. Tap "Open Full App in Browser" below to use live mic & camera directly.',
+    };
+  }
+
+  if (isDenied) {
+    saveCachedPermission('microphone', 'denied');
+    return {
+      micGranted: false,
+      camGranted: false,
+      denied: true,
+      iframeBlocked: false,
+      errorMessage:
+        'Browser site permission for Microphone is still blocked. Tap the lock/tune icon in the address bar → Permissions → Allow Microphone, then tap Retry.',
+    };
+  }
+
+  if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+    markMediaOnboardingDone();
+    return {
+      micGranted: false,
+      camGranted: false,
+      denied: false,
+      errorMessage: 'No microphone was detected on this device.',
+    };
+  }
+
+  return {
+    micGranted: false,
+    camGranted: false,
+    denied: false,
+    errorMessage: rawMsg || 'Could not open microphone right now. Please tap Retry.',
+  };
+}
+

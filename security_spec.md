@@ -2,7 +2,7 @@
 
 ## 1. Data Invariants
 
-1. **Owner-Only PII Isolation**: Documents under `/ppUsers/{userId}` contain `email` and `dateOfBirth` (PII). Only the authenticated, email-verified user whose `request.auth.uid == userId` may `get`, `create`, or `update` their own profile document. `list` and `delete` are denied.
+1. **Owner-Only PII Isolation**: Documents under `/ppUsers/{userId}` contain `email` and `dateOfBirth` (PII). Only the authenticated, non-anonymous user whose `request.auth.uid == userId` may `get`, `create`, or `update` their own profile document. `list` and `delete` are denied.
 2. **Identity Integrity**: On `create`, `incoming().uid == request.auth.uid`, `userId == request.auth.uid`, and `incoming().accountStatus == 'active'`. On `update`, `uid`, `email`, `accountStatus`, and `createdAt` are immutable.
 3. **Strict Schema & Bounds**: Every string field is strictly type- and size-bounded to match `firebase-blueprint.json` (`displayName <= 120`, `username <= 60`, `email <= 256`, `photoURL <= 2048`, `photoKey <= 512`, `coverURL <= 2048`, `coverKey <= 512`, `bio <= 500`, `dateOfBirth <= 32`). Shadow/ghost fields (such as `isAdmin`, `role`, `coinBalance`, `earningDiamonds`) are strictly rejected.
 4. **Temporal Integrity**: `createdAt == request.time` on create; `updatedAt == request.time` on create and update.
@@ -13,7 +13,7 @@
 1. **Unauthenticated Read**: `GET /ppUsers/userA` with `auth == null`.
 2. **Cross-User PII Read**: `GET /ppUsers/userB` authenticated as `userA`.
 3. **Collection Scraping List**: `LIST /ppUsers` authenticated as `userA`.
-4. **Unverified Email Write**: `CREATE /ppUsers/userA` where `auth.token.email_verified == false`.
+4. **Anonymous Account Write**: `CREATE /ppUsers/userA` where `auth.token.firebase.sign_in_provider == 'anonymous'`.
 5. **Identity Spoofing on Create**: `CREATE /ppUsers/userA` with `{ uid: "userB", ... }`.
 6. **Self-Assigned Privilege / Shadow Field on Create**: `CREATE /ppUsers/userA` including `{ isAdmin: true, coinBalance: 9999999 }`.
 7. **Shadow Field Update**: `UPDATE /ppUsers/userA` adding `{ role: "admin" }`.
