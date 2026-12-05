@@ -1,0 +1,23 @@
+PARDAIS PARTY — AGORA VOICE REPAIR NOTES
+
+What was changed
+1. Backend now trims Agora environment variables before use and validates the App ID and App Certificate format.
+2. Backend now fails with an actionable API error if either Agora credential is missing/invalid, instead of returning an empty token that later fails as a generic RTC connection error.
+3. Backend validates the channel and positive numeric UID before token signing.
+4. GET /api/integrations/status now reports safe Agora readiness diagnostics (configured, App ID format, certificate format, masked App ID). It never returns the App Certificate or a token.
+5. .env.example documents that both credentials must belong to the same Agora Console project.
+
+REQUIRED RAILWAY CONFIGURATION
+- AGORA_APP_ID = 32-character App ID from Agora Console
+- AGORA_APP_CERTIFICATE = 32-character Primary App Certificate from that SAME Agora project
+Do not use Firebase API keys, Firebase OAuth client IDs, or any Google service account value for Agora.
+
+AFTER DEPLOYMENT
+1. Deploy this source to the Railway backend service.
+2. Open https://YOUR-RAILWAY-BACKEND/api/integrations/status and inspect the agora object. Expected: configured=true, appIdValid=true, certificateValid=true, agoraReady=true.
+3. In Agora Console, confirm the project is active, App Certificate is enabled, and the App ID/Primary Certificate pair is copied from that project.
+4. On Android, reinstall the newly built APK and allow Microphone permission. On web, open the app directly in Chrome/Safari (not an embedded AI Studio preview) and allow microphone access.
+5. Test host publishing and viewer playback with two separate devices/networks.
+
+IMPORTANT LIMITATION
+This source-only repair cannot verify the live Railway secrets, Agora project status, account billing/activation, or carrier firewall. If the diagnostics are all true but the RTC join still times out, inspect the browser console / Agora SDK error code and test another network (Wi-Fi vs mobile data). The screenshot's network message alone does not prove the Agora credentials are correct.

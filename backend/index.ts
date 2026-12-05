@@ -1471,30 +1471,47 @@ function createR2PostPolicy({ accountId, accessKeyId, secretAccessKey, bucket, k
   };
 }
 export async function agoraCredentials(channel, uid, role) {
-  const [appId, certificate] = await Promise.all([
+  const [rawAppId, rawCertificate] = await Promise.all([
     readFirstSecret(['AGORA_APP_ID']),
     readFirstSecret(['AGORA_APP_CERTIFICATE']),
   ]);
+  // Normalize Railway secrets before signing. A trailing newline/space is enough to
+  // make Agora reject every token even though the variables look populated in Railway.
+  const appId = String(rawAppId || '').trim();
+  const certificate = String(rawCertificate || '').trim();
+  const safeRoomChannel = String(channel || '').trim();
+  const numericUid = Number(uid);
+
+  if (!appId || !certificate) {
+    throw new Error('Agora is not configured on the backend. Add AGORA_APP_ID and AGORA_APP_CERTIFICATE in Railway Variables.');
+  }
+  if (!/^[0-9a-fA-F]{32}$/.test(appId)) {
+    throw new Error('AGORA_APP_ID must be the 32-character hexadecimal App ID from the same Agora project as its App Certificate.');
+  }
+  if (!/^[0-9a-fA-F]{32}$/.test(certificate)) {
+    throw new Error('AGORA_APP_CERTIFICATE must be the 32-character hexadecimal certificate from the same Agora project as AGORA_APP_ID.');
+  }
+  if (!safeRoomChannel || safeRoomChannel.length > 64) {
+    throw new Error('Invalid Agora channel name.');
+  }
+  if (!Number.isSafeInteger(numericUid) || numericUid <= 0) {
+    throw new Error('Invalid Agora user ID; expected a positive integer.');
+  }
+
   const ttl = 3600;
-  const token =
-    appId && certificate
-      ? RtcTokenBuilder.buildTokenWithUid(
-          appId,
-          certificate,
-          channel,
-          uid,
-          role === 'audience' ? RtcRole.SUBSCRIBER : RtcRole.PUBLISHER,
-          ttl,
-          ttl,
-        )
-      : null;
-  return {
+  const token = RtcTokenBuilder.buildTokenWithUid(
     appId,
-    channel,
-    uid,
-    expiresIn: ttl,
-    token,
-  };
+    certificate,
+    safeRoomChannel,
+    numericUid,
+    role === 'audience' ? RtcRole.SUBSCRIBER : RtcRole.PUBLISHER,
+    ttl,
+    ttl,
+  );
+  if (typeof token !== 'string' || !token.trim()) {
+    throw new Error('Agora token generation failed. Verify the App ID and App Certificate belong to the same Agora project.');
+  }
+  return { appId, channel: safeRoomChannel, uid: numericUid, expiresIn: ttl, token };
 }
 export const handler = router({
   'GET /api/_healthcheck': [async () => json({ message: 'Success' })],
@@ -1511,7 +1528,18 @@ export const handler = router({
       ['AGORA_APP_CERTIFICATE'],
     ];
     const missing = groups.filter(group => !group.some(name => names.includes(name))).map(group => group.join(' or '));
-    return json({ configured: missing.length === 0, missing });
+    const [agoraAppId, agoraCertificate] = await Promise.all([
+      readFirstSecret(['AGORA_APP_ID']),
+      readFirstSecret(['AGORA_APP_CERTIFICATE']),
+    ]);
+    const agora = {
+      configured: Boolean(agoraAppId && agoraCertificate),
+      appIdValid: /^[0-9a-fA-F]{32}$/.test(String(agoraAppId || '').trim()),
+      certificateValid: /^[0-9a-fA-F]{32}$/.test(String(agoraCertificate || '').trim()),
+      // Never return the App Certificate or token from a public diagnostics endpoint.
+      appIdMasked: agoraAppId ? `${String(agoraAppId).trim().slice(0, 4)}…${String(agoraAppId).trim().slice(-4)}` : null,
+    };
+    return json({ configured: missing.length === 0, missing, agora, agoraReady: agora.configured && agora.appIdValid && agora.certificateValid });
   }],
   'GET /api/levels/config': [async () => {
     try {
