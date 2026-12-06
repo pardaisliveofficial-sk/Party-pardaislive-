@@ -1,5 +1,9 @@
 import { router, json, error, secrets, ws } from './httpRouter.ts';
-import { getLocalFallbackServices } from './localFallback.ts';
+import {
+  getLocalFallbackServices,
+  flushDurableFallbackStore,
+  getDurableFallbackStatus,
+} from './localFallback.ts';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { initializeApp, cert, getApps } from 'firebase-admin/app';
@@ -8,7 +12,7 @@ import { getFirestore } from 'firebase-admin/firestore';
 import { createHmac, randomUUID, createHash } from 'node:crypto';
 import agoraToken from 'agora-token';
 const { RtcTokenBuilder, RtcRole } = agoraToken;
-import { S3Client, PutObjectCommand, GetObjectCommand } from '@aws-sdk/client-s3';
+import { S3Client, PutObjectCommand, GetObjectCommand, ListObjectsV2Command } from '@aws-sdk/client-s3';
 import { createSuperAdminRoutes, enforceUserAccess, isSuperAdminEmail } from './superAdminRoutes.ts';
 import { applyQualifyingGiftSpendInTx, computeLevelProgress, getLevelConfig, resolveUserLevel } from './levelEconomy.ts';
 import {
@@ -115,11 +119,19 @@ function resolveDatabaseId(projectId: string): string {
   if (!projectId || projectId === PRIMARY_PROJECT_ID) {
     return PRIMARY_DATABASE_ID;
   }
-  return PRIMARY_DATABASE_ID;
+  // External / user-owned Firebase projects normally use the "(default)" Firestore database
+  return '(default)';
 }
 let adminApp: any;
 let adminProjectId = '';
+let adminResolvedDbId = '';
+let adminInitAttempted = false;
+let adminCredentialProjectId = '';
+let adminInitFailedReason = '';
 let fallbackWarned = false;
+let r2ReelsRecoveryAttempted = false;
+let r2ReelsRecoveryInFlight: Promise<{ scanned: number; recovered: number; skippedExisting: number }> | null = null;
+let r2ReelsRecoveredCount = 0;
 const ensuredUids = new Set<string>();
 const lastHeartbeatWriteMap = new Map<string, number>();
 const partyCommentRateMap = new Map<string, { lastAt: number; lastText: string }>();
@@ -1035,12 +1047,25 @@ if (APPLET_PROJECT_ID) {
 EXTRA_AUTH_PROJECT_IDS.add(PRIMARY_PROJECT_ID);
 
 function parseServiceAccountJson(raw: string): Record<string, any> {
-  const trimmed = raw.trim();
-  if (trimmed.startsWith('{')) {
-    return JSON.parse(trimmed);
+  let trimmed = raw.trim();
+  // Strip accidental outer quotes if pasted as a quoted env string
+  if ((trimmed.startsWith("'") && trimmed.endsWith("'")) || (trimmed.startsWith('"') && trimmed.endsWith('"') && !trimmed.startsWith('{"'))) {
+    trimmed = trimmed.slice(1, -1).trim();
   }
-  const decoded = Buffer.from(trimmed, 'base64').toString('utf8').trim();
-  return JSON.parse(decoded);
+  let parsed: any;
+  if (trimmed.startsWith('{')) {
+    parsed = JSON.parse(trimmed);
+  } else {
+    const decoded = Buffer.from(trimmed, 'base64').toString('utf8').trim();
+    parsed = JSON.parse(decoded);
+  }
+  if (typeof parsed === 'string') {
+    parsed = JSON.parse(parsed);
+  }
+  if (parsed && typeof parsed.private_key === 'string') {
+    parsed.private_key = parsed.private_key.replace(/\\n/g, '\n');
+  }
+  return parsed;
 }
 
 function getVerifierAuth(projectId: string) {
@@ -1063,52 +1088,265 @@ function peekJwtAud(token: string): string {
   }
 }
 
-async function services() {
-  const rawCreds = process.env.FIREBASE_ADMIN_SERVICE_ACCOUNT_JSON?.trim();
-  if (!rawCreds) {
-    if (!fallbackWarned) {
-      fallbackWarned = true;
-      console.warn(`[Pardais Party] FIREBASE_ADMIN_SERVICE_ACCOUNT_JSON not configured for ${PRIMARY_PROJECT_ID} — using local in-memory fallback store.`);
+function resolveFirebaseAdminCredentials(): Record<string, any> | null {
+  const jsonEnvAliases = [
+    'FIREBASE_ADMIN_SERVICE_ACCOUNT_JSON',
+    'FIREBASE_SERVICE_ACCOUNT_JSON',
+    'FIREBASE_SERVICE_ACCOUNT',
+    'GOOGLE_SERVICE_ACCOUNT_JSON',
+    'FIREBASE_ADMIN_CREDENTIALS_JSON',
+  ];
+  for (const key of jsonEnvAliases) {
+    const raw = process.env[key]?.trim();
+    if (raw) {
+      return parseServiceAccountJson(raw);
     }
-    const fallback = getLocalFallbackServices();
+  }
+  const projectId = String(process.env.FIREBASE_PROJECT_ID || '').trim();
+  const clientEmail = String(process.env.FIREBASE_CLIENT_EMAIL || '').trim();
+  const rawPrivateKey = String(process.env.FIREBASE_PRIVATE_KEY || '').trim();
+  if (projectId && clientEmail && rawPrivateKey) {
     return {
-      ...fallback,
-      projectId: PRIMARY_PROJECT_ID,
-      databaseId: resolveDatabaseId(PRIMARY_PROJECT_ID),
+      project_id: projectId,
+      client_email: clientEmail,
+      private_key: rawPrivateKey.replace(/\\n/g, '\n'),
     };
   }
-  if (!adminApp) {
-    const serviceAccount = parseServiceAccountJson(rawCreds);
-    const parsedProjectId = String(serviceAccount.project_id || '').trim();
-    if (parsedProjectId && parsedProjectId !== PRIMARY_PROJECT_ID) {
-      if (!fallbackWarned) {
-        fallbackWarned = true;
-        console.warn(
-          `[Pardais Party] Ignoring legacy FIREBASE_ADMIN_SERVICE_ACCOUNT_JSON for project "${parsedProjectId}" — active Firebase project is "${PRIMARY_PROJECT_ID}". Update FIREBASE_ADMIN_SERVICE_ACCOUNT_JSON to "${PRIMARY_PROJECT_ID}" to connect server-side Firestore live.`
-        );
-      }
-      const fallback = getLocalFallbackServices();
-      return {
-        ...fallback,
-        projectId: PRIMARY_PROJECT_ID,
-        databaseId: resolveDatabaseId(PRIMARY_PROJECT_ID),
-      };
-    }
-    adminProjectId = parsedProjectId || PRIMARY_PROJECT_ID;
-    const defaultApp = getApps().find((a) => a.name === '[DEFAULT]');
-    adminApp = defaultApp || initializeApp({ credential: cert(serviceAccount), projectId: adminProjectId });
+  return null;
+}
+
+async function probeFirestoreDb(appInstance: any, dbId: string): Promise<any> {
+  const candidate = !dbId || dbId === '(default)' ? getFirestore(appInstance) : getFirestore(appInstance, dbId);
+  await candidate.collection('ppAdminConfig').doc('_connection_probe').get();
+  return candidate;
+}
+
+export async function recoverReelsFromR2(db: any): Promise<{ scanned: number; recovered: number; skippedExisting: number }> {
+  if (r2ReelsRecoveryInFlight) {
+    return r2ReelsRecoveryInFlight;
   }
-  const dbId = resolveDatabaseId(adminProjectId);
-  const db =
-    !dbId || dbId === '(default)'
-      ? getFirestore(adminApp)
-      : getFirestore(adminApp, dbId);
-  return { auth: getAuth(adminApp), db, isFallback: false as const, projectId: adminProjectId, databaseId: dbId };
+  r2ReelsRecoveryInFlight = (async () => {
+    try {
+      const storage = await r2();
+      const client = new S3Client({
+        region: 'auto',
+        endpoint: `https://${storage.accountId}.r2.cloudflarestorage.com`,
+        credentials: {
+          accessKeyId: storage.accessKeyId,
+          secretAccessKey: storage.secretAccessKey,
+        },
+      });
+
+      const [existingReelsSnap, deletedKeysSnap] = await Promise.all([
+        db.collection('ppReels').limit(1000).get().catch(() => ({ docs: [] })),
+        db.collection('ppDeletedReelKeys').limit(1000).get().catch(() => ({ docs: [] })),
+      ]);
+
+      const existingKeys = new Set<string>(
+        (existingReelsSnap.docs || [])
+          .map((d: any) => String(d.data()?.objectKey || '').trim())
+          .filter(Boolean),
+      );
+      const deletedKeys = new Set<string>(
+        (deletedKeysSnap.docs || [])
+          .map((d: any) => String(d.data()?.objectKey || '').trim())
+          .filter(Boolean),
+      );
+
+      let scanned = 0;
+      let recovered = 0;
+      let skippedExisting = 0;
+      let continuationToken: string | undefined;
+      const ownerProfileCache = new Map<string, Record<string, any>>();
+      const batch = db.batch();
+      let pendingWrites = 0;
+
+      for (let page = 0; page < 10; page++) {
+        const listRes = await client.send(
+          new ListObjectsV2Command({
+            Bucket: storage.bucket,
+            Prefix: 'reels/',
+            MaxKeys: 200,
+            ContinuationToken: continuationToken,
+          }),
+        );
+        const objects = listRes.Contents || [];
+        for (const obj of objects) {
+          const key = String(obj.Key || '').trim();
+          if (!key) continue;
+          scanned += 1;
+          const match = /^reels\/([^/]+)\/[^/]+\.(mp4|webm|mov)$/i.exec(key);
+          if (!match) continue;
+          if (existingKeys.has(key) || deletedKeys.has(key)) {
+            skippedExisting += 1;
+            continue;
+          }
+          const ownerUid = match[1];
+          if (!ownerProfileCache.has(ownerUid)) {
+            const userSnap = await db.collection('ppUsers').doc(ownerUid).get().catch(() => null);
+            ownerProfileCache.set(ownerUid, userSnap?.exists ? userSnap.data() || {} : {});
+          }
+          const ownerProfile = ownerProfileCache.get(ownerUid) || {};
+          const docId = createHash('sha256').update(`r2-reel:${key}`).digest('hex').slice(0, 20);
+          const createdAt = obj.LastModified instanceof Date ? obj.LastModified : new Date();
+          const reelRef = db.collection('ppReels').doc(docId);
+          batch.set(
+            reelRef,
+            {
+              ownerUid,
+              ownerName: String(ownerProfile.displayName || 'Pardais Member'),
+              objectKey: key,
+              videoUrl: `${storage.publicBase}/${key}`,
+              caption: '',
+              hashtags: [],
+              privacy: 'Public',
+              sound: 'Original Sound',
+              soundSourceKey: '',
+              status: 'published',
+              createdAt,
+              likesCount: 0,
+              commentsCount: 0,
+              recoveredFromR2: true,
+            },
+            { merge: true },
+          );
+          existingKeys.add(key);
+          recovered += 1;
+          pendingWrites += 1;
+        }
+
+        if (!listRes.IsTruncated || !listRes.NextContinuationToken) break;
+        continuationToken = listRes.NextContinuationToken;
+      }
+
+      if (pendingWrites > 0) {
+        await batch.commit();
+        r2ReelsRecoveredCount += recovered;
+        console.log(`[Pardais Party] Recovered ${recovered} existing reel video(s) from Cloudflare R2 storage.`);
+      }
+
+      return { scanned, recovered, skippedExisting };
+    } catch (err) {
+      console.warn('[Pardais Party] R2 reel recovery skipped:', err instanceof Error ? err.message : String(err));
+      return { scanned: 0, recovered: 0, skippedExisting: 0 };
+    } finally {
+      r2ReelsRecoveryInFlight = null;
+    }
+  })();
+  return r2ReelsRecoveryInFlight;
+}
+
+function triggerBackgroundR2ReelRecovery(db: any) {
+  if (r2ReelsRecoveryAttempted) return;
+  r2ReelsRecoveryAttempted = true;
+  void recoverReelsFromR2(db);
+}
+
+async function services() {
+  if (!adminInitAttempted) {
+    adminInitAttempted = true;
+    try {
+      const serviceAccount = resolveFirebaseAdminCredentials();
+      if (serviceAccount) {
+        const parsedProjectId = String(serviceAccount.project_id || '').trim();
+        adminCredentialProjectId = parsedProjectId;
+        const targetProjectId = parsedProjectId || PRIMARY_PROJECT_ID;
+        const defaultApp = getApps().find((a) => a.name === '[DEFAULT]');
+        const candidateApp =
+          defaultApp || initializeApp({ credential: cert(serviceAccount), projectId: targetProjectId });
+        const preferredDbId = resolveDatabaseId(targetProjectId);
+        try {
+          await probeFirestoreDb(candidateApp, preferredDbId);
+          adminApp = candidateApp;
+          adminProjectId = targetProjectId;
+          adminResolvedDbId = preferredDbId;
+          console.log(
+            `[Pardais Party] Connected to live Cloud Firestore (project: ${adminProjectId}, db: ${adminResolvedDbId || '(default)'}).`,
+          );
+        } catch (probeErr: any) {
+          const msg = String(probeErr?.message || '');
+          const isNotFound = Number(probeErr?.code) === 5 || /NOT_FOUND/i.test(msg);
+          if (isNotFound && preferredDbId && preferredDbId !== '(default)') {
+            try {
+              await probeFirestoreDb(candidateApp, '(default)');
+              adminApp = candidateApp;
+              adminProjectId = targetProjectId;
+              adminResolvedDbId = '(default)';
+              console.log(
+                `[Pardais Party] Connected to live Cloud Firestore (project: ${adminProjectId}, db: (default)).`,
+              );
+            } catch (defaultErr) {
+              adminInitFailedReason = defaultErr instanceof Error ? defaultErr.message : String(defaultErr);
+            }
+          } else {
+            adminInitFailedReason = probeErr instanceof Error ? probeErr.message : String(probeErr);
+          }
+        }
+      }
+    } catch (initErr) {
+      adminInitFailedReason = initErr instanceof Error ? initErr.message : String(initErr);
+    }
+  }
+
+  if (adminApp) {
+    const dbId = adminResolvedDbId || resolveDatabaseId(adminProjectId);
+    const db =
+      !dbId || dbId === '(default)'
+        ? getFirestore(adminApp)
+        : getFirestore(adminApp, dbId);
+    triggerBackgroundR2ReelRecovery(db);
+    return {
+      auth: getAuth(adminApp),
+      db,
+      isFallback: false as const,
+      persistenceMode: 'cloud_firestore' as const,
+      projectId: adminProjectId,
+      databaseId: dbId,
+    };
+  }
+
+  const fallback = getLocalFallbackServices();
+  await fallback.ensureHydrated();
+  const status = fallback.getStatus();
+  const persistenceMode = status.r2Configured ? ('r2_persistent_store' as const) : ('local_fallback' as const);
+  if (!fallbackWarned) {
+    fallbackWarned = true;
+    const reasonText = adminInitFailedReason ? ` (${adminInitFailedReason})` : '';
+    console.warn(
+      `[Pardais Party] Cloud Firestore Admin SDK unavailable${reasonText} — using ${
+        status.r2Configured ? 'Cloudflare R2 durable persistent store' : 'local disk/memory fallback store'
+      }.`,
+    );
+  }
+  triggerBackgroundR2ReelRecovery(fallback.db);
+  return {
+    ...fallback,
+    persistenceMode,
+    projectId: PRIMARY_PROJECT_ID,
+    databaseId: resolveDatabaseId(PRIMARY_PROJECT_ID),
+  };
 }
 
 export async function isBackendInFallbackMode(): Promise<boolean> {
   const svc = await services();
   return Boolean(svc.isFallback);
+}
+
+export async function warmupPersistenceOnStartup(): Promise<void> {
+  try {
+    const svc = await services();
+    await recoverReelsFromR2(svc.db);
+  } catch (err) {
+    console.warn('[Pardais Party] Persistence startup warmup warning:', err instanceof Error ? err.message : String(err));
+  }
+}
+
+export async function flushPersistenceBeforeShutdown(): Promise<void> {
+  try {
+    await flushDurableFallbackStore();
+  } catch (err) {
+    console.warn('[Pardais Party] Persistence shutdown flush warning:', err instanceof Error ? err.message : String(err));
+  }
 }
 async function notifyRoomSeatDesign(roomId: string, seatDesign: string) {
   try {
@@ -1118,70 +1356,86 @@ async function notifyRoomSeatDesign(roomId: string, seatDesign: string) {
     if (connectionIds.length) await ws.send(connectionIds, { type: 'entity.update', entity_type: 'party_room_seat_design', entity_id: roomId, data: { seatDesign } });
   } catch (e) { console.warn('Party seat theme notification failed:', e); }
 }
+async function ensureVerifiedUserProfileDoc(db: any, decoded: any) {
+  if (!decoded?.uid) return;
+  const userRef = db.collection('ppUsers').doc(decoded.uid);
+  if (!ensuredUids.has(decoded.uid)) {
+    const userSnap = await userRef.get();
+    const now = new Date();
+    const permanentPublicId = generatePermanentPublicId(decoded.uid);
+    if (!userSnap.exists) {
+      await userRef.set({
+        uid: decoded.uid,
+        publicId: permanentPublicId,
+        email: decoded.email || '',
+        displayName: decoded.name || (decoded.email ? String(decoded.email).split('@')[0] : 'Pardais Member'),
+        photoURL: decoded.picture || '',
+        username: 'pardais' + String(decoded.uid).slice(-6).toLowerCase(),
+        accountStatus: 'active',
+        coinBalance: 0,
+        earningDiamonds: 0,
+        totalQualifyingCoinsSpent: 0,
+        totalCoinsGifted: 0,
+        totalGiftsSent: 0,
+        totalGiftsReceived: 0,
+        level: 0,
+        createdAt: now,
+        lastLoginAt: now,
+        lastActiveAt: now,
+        updatedAt: now,
+      }, { merge: true });
+    } else {
+      // NEVER overwrite existing user records (coins, level, photoURL, publicId, createdAt).
+      // Only backfill missing permanent publicId and touch lastActiveAt.
+      const existing = userSnap.data() || {};
+      const patch: Record<string, any> = { lastActiveAt: now };
+      if (!existing.publicId) patch.publicId = String(existing.uniqueId || '').trim() || permanentPublicId;
+      if (!existing.uid) patch.uid = decoded.uid;
+      if (!existing.email && decoded.email) patch.email = decoded.email;
+      await userRef.set(patch, { merge: true });
+    }
+    ensuredUids.add(decoded.uid);
+    lastHeartbeatWriteMap.set(decoded.uid, now.getTime());
+  } else {
+    const lastBeat = lastHeartbeatWriteMap.get(decoded.uid) || 0;
+    if (Date.now() - lastBeat > 60_000) {
+      lastHeartbeatWriteMap.set(decoded.uid, Date.now());
+      userRef.set({ lastActiveAt: new Date() }, { merge: true }).catch(() => undefined);
+    }
+  }
+}
+
+async function verifyFirebaseJwtToken(svc: any, token: string): Promise<any> {
+  const tokenAud = peekJwtAud(token);
+  if (!svc.isFallback) {
+    if (tokenAud && EXTRA_AUTH_PROJECT_IDS.has(tokenAud) && tokenAud !== svc.projectId) {
+      return getVerifierAuth(tokenAud).verifyIdToken(token);
+    }
+    return svc.auth.verifyIdToken(token);
+  }
+  // Even without a Firestore Admin service account, Firebase ID tokens can be verified
+  // cryptographically against Google's public keys using only projectId (no IAM required).
+  const verifierProject = tokenAud && EXTRA_AUTH_PROJECT_IDS.has(tokenAud) ? tokenAud : PRIMARY_PROJECT_ID;
+  try {
+    return await getVerifierAuth(verifierProject).verifyIdToken(token);
+  } catch (err: any) {
+    const msg = String(err?.message || '');
+    // Only fall back to local JWT decode if outbound public-key fetch failed (offline dev); reject invalid/expired tokens.
+    if (/network|ENOTFOUND|ETIMEDOUT|fetch failed|EAI_AGAIN/i.test(msg)) {
+      return svc.auth.verifyIdToken(token);
+    }
+    throw err;
+  }
+}
+
 async function verifiedUser(ctx) {
   const body = (ctx.body || {}) as { firebaseToken?: string };
   const header = ctx.event?.headers?.authorization || ctx.event?.headers?.Authorization || '';
   const token = body.firebaseToken || String(header).replace(/^Bearer\s+/i, '');
   if (!token) throw new Error('Sign in is required.');
   const svc = await services();
-  let decoded: any;
-  if (svc.isFallback) {
-    decoded = await svc.auth.verifyIdToken(token);
-  } else {
-    const tokenAud = peekJwtAud(token);
-    if (tokenAud && EXTRA_AUTH_PROJECT_IDS.has(tokenAud) && tokenAud !== svc.projectId) {
-      decoded = await getVerifierAuth(tokenAud).verifyIdToken(token);
-    } else {
-      decoded = await svc.auth.verifyIdToken(token);
-    }
-    if (decoded?.uid) {
-      const userRef = svc.db.collection('ppUsers').doc(decoded.uid);
-      if (!ensuredUids.has(decoded.uid)) {
-        const userSnap = await userRef.get();
-        const now = new Date();
-        const permanentPublicId = generatePermanentPublicId(decoded.uid);
-        if (!userSnap.exists) {
-          await userRef.set({
-            uid: decoded.uid,
-            publicId: permanentPublicId,
-            email: decoded.email || '',
-            displayName: decoded.name || (decoded.email ? String(decoded.email).split('@')[0] : 'Pardais Member'),
-            photoURL: decoded.picture || '',
-            username: 'pardais' + String(decoded.uid).slice(-6).toLowerCase(),
-            accountStatus: 'active',
-            coinBalance: 0,
-            earningDiamonds: 0,
-            totalQualifyingCoinsSpent: 0,
-            totalCoinsGifted: 0,
-            totalGiftsSent: 0,
-            totalGiftsReceived: 0,
-            level: 0,
-            createdAt: now,
-            lastLoginAt: now,
-            lastActiveAt: now,
-            updatedAt: now,
-          }, { merge: true });
-        } else {
-          // NEVER overwrite existing user records (coins, level, photoURL, publicId, createdAt).
-          // Only backfill missing permanent publicId and touch lastActiveAt.
-          const existing = userSnap.data() || {};
-          const patch: Record<string, any> = { lastActiveAt: now };
-          if (!existing.publicId) patch.publicId = String(existing.uniqueId || '').trim() || permanentPublicId;
-          if (!existing.uid) patch.uid = decoded.uid;
-          if (!existing.email && decoded.email) patch.email = decoded.email;
-          await userRef.set(patch, { merge: true });
-        }
-        ensuredUids.add(decoded.uid);
-        lastHeartbeatWriteMap.set(decoded.uid, now.getTime());
-      } else {
-        const lastBeat = lastHeartbeatWriteMap.get(decoded.uid) || 0;
-        if (Date.now() - lastBeat > 60_000) {
-          lastHeartbeatWriteMap.set(decoded.uid, Date.now());
-          userRef.set({ lastActiveAt: new Date() }, { merge: true }).catch(() => undefined);
-        }
-      }
-    }
-  }
+  const decoded = await verifyFirebaseJwtToken(svc, token);
+  await ensureVerifiedUserProfileDoc(svc.db, decoded);
   return decoded;
 }
 
@@ -1190,17 +1444,7 @@ export async function verifyRealtimeAuthToken(token: string): Promise<{ uid: str
   if (!clean) return null;
   try {
     const svc = await services();
-    let decoded: any;
-    if (svc.isFallback) {
-      decoded = await svc.auth.verifyIdToken(clean);
-    } else {
-      const tokenAud = peekJwtAud(clean);
-      if (tokenAud && EXTRA_AUTH_PROJECT_IDS.has(tokenAud) && tokenAud !== svc.projectId) {
-        decoded = await getVerifierAuth(tokenAud).verifyIdToken(clean);
-      } else {
-        decoded = await svc.auth.verifyIdToken(clean);
-      }
-    }
+    const decoded = await verifyFirebaseJwtToken(svc, clean);
     return decoded?.uid ? { uid: String(decoded.uid) } : null;
   } catch {
     return null;
@@ -1471,54 +1715,47 @@ function createR2PostPolicy({ accountId, accessKeyId, secretAccessKey, bucket, k
   };
 }
 export async function agoraCredentials(channel, uid, role) {
+  const cleanSecret = (raw: string) => raw.trim().replace(/^['"]+|['"]+$/g, '').trim();
   const [rawAppId, rawCertificate] = await Promise.all([
     readFirstSecret(['AGORA_APP_ID']),
     readFirstSecret(['AGORA_APP_CERTIFICATE']),
   ]);
-  // Normalize Railway secrets before signing. A trailing newline/space is enough to
-  // make Agora reject every token even though the variables look populated in Railway.
-  const appId = String(rawAppId || '').trim();
-  const certificate = String(rawCertificate || '').trim();
-  const safeRoomChannel = String(channel || '').trim();
-  const numericUid = Number(uid);
-
-  if (!appId || !certificate) {
-    throw new Error('Agora is not configured on the backend. Add AGORA_APP_ID and AGORA_APP_CERTIFICATE in Railway Variables.');
-  }
-  if (!/^[0-9a-fA-F]{32}$/.test(appId)) {
-    throw new Error('AGORA_APP_ID must be the 32-character hexadecimal App ID from the same Agora project as its App Certificate.');
-  }
-  if (!/^[0-9a-fA-F]{32}$/.test(certificate)) {
-    throw new Error('AGORA_APP_CERTIFICATE must be the 32-character hexadecimal certificate from the same Agora project as AGORA_APP_ID.');
-  }
-  if (!safeRoomChannel || safeRoomChannel.length > 64) {
-    throw new Error('Invalid Agora channel name.');
-  }
-  if (!Number.isSafeInteger(numericUid) || numericUid <= 0) {
-    throw new Error('Invalid Agora user ID; expected a positive integer.');
-  }
-
+  const appId = cleanSecret(rawAppId);
+  const certificate = cleanSecret(rawCertificate);
   const ttl = 3600;
-  const token = RtcTokenBuilder.buildTokenWithUid(
+  const token =
+    appId && certificate
+      ? RtcTokenBuilder.buildTokenWithUid(
+          appId,
+          certificate,
+          channel,
+          uid,
+          role === 'audience' ? RtcRole.SUBSCRIBER : RtcRole.PUBLISHER,
+          ttl,
+          ttl,
+        )
+      : null;
+  return {
     appId,
-    certificate,
-    safeRoomChannel,
-    numericUid,
-    role === 'audience' ? RtcRole.SUBSCRIBER : RtcRole.PUBLISHER,
-    ttl,
-    ttl,
-  );
-  if (typeof token !== 'string' || !token.trim()) {
-    throw new Error('Agora token generation failed. Verify the App ID and App Certificate belong to the same Agora project.');
-  }
-  return { appId, channel: safeRoomChannel, uid: numericUid, expiresIn: ttl, token };
+    channel,
+    uid,
+    expiresIn: ttl,
+    token: token || null,
+  };
 }
 export const handler = router({
   'GET /api/_healthcheck': [async () => json({ message: 'Success' })],
   'GET /api/integrations/status': [async () => {
     const names = await secrets.listSecretNames();
     const groups = [
-      ['FIREBASE_ADMIN_SERVICE_ACCOUNT_JSON'],
+      [
+        'FIREBASE_ADMIN_SERVICE_ACCOUNT_JSON',
+        'FIREBASE_SERVICE_ACCOUNT_JSON',
+        'FIREBASE_SERVICE_ACCOUNT',
+        'GOOGLE_SERVICE_ACCOUNT_JSON',
+        'FIREBASE_ADMIN_CREDENTIALS_JSON',
+        'FIREBASE_PRIVATE_KEY',
+      ],
       ['CLOUDFLARE_R2_ACCOUNT_ID', 'R2_ACCOUNT_ID'],
       ['CLOUDFLARE_R2_ACCESS_KEY_ID', 'R2_ACCESS_KEY_ID'],
       ['CLOUDFLARE_R2_SECRET_ACCESS_KEY', 'R2_SECRET_ACCESS_KEY'],
@@ -1527,19 +1764,53 @@ export const handler = router({
       ['AGORA_APP_ID'],
       ['AGORA_APP_CERTIFICATE'],
     ];
-    const missing = groups.filter(group => !group.some(name => names.includes(name))).map(group => group.join(' or '));
-    const [agoraAppId, agoraCertificate] = await Promise.all([
-      readFirstSecret(['AGORA_APP_ID']),
-      readFirstSecret(['AGORA_APP_CERTIFICATE']),
-    ]);
-    const agora = {
-      configured: Boolean(agoraAppId && agoraCertificate),
-      appIdValid: /^[0-9a-fA-F]{32}$/.test(String(agoraAppId || '').trim()),
-      certificateValid: /^[0-9a-fA-F]{32}$/.test(String(agoraCertificate || '').trim()),
-      // Never return the App Certificate or token from a public diagnostics endpoint.
-      appIdMasked: agoraAppId ? `${String(agoraAppId).trim().slice(0, 4)}…${String(agoraAppId).trim().slice(-4)}` : null,
-    };
-    return json({ configured: missing.length === 0, missing, agora, agoraReady: agora.configured && agora.appIdValid && agora.certificateValid });
+    const missing = groups.filter(group => !group.some(name => names.includes(name))).map(group => group[0]);
+    const svc = await services().catch(() => null);
+    const fallbackStatus = svc?.isFallback ? getDurableFallbackStatus() : null;
+    const probe = await agoraCredentials('health-probe-channel', 10001, 'publisher');
+    const hex32 = /^[0-9a-fA-F]{32}$/;
+    const rawCert = (await readFirstSecret(['AGORA_APP_CERTIFICATE'])).replace(/^['"]+|['"]+$/g, '').trim();
+    return json({
+      configured: missing.length === 0,
+      missing,
+      persistence: {
+        mode: svc?.persistenceMode || 'local_fallback',
+        durable: Boolean(svc && (!svc.isFallback || fallbackStatus?.r2Configured)),
+        projectId: svc?.projectId || PRIMARY_PROJECT_ID,
+        databaseId: svc?.databaseId || PRIMARY_DATABASE_ID,
+        credentialProjectId: adminCredentialProjectId || null,
+        adminProbeError: adminInitFailedReason ? adminInitFailedReason.slice(0, 180) : null,
+        recoveredReelsCount: r2ReelsRecoveredCount,
+        fallback: fallbackStatus
+          ? {
+              driver: fallbackStatus.driver,
+              hydrated: fallbackStatus.hydrated,
+              revision: fallbackStatus.revision,
+              documentCount: fallbackStatus.documentCount,
+              lastSavedAt: fallbackStatus.lastSavedAt,
+            }
+          : null,
+      },
+      agora: {
+        appIdValidHex32: hex32.test(probe.appId || ''),
+        certValidHex32: hex32.test(rawCert),
+        tokenGenerated: typeof probe.token === 'string' && probe.token.startsWith('007'),
+        sameAppIdAndCert: Boolean(probe.appId && rawCert && probe.appId === rawCert),
+      },
+    });
+  }],
+  'POST /api/super-admin/recover-r2-reels': [async (ctx) => {
+    try {
+      const caller = await verifiedUser(ctx);
+      if (!isSuperAdminEmail(caller.email)) {
+        return error('Super Admin access required.', 403);
+      }
+      const { db } = await services();
+      const result = await recoverReelsFromR2(db);
+      return json({ ok: true, ...result });
+    } catch (e) {
+      return error(e instanceof Error ? e.message : 'Could not recover reels from R2.', 500);
+    }
   }],
   'GET /api/levels/config': [async () => {
     try {
@@ -1991,6 +2262,7 @@ export const handler = router({
     const svc = await services().catch(() => null);
     const activeProjectId = svc?.projectId || adminProjectId || PRIMARY_PROJECT_ID;
     const activeDatabaseId = svc?.databaseId || resolveDatabaseId(activeProjectId);
+    const fallbackStatus = svc?.isFallback ? getDurableFallbackStatus() : null;
     return json({
       ok: true,
       projectId: activeProjectId,
@@ -1999,7 +2271,8 @@ export const handler = router({
       storageBucket: `${PRIMARY_PROJECT_ID}.firebasestorage.app`,
       oAuthClientId: '723931015485-qp013uftulftmkk56odo4em0166uk02b.apps.googleusercontent.com',
       androidPackageName: 'com.pardaisparty.app',
-      firestoreMode: svc && !svc.isFallback ? 'cloud_firestore' : 'local_fallback',
+      firestoreMode: svc?.persistenceMode || 'local_fallback',
+      durablePersistence: Boolean(svc && (!svc.isFallback || fallbackStatus?.r2Configured)),
     });
   }],
   'POST /api/auth/bootstrap': [async (ctx) => {
@@ -2007,6 +2280,24 @@ export const handler = router({
       const user = await verifiedUser(ctx);
       const svc = await services();
       const { db } = svc;
+      const body = (ctx.body || {}) as {
+        clientProfile?: {
+          displayName?: string;
+          username?: string;
+          bio?: string;
+          dateOfBirth?: string;
+          photoURL?: string;
+          coverURL?: string;
+        };
+      };
+      const cp = body.clientProfile && typeof body.clientProfile === 'object' ? body.clientProfile : null;
+      const safeClientDisplayName = String(cp?.displayName || '').trim().slice(0, 120);
+      const safeClientUsername = String(cp?.username || '').trim().replace(/[^a-zA-Z0-9_.-]/g, '').slice(0, 60);
+      const safeClientBio = String(cp?.bio || '').trim().slice(0, 500);
+      const safeClientDob = String(cp?.dateOfBirth || '').trim().slice(0, 32);
+      const safeClientPhoto = String(cp?.photoURL || '').trim().slice(0, 2048);
+      const safeClientCover = String(cp?.coverURL || '').trim().slice(0, 2048);
+
       const userRef = db.collection('ppUsers').doc(user.uid);
       const permanentPublicId = generatePermanentPublicId(user.uid);
       const now = new Date();
@@ -2019,12 +2310,12 @@ export const handler = router({
             uid: user.uid,
             publicId: permanentPublicId,
             email: user.email || '',
-            displayName: user.name || (user.email ? String(user.email).split('@')[0] : 'Pardais Member'),
-            username: 'pardais' + String(user.uid).slice(-6).toLowerCase(),
-            photoURL: user.picture || '',
-            coverURL: '',
-            bio: '',
-            dateOfBirth: '',
+            displayName: safeClientDisplayName || user.name || (user.email ? String(user.email).split('@')[0] : 'Pardais Member'),
+            username: safeClientUsername || 'pardais' + String(user.uid).slice(-6).toLowerCase(),
+            photoURL: safeClientPhoto || user.picture || '',
+            coverURL: safeClientCover || '',
+            bio: safeClientBio || '',
+            dateOfBirth: safeClientDob || '',
             accountStatus: 'active',
             coinBalance: 0,
             earningDiamonds: 0,
@@ -2055,6 +2346,12 @@ export const handler = router({
         if (!existing.uid) patch.uid = user.uid;
         if (!existing.email && user.email) patch.email = user.email;
         if (!existing.createdAt) patch.createdAt = now;
+        if (!existing.bio && safeClientBio) patch.bio = safeClientBio;
+        if (!existing.dateOfBirth && safeClientDob) patch.dateOfBirth = safeClientDob;
+        if (!existing.coverURL && safeClientCover) patch.coverURL = safeClientCover;
+        if ((!existing.photoURL || existing.photoURL === user.picture) && safeClientPhoto && !safeClientPhoto.startsWith('data:')) {
+          patch.photoURL = safeClientPhoto;
+        }
         tx.set(userRef, patch, { merge: true });
         return {
           ...existing,
@@ -2131,7 +2428,7 @@ export const handler = router({
         ok: true,
         isNewUser: Boolean(profileData.isNewUser),
         isSuperAdmin: isSuperAdminEmail(user.email),
-        firestoreMode: svc.isFallback ? 'local_fallback' : 'cloud_firestore',
+        firestoreMode: svc.persistenceMode || 'local_fallback',
         databaseId: svc.databaseId || resolveDatabaseId(adminProjectId),
         publicId: String(profileData.publicId || profileData.uniqueId || permanentPublicId),
         profile: {

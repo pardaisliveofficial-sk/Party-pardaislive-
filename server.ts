@@ -1,7 +1,19 @@
 import express, { type NextFunction, type Request, type Response } from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { handler, uploadReelViaServerProxy, uploadGiftMediaAsAdmin, fetchGiftMediaByParam, uploadChatMediaViaServerProxy, fetchChatMediaById, verifyRealtimeAuthToken, agoraCredentials } from './backend/index.ts';
+import {
+  handler,
+  uploadReelViaServerProxy,
+  uploadGiftMediaAsAdmin,
+  fetchGiftMediaByParam,
+  uploadChatMediaViaServerProxy,
+  fetchChatMediaById,
+  verifyRealtimeAuthToken,
+  isBackendInFallbackMode,
+  agoraCredentials,
+  warmupPersistenceOnStartup,
+  flushPersistenceBeforeShutdown,
+} from './backend/index.ts';
 import { mountRouter } from './backend/httpRouter.ts';
 import { attachRealtimeWebSocketServer, closeRealtimeWebSocketServer } from './backend/realtimeHub.ts';
 
@@ -20,11 +32,6 @@ const PREVIEW_UPSTREAM_API_BASE = String(
 ).trim().replace(/\/$/, '');
 
 async function shouldBridgeToRailwayPreview(req: Request): Promise<boolean> {
-  // A non-Railway preview must use the deployed Railway API as its source of truth,
-  // even when the preview happens to have working Firebase credentials. Otherwise
-  // API calls can be served by the preview's local backend (which often has no
-  // AGORA_APP_ID / AGORA_APP_CERTIFICATE), creating live rooms that cannot connect
-  // to Agora while the production Railway service is correctly configured.
   if (isRailwayRuntime) return false;
   if (process.env.DISABLE_PREVIEW_RAILWAY_BRIDGE === 'true') return false;
   if (!PREVIEW_UPSTREAM_API_BASE) return false;
@@ -33,7 +40,7 @@ async function shouldBridgeToRailwayPreview(req: Request): Promise<boolean> {
   if (host.includes('pardaisparty.soulverseapps.com') || host.includes('railway.app')) return false;
   const reqPath = String(req.originalUrl || req.url || '').split('?')[0];
   if (reqPath === '/api/_healthcheck' || reqPath === '/api/public/runtime-config') return false;
-  return true;
+  return isBackendInFallbackMode();
 }
 
 const AGORA_HEX_ID_RE = /^[0-9a-fA-F]{32}$/;
@@ -662,23 +669,39 @@ async function startServer() {
     console.log(`Pardais Party server listening on http://0.0.0.0:${PORT} (${isProduction ? 'production' : 'development'})`);
   });
 
+  // Hydrate durable cloud persistence and recover any existing R2 reels immediately on boot
+  // (only on the authoritative Railway backend or standalone runtime, never from a bridged preview)
+  const isAuthoritativeServer =
+    isRailwayRuntime || process.env.DISABLE_PREVIEW_RAILWAY_BRIDGE === 'true' || !PREVIEW_UPSTREAM_API_BASE;
+  if (isAuthoritativeServer) {
+    void warmupPersistenceOnStartup();
+  }
+
   // Attach real-time WebSocket hub for Active Chat, presence, typing, and instant Push Notifications
   attachRealtimeWebSocketServer(server, verifyRealtimeAuthToken);
 
-  // Graceful shutdown for Railway zero-downtime deploys
+  // Graceful shutdown for Railway zero-downtime deploys (flush all durable writes before exiting!)
   let shuttingDown = false;
   const shutdown = (signal: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
-    console.log(`Received ${signal}, shutting down Pardais Party server gracefully...`);
+    console.log(`Received ${signal}, flushing persistent data and shutting down Pardais Party server gracefully...`);
     closeRealtimeWebSocketServer();
-    server.close(() => {
-      process.exit(0);
-    });
-    setTimeout(() => {
+    const forceTimer = setTimeout(() => {
       console.error('Forced server exit after shutdown timeout.');
       process.exit(1);
-    }, 10000).unref();
+    }, 10000);
+    forceTimer.unref();
+
+    const flushTask = isAuthoritativeServer ? flushPersistenceBeforeShutdown() : Promise.resolve();
+    void Promise.race([
+      flushTask,
+      new Promise((resolve) => setTimeout(resolve, 6000)),
+    ]).finally(() => {
+      server.close(() => {
+        process.exit(0);
+      });
+    });
   };
 
   process.on('SIGTERM', () => shutdown('SIGTERM'));

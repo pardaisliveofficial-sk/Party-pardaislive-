@@ -146,19 +146,131 @@ export interface AgoraJoinCreds {
 
 const AGORA_APP_ID_HEX_RE = /^[0-9a-fA-F]{32}$/;
 
-function formatAgoraJoinError(err: unknown): string {
+function describeAgoraApCode(apCode: number): string {
+  const known: Record<number, string> = {
+    2010005: 'Invalid Agora App ID (code 2010005) — App ID not found in Agora Console. Update AGORA_APP_ID on server.',
+    2010006: 'Agora project or account is disabled/suspended (code 2010006). Check Agora Console status & billing.',
+    2010007: 'Invalid Agora channel name (code 2010007).',
+    2010008: 'Agora server internal error (code 2010008). Please retry.',
+    2010009: 'Agora token rejected (code 2010009) — AGORA_APP_CERTIFICATE does not match AGORA_APP_ID.',
+    2010010: 'Agora token timed out (code 2010010). Check server clock & retry.',
+    2010011: 'Agora project is inactive or suspended (code 2010011). Check Agora Console project status & billing.',
+    2010012: 'Agora account/project restricted or free quota reached (code 2010012). Check Agora Console billing.',
+    2010013: 'Agora token expired (code 2010013). Please retry.',
+    2010014: 'Agora project is in App-ID-only mode (code 2010014) — disable Primary Certificate mismatch.',
+    2010015: 'Agora project requires a valid token (code 2010015) — check AGORA_APP_CERTIFICATE on server.',
+    2010016: 'Agora channel user limit exceeded (code 2010016).',
+    2010017: 'Agora project is disabled or deleted in Agora Console (code 2010017).',
+    2010018: 'Agora region restricted (code 2010018).',
+    2010019: 'Agora cannot allocate service in this region (code 2010019).',
+    2010020: 'Agora token privilege rejected (code 2010020) — check project security settings in Agora Console.',
+    2010021: 'Agora project suspended or unpaid balance (code 2010021) — check Agora Console billing.',
+    2010025: 'Agora project restricted by security/domain rules (code 2010025) — check Agora Console settings.',
+  };
+  if (known[apCode]) return known[apCode];
+  return `Agora server rejected voice join (code ${apCode}). Check AGORA_APP_ID, AGORA_APP_CERTIFICATE & project status in Agora Console.`;
+}
+
+async function probeAgoraGatewayCode(c: {
+  appId: string;
+  channel: string;
+  token: string | null;
+  uid: number | null;
+}): Promise<{ apCode?: number; httpStatus?: number; networkError?: boolean }> {
+  if (!AGORA_APP_ID_HEX_RE.test(c.appId) || !c.channel) return {};
+  const endpoints = [
+    'https://webrtc2-ap-web-1.agora.io/api/v2/transpond/webrtc?v=2',
+    'https://webrtc2-2.ap.sd-rtn.com/api/v2/transpond/webrtc?v=2',
+  ];
+  for (const url of endpoints) {
+    try {
+      const fd = new FormData();
+      fd.append(
+        'request',
+        JSON.stringify({
+          appid: c.appId,
+          client_ts: Date.now(),
+          opid: Math.floor(Math.random() * 1e12),
+          sid: `diag${Math.random().toString(16).slice(2, 10)}`,
+          request_bodies: [
+            {
+              uri: 22,
+              buffer: {
+                cname: c.channel,
+                detail: { 11: 'GLOBAL', 17: '1', 22: 'GLOBAL' },
+                key: c.token || undefined,
+                service_ids: [11],
+                uid: c.uid || 0,
+              },
+            },
+          ],
+        }),
+      );
+      const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = ctrl ? window.setTimeout(() => ctrl.abort(), 5000) : null;
+      const resp = await fetch(url, {
+        method: 'POST',
+        body: fd,
+        signal: ctrl?.signal,
+      });
+      if (timer !== null) window.clearTimeout(timer);
+      if (!resp.ok) {
+        return { httpStatus: resp.status };
+      }
+      const data = await resp.json().catch(() => null);
+      const bodies = Array.isArray(data?.response_body) ? data.response_body : [];
+      for (const item of bodies) {
+        const codeNum = Number(item?.buffer?.code);
+        if (Number.isFinite(codeNum) && codeNum !== 0) {
+          return { apCode: codeNum, httpStatus: resp.status };
+        }
+      }
+      return { httpStatus: resp.status };
+    } catch {
+      // Try next AP endpoint
+    }
+  }
+  return { networkError: true };
+}
+
+function formatAgoraJoinError(err: unknown, probedCode?: number): string {
+  if (typeof probedCode === 'number' && probedCode !== 0) {
+    return describeAgoraApCode(probedCode);
+  }
   const e = err as any;
   const code = String(e?.code || '').trim();
   const msg = String(e?.message || '').trim();
   const combined = `${code} ${msg}`.toLowerCase();
-  if (combined.includes('dynamic use static key') || combined.includes('invalid token') || combined.includes('token_expired')) {
-    return 'Agora voice token rejected — check AGORA_APP_ID / AGORA_APP_CERTIFICATE on server.';
+  if (combined.includes('no active status')) {
+    return 'Agora project is inactive or suspended — check your Agora Console project status & billing.';
   }
-  if (combined.includes('invalid_params') || combined.includes('invalid appid') || combined.includes('invalid vendor key')) {
+  if (combined.includes('invalid vendor key') || combined.includes('can not find appid') || combined.includes('invalid appid')) {
+    return 'Invalid Agora App ID on server — verify AGORA_APP_ID in Railway & Agora Console.';
+  }
+  if (
+    combined.includes('dynamic use static key') ||
+    combined.includes('static use dynamic key') ||
+    combined.includes('invalid token') ||
+    combined.includes('authorized failed') ||
+    combined.includes('token_expired') ||
+    combined.includes('dynamic key expired')
+  ) {
+    return 'Agora voice token rejected — verify AGORA_APP_ID & AGORA_APP_CERTIFICATE match in Agora Console.';
+  }
+  if (combined.includes('forbidden') && combined.includes('area')) {
+    return 'Agora voice service is restricted in this region in Agora Console.';
+  }
+  if (combined.includes('flag: 4096') && combined.includes('unknown error')) {
+    return 'Agora server rejected voice join (flag 4096) — check Agora Console project status, billing & credentials.';
+  }
+  if (combined.includes('invalid_params')) {
     return 'Invalid Agora App ID or channel configuration on server.';
   }
-  if (combined.includes('timed out') || combined.includes('gateway') || combined.includes('network')) {
+  if (combined.includes('timed out') || combined.includes('network') || combined.includes('ws_abort')) {
     return 'Could not reach Agora voice server over this network. Please tap Mic to retry.';
+  }
+  if (combined.includes('can_not_get_gateway_server')) {
+    return `Agora gateway rejected connection (${msg || code}). Check Agora Console credentials & project status.`;
   }
   return msg || code || 'Could not connect to live voice server.';
 }
@@ -169,7 +281,7 @@ function formatAgoraJoinError(err: unknown): string {
  * 2) Preview-bridge Railway Agora gateway/project rejections (automatic local fallbackRtc failover)
  * 3) Stale/expired token (via optional refreshCreds callback)
  * 4) Static-key / App-ID-only testing-mode Agora projects (tokenless fallback)
- * 5) Mobile carrier / corporate / iframe UDP & gateway blocks (Cloud Proxy TLS 443 fallback)
+ * 5) Mobile carrier / corporate / firewall blocks (Cloud Proxy mode 5 TCP/TLS 443 + mode 3 UDP)
  */
 export async function joinAgoraChannelSafely(
   client: IAgoraRTCClient,
@@ -183,11 +295,11 @@ export async function joinAgoraChannelSafely(
   | { ok: true; uid: number | string; usedCreds: { appId: string; channel: string; token: string | null; uid: number | null } }
   | { ok: false; message: string; rawError: unknown }
 > {
-  const timeoutMs = options?.timeoutMs ?? 9500;
+  const timeoutMs = options?.timeoutMs ?? 9000;
   let activeCreds: AgoraJoinCreds = { ...creds };
 
   const normalizeCreds = (c: { appId?: string; channel?: string; token?: string | null; uid?: number | string | null }) => {
-    const appId = String(c.appId || '').trim();
+    const appId = String(c.appId || '').trim().replace(/^['"]+|['"]+$/g, '').trim();
     const channel = String(c.channel || '').trim();
     const rawToken = typeof c.token === 'string' ? c.token.trim() : '';
     const token: string | null = rawToken ? rawToken : null;
@@ -198,7 +310,7 @@ export async function joinAgoraChannelSafely(
 
   const attemptJoin = async (
     c: { appId: string; channel: string; token: string | null; uid: number | null },
-    useCloudProxy = false,
+    proxyMode: 0 | 3 | 5 = 0,
   ) => {
     if (!c.appId || !c.channel) {
       throw new Error('Missing Agora App ID or room channel from server.');
@@ -217,10 +329,9 @@ export async function joinAgoraChannelSafely(
       await client.setClientRole(options.role).catch(() => undefined);
     }
     try {
-      if (useCloudProxy) {
-        (client as any).startProxyServer?.(3);
-      } else {
-        (client as any).stopProxyServer?.();
+      (client as any).stopProxyServer?.();
+      if (proxyMode === 3 || proxyMode === 5) {
+        (client as any).startProxyServer?.(proxyMode);
       }
     } catch {
       // Ignore if proxy API is unavailable
@@ -234,6 +345,7 @@ export async function joinAgoraChannelSafely(
     return assignedUid;
   };
 
+  let primaryErr: unknown = null;
   let lastErr: unknown = null;
   const primary = normalizeCreds(activeCreds);
   const initialFallback = activeCreds.fallbackRtc ? normalizeCreds(activeCreds.fallbackRtc) : null;
@@ -241,23 +353,25 @@ export async function joinAgoraChannelSafely(
   // Attempt 1: Standard direct join with primary credentials (if App ID format is valid)
   if (AGORA_APP_ID_HEX_RE.test(primary.appId)) {
     try {
-      const uid = await attemptJoin(primary, false);
+      const uid = await attemptJoin(primary, 0);
       return { ok: true, uid, usedCreds: primary };
     } catch (err1) {
+      primaryErr = err1;
       lastErr = err1;
     }
   } else {
-    lastErr = new Error('Invalid primary Agora App ID format.');
+    primaryErr = new Error('Invalid primary Agora App ID format.');
+    lastErr = primaryErr;
   }
 
-  // Attempt 2: Fast failover to local fallbackRtc if primary gateway rejected the request (e.g., flag: 4096 unknown error)
+  // Attempt 2: Fast failover to local fallbackRtc if primary gateway rejected the request
   if (
     initialFallback &&
     AGORA_APP_ID_HEX_RE.test(initialFallback.appId) &&
     (initialFallback.appId !== primary.appId || initialFallback.token !== primary.token)
   ) {
     try {
-      const uid = await attemptJoin(initialFallback, false);
+      const uid = await attemptJoin(initialFallback, 0);
       return { ok: true, uid, usedCreds: initialFallback };
     } catch (errFb) {
       lastErr = errFb;
@@ -282,7 +396,7 @@ export async function joinAgoraChannelSafely(
         const fresh = normalizeCreds(activeCreds);
         if (AGORA_APP_ID_HEX_RE.test(fresh.appId) && (fresh.token !== primary.token || fresh.appId !== primary.appId)) {
           try {
-            const uid = await attemptJoin(fresh, false);
+            const uid = await attemptJoin(fresh, 0);
             return { ok: true, uid, usedCreds: fresh };
           } catch (errFresh) {
             lastErr = errFresh;
@@ -295,7 +409,7 @@ export async function joinAgoraChannelSafely(
           (!initialFallback || freshFallback.token !== initialFallback.token || freshFallback.appId !== initialFallback.appId)
         ) {
           try {
-            const uid = await attemptJoin(freshFallback, false);
+            const uid = await attemptJoin(freshFallback, 0);
             return { ok: true, uid, usedCreds: freshFallback };
           } catch (errFreshFb) {
             lastErr = errFreshFb;
@@ -307,9 +421,9 @@ export async function joinAgoraChannelSafely(
     }
   }
 
-  const errBeforeTokenless = `${String((lastErr as any)?.code || '')} ${String((lastErr as any)?.message || '')}`.toLowerCase();
+  const errBeforeTokenless = `${String((primaryErr as any)?.code || '')} ${String((primaryErr as any)?.message || '')} ${String((lastErr as any)?.message || '')}`.toLowerCase();
 
-  // Attempt 4: Tokenless fallback for Static-Key / App-ID-only projects (also covers opaque 4096 unknown gateway rejections)
+  // Attempt 4: Tokenless fallback for Static-Key / App-ID-only projects
   if (
     errBeforeTokenless.includes('dynamic use static key') ||
     errBeforeTokenless.includes('static key') ||
@@ -324,26 +438,28 @@ export async function joinAgoraChannelSafely(
     for (const candidate of tokenlessCandidates) {
       try {
         const tokenless = { ...candidate, token: null };
-        const uid = await attemptJoin(tokenless, false);
+        const uid = await attemptJoin(tokenless, 0);
         return { ok: true, uid, usedCreds: tokenless };
-      } catch (errTok) {
-        lastErr = errTok;
+      } catch {
+        // Keep primaryErr intact if tokenless mode is rejected
       }
     }
   }
 
-  // Attempt 5: Network / mobile carrier / firewall fallback via Agora Cloud Proxy (TLS 443)
+  // Attempt 5: Network / mobile carrier / firewall fallback via Agora Cloud Proxy (mode 5 = TLS 443 TCP, mode 3 = UDP)
   const proxyCandidates = [
     ...(activeCreds.fallbackRtc ? [normalizeCreds(activeCreds.fallbackRtc)] : []),
     normalizeCreds(activeCreds),
   ].filter((c, idx, arr) => AGORA_APP_ID_HEX_RE.test(c.appId) && arr.findIndex((x) => x.appId === c.appId && x.token === c.token) === idx);
 
-  for (const candidate of proxyCandidates) {
-    try {
-      const uid = await attemptJoin(candidate, true);
-      return { ok: true, uid, usedCreds: candidate };
-    } catch (errProxy) {
-      lastErr = errProxy;
+  for (const proxyMode of [5, 3] as const) {
+    for (const candidate of proxyCandidates) {
+      try {
+        const uid = await attemptJoin(candidate, proxyMode);
+        return { ok: true, uid, usedCreds: candidate };
+      } catch {
+        // Do not overwrite primaryErr with proxy-disabled / timeout errors
+      }
     }
   }
 
@@ -353,12 +469,31 @@ export async function joinAgoraChannelSafely(
     // Ignore
   }
 
-  console.warn('[Agora] All channel join recovery attempts failed:', formatAgoraJoinError(lastErr));
+  // Probe the exact raw numeric Agora AP status code when SDK returned opaque "unknown error"
+  const decisiveErr = primaryErr || lastErr;
+  const decisiveText = `${String((decisiveErr as any)?.code || '')} ${String((decisiveErr as any)?.message || '')}`.toLowerCase();
+  let probedCode: number | undefined;
+  if (decisiveText.includes('can_not_get_gateway_server') || decisiveText.includes('unknown error')) {
+    const probeTarget = AGORA_APP_ID_HEX_RE.test(primary.appId)
+      ? primary
+      : initialFallback && AGORA_APP_ID_HEX_RE.test(initialFallback.appId)
+        ? initialFallback
+        : null;
+    if (probeTarget) {
+      const probeRes = await probeAgoraGatewayCode(probeTarget);
+      if (probeRes.apCode) {
+        probedCode = probeRes.apCode;
+      }
+    }
+  }
+
+  const finalMessage = formatAgoraJoinError(decisiveErr, probedCode);
+  console.warn('[Agora] Channel join failed:', finalMessage, { probedCode, primaryErr: decisiveErr });
 
   return {
     ok: false,
-    message: formatAgoraJoinError(lastErr),
-    rawError: lastErr,
+    message: finalMessage,
+    rawError: decisiveErr,
   };
 }
 

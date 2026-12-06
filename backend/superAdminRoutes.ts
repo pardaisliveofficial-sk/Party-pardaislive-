@@ -1214,6 +1214,16 @@ export function createSuperAdminRoutes({ verifiedUser, services, databaseId }: D
         }
         const { db } = await services();
         if (action === 'delete') {
+          const existingSnap = await db.collection('ppReels').doc(reelId).get().catch(() => null);
+          const objectKey = String(existingSnap?.data?.()?.objectKey || '').trim();
+          if (objectKey) {
+            await db.collection('ppDeletedReelKeys').doc(reelId).set({
+              reelId,
+              objectKey,
+              deletedBy: admin.email || admin.uid || 'super_admin',
+              deletedAt: new Date(),
+            }, { merge: true }).catch(() => undefined);
+          }
           await db.collection('ppReels').doc(reelId).delete();
         } else {
           await db.collection('ppReels').doc(reelId).set(

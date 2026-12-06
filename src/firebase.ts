@@ -20,11 +20,12 @@ import {
 import {
   doc,
   getDoc,
-  getDocFromServer,
   getFirestore,
+  initializeFirestore,
   serverTimestamp,
   setDoc,
   updateDoc,
+  type Firestore,
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 import { api } from './lib/apiClient';
@@ -37,10 +38,16 @@ function resolveClientDatabaseId(): string {
   return String(firebaseConfig.firestoreDatabaseId || '').trim();
 }
 
-function getFirestoreInstance(databaseId: string) {
-  return !databaseId || databaseId === '(default)'
-    ? getFirestore(app)
-    : getFirestore(app, databaseId);
+function getFirestoreInstance(databaseId: string): Firestore {
+  const normalizedDbId = !databaseId || databaseId === '(default)' ? undefined : databaseId;
+  try {
+    // Auto-detect long-polling prevents 10s WebChannel timeouts on mobile carrier NATs, proxies, and embedded iframes
+    return normalizedDbId
+      ? initializeFirestore(app, { experimentalAutoDetectLongPolling: true }, normalizedDbId)
+      : initializeFirestore(app, { experimentalAutoDetectLongPolling: true });
+  } catch {
+    return normalizedDbId ? getFirestore(app, normalizedDbId) : getFirestore(app);
+  }
 }
 
 let activeDatabaseId = resolveClientDatabaseId();
@@ -124,16 +131,8 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
-async function testConnection() {
-  try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
-    }
-  }
-}
-void testConnection();
+// Client Firestore connectivity is validated lazily on authenticated user reads (ensureUserProfile / ppUserMedia)
+// instead of forcing an unauthenticated cold-start getDocFromServer probe that stalls on mobile networks.
 
 const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
@@ -411,9 +410,46 @@ function isBrokenLegacyR2Url(url: string): boolean {
   return Boolean(clean && (clean.includes('r2.cloudflarestorage.com') || clean.includes('.r2.dev/')));
 }
 
+function withSoftTimeout<T>(promise: Promise<T>, timeoutMs: number, fallback: T): Promise<T> {
+  return new Promise<T>((resolve) => {
+    let settled = false;
+    const timer =
+      typeof window !== 'undefined'
+        ? window.setTimeout(() => {
+            if (!settled) {
+              settled = true;
+              resolve(fallback);
+            }
+          }, timeoutMs)
+        : null;
+    promise
+      .then((value) => {
+        if (!settled) {
+          settled = true;
+          if (timer !== null) window.clearTimeout(timer);
+          resolve(value);
+        }
+      })
+      .catch(() => {
+        if (!settled) {
+          settled = true;
+          if (timer !== null) window.clearTimeout(timer);
+          resolve(fallback);
+        }
+      });
+  });
+}
+
 export async function ensureUserProfile(user: User): Promise<Record<string, any>> {
-  // Always load permanent Firestore-stored avatar & cover alongside server bootstrap + ppUsers
-  // so user-chosen photos NEVER disappear or revert across logouts, device changes, or updates.
+  const emptyMedia: LoadedProfileMedia = {
+    avatarDataUrl: '',
+    avatarVersion: '',
+    coverDataUrl: '',
+    coverVersion: '',
+  };
+
+  // Run backend bootstrap and client Firestore profile/media reads in parallel with a soft timeout
+  // so login is instant even when Firestore WebChannel/long-polling is slow on mobile networks.
   const [bootstrapResult, firestoreProfileSnap, firestoreMedia] = await Promise.all([
     (async () => {
       for (let attempt = 1; attempt <= 2; attempt++) {
@@ -442,20 +478,44 @@ export async function ensureUserProfile(user: User): Promise<Record<string, any>
       }
       return null;
     })(),
-    getDoc(doc(db, 'ppUsers', user.uid)).catch(() => null),
-    loadProfileMediaFromFirestore(user.uid),
+    withSoftTimeout(getDoc(doc(db, 'ppUsers', user.uid)), 3500, null),
+    withSoftTimeout(loadProfileMediaFromFirestore(user.uid), 3500, emptyMedia),
   ]);
 
   const path = `ppUsers/${user.uid}`;
   const profileRef = doc(db, 'ppUsers', user.uid);
+  const firestoreResponded = firestoreProfileSnap !== null;
   let directData: Record<string, any> | null = firestoreProfileSnap?.exists()
     ? (firestoreProfileSnap.data() as Record<string, any>)
     : null;
 
+  // If client Firestore had saved display details (name/username/bio/cover) and the backend doc is fresh,
+  // sync only non-privileged display metadata in the background (never coins/levels/history).
+  if (directData && bootstrapResult?.isNewUser) {
+    const clientProfileHint = {
+      displayName: String(directData.displayName || '').trim(),
+      username: String(directData.username || '').trim(),
+      bio: String(directData.bio || '').trim(),
+      dateOfBirth: String(directData.dateOfBirth || '').trim(),
+      photoURL: isBrokenLegacyR2Url(String(directData.photoURL || '')) ? '' : String(directData.photoURL || '').trim(),
+      coverURL: isBrokenLegacyR2Url(String(directData.coverURL || '')) ? '' : String(directData.coverURL || '').trim(),
+    };
+    void user
+      .getIdToken()
+      .then((token) =>
+        api.post(
+          '/api/auth/bootstrap',
+          { firebaseToken: token, clientProfile: clientProfileHint },
+          { Authorization: `Bearer ${token}` }
+        )
+      )
+      .catch(() => undefined);
+  }
+
   const suggestedUsername = sanitizeUsername('', user.uid);
 
-  if (!directData) {
-    // Only create ppUsers doc when it genuinely does not exist in Firestore yet.
+  if (!directData && firestoreResponded) {
+    // Only create ppUsers doc when Firestore confirmed it genuinely does not exist yet.
     const initialPhoto =
       firestoreMedia.avatarDataUrl
         ? `/api/profile/media/${encodeURIComponent(user.uid)}/avatar?v=${encodeURIComponent(firestoreMedia.avatarVersion || '1')}`
@@ -479,14 +539,14 @@ export async function ensureUserProfile(user: User): Promise<Record<string, any>
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
-      const created = await getDoc(profileRef);
-      directData = (created.data() as Record<string, any>) ?? {};
+      const created = await withSoftTimeout(getDoc(profileRef), 2500, null);
+      directData = (created?.data() as Record<string, any>) ?? {};
     } catch (error) {
       if (!bootstrapResult) {
         handleFirestoreError(error, OperationType.CREATE, path);
       }
     }
-  } else if (!String(directData.username ?? '').trim()) {
+  } else if (directData && !String(directData.username ?? '').trim()) {
     try {
       await updateDoc(profileRef, {
         username: suggestedUsername,
