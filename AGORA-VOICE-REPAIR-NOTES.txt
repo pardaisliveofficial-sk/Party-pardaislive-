@@ -1,11 +1,12 @@
 PARDAIS PARTY — AGORA VOICE REPAIR NOTES
 
 What was changed
-1. Backend now trims Agora environment variables before use and validates the App ID and App Certificate format.
-2. Backend now fails with an actionable API error if either Agora credential is missing/invalid, instead of returning an empty token that later fails as a generic RTC connection error.
-3. Backend validates the channel and positive numeric UID before token signing.
-4. GET /api/integrations/status now reports safe Agora readiness diagnostics (configured, App ID format, certificate format, masked App ID). It never returns the App Certificate or a token.
-5. .env.example documents that both credentials must belong to the same Agora Console project.
+1. AI Studio / run.app preview API requests now always bridge to the live Railway backend (unless explicitly disabled), rather than bridging only when local Firebase is in fallback mode. This prevents preview-local API calls from creating live sessions without Railway Agora credentials.
+2. Backend now trims Agora environment variables before use and validates the App ID and App Certificate format.
+3. Backend now fails with an actionable API error if either Agora credential is missing/invalid, instead of returning an empty token that later fails as a generic RTC connection error.
+4. Backend validates the channel and positive numeric UID before token signing.
+5. GET /api/integrations/status now reports safe Agora readiness diagnostics (configured, App ID format, certificate format, masked App ID). It never returns the App Certificate or a token.
+6. .env.example documents that both credentials must belong to the same Agora Console project.
 
 REQUIRED RAILWAY CONFIGURATION
 - AGORA_APP_ID = 32-character App ID from Agora Console
@@ -21,3 +22,9 @@ AFTER DEPLOYMENT
 
 IMPORTANT LIMITATION
 This source-only repair cannot verify the live Railway secrets, Agora project status, account billing/activation, or carrier firewall. If the diagnostics are all true but the RTC join still times out, inspect the browser console / Agora SDK error code and test another network (Wi-Fi vs mobile data). The screenshot's network message alone does not prove the Agora credentials are correct.
+
+
+PREVIEW ROUTING FIX
+- The screenshot URL uses a *.run.app preview host. Those requests now route to https://api.pardaisparty.soulverseapps.com for application APIs, including /api/live/start, /api/live/join, and Agora credential generation.
+- Production frontend/API domains and Railway runtime are not bridged.
+- To intentionally disable preview-to-Railway routing for local development, set DISABLE_PREVIEW_RAILWAY_BRIDGE=true.

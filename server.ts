@@ -1,7 +1,7 @@
 import express, { type NextFunction, type Request, type Response } from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { handler, uploadReelViaServerProxy, uploadGiftMediaAsAdmin, fetchGiftMediaByParam, uploadChatMediaViaServerProxy, fetchChatMediaById, verifyRealtimeAuthToken, isBackendInFallbackMode, agoraCredentials } from './backend/index.ts';
+import { handler, uploadReelViaServerProxy, uploadGiftMediaAsAdmin, fetchGiftMediaByParam, uploadChatMediaViaServerProxy, fetchChatMediaById, verifyRealtimeAuthToken, agoraCredentials } from './backend/index.ts';
 import { mountRouter } from './backend/httpRouter.ts';
 import { attachRealtimeWebSocketServer, closeRealtimeWebSocketServer } from './backend/realtimeHub.ts';
 
@@ -20,6 +20,11 @@ const PREVIEW_UPSTREAM_API_BASE = String(
 ).trim().replace(/\/$/, '');
 
 async function shouldBridgeToRailwayPreview(req: Request): Promise<boolean> {
+  // A non-Railway preview must use the deployed Railway API as its source of truth,
+  // even when the preview happens to have working Firebase credentials. Otherwise
+  // API calls can be served by the preview's local backend (which often has no
+  // AGORA_APP_ID / AGORA_APP_CERTIFICATE), creating live rooms that cannot connect
+  // to Agora while the production Railway service is correctly configured.
   if (isRailwayRuntime) return false;
   if (process.env.DISABLE_PREVIEW_RAILWAY_BRIDGE === 'true') return false;
   if (!PREVIEW_UPSTREAM_API_BASE) return false;
@@ -28,7 +33,7 @@ async function shouldBridgeToRailwayPreview(req: Request): Promise<boolean> {
   if (host.includes('pardaisparty.soulverseapps.com') || host.includes('railway.app')) return false;
   const reqPath = String(req.originalUrl || req.url || '').split('?')[0];
   if (reqPath === '/api/_healthcheck' || reqPath === '/api/public/runtime-config') return false;
-  return isBackendInFallbackMode();
+  return true;
 }
 
 const AGORA_HEX_ID_RE = /^[0-9a-fA-F]{32}$/;
