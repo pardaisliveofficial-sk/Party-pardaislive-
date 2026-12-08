@@ -62,6 +62,9 @@ service cloud.firestore {
           'coverStorage',
           'bio',
           'dateOfBirth',
+          'countryCode',
+          'countryName',
+          'language',
           'accountStatus',
           'createdAt',
           'updatedAt'
@@ -89,6 +92,9 @@ service cloud.firestore {
         && isOptionalString(data, 'coverStorage', 32)
         && isOptionalString(data, 'bio', 500)
         && isOptionalString(data, 'dateOfBirth', 32)
+        && (!('countryCode' in data) || (data.countryCode is string && data.countryCode.size() <= 8 && (data.countryCode == '' || data.countryCode.matches('^[A-Z]{2}$'))))
+        && isOptionalString(data, 'countryName', 80)
+        && isOptionalString(data, 'language', 16)
         && data.accountStatus is string
         && data.accountStatus.size() <= 32
         && data.accountStatus in ['active', 'deletion_pending']
@@ -120,6 +126,9 @@ service cloud.firestore {
         && isOptionalString(data, 'coverStorage', 32)
         && isOptionalString(data, 'bio', 500)
         && isOptionalString(data, 'dateOfBirth', 32)
+        && (!('countryCode' in data) || (data.countryCode is string && data.countryCode.size() <= 8 && (data.countryCode == '' || data.countryCode.matches('^[A-Z]{2}$'))))
+        && isOptionalString(data, 'countryName', 80)
+        && isOptionalString(data, 'language', 16)
         && data.accountStatus is string
         && data.accountStatus in ['active', 'deletion_pending']
         && data.updatedAt is timestamp;
@@ -204,6 +213,9 @@ service cloud.firestore {
             'coverStorage',
             'bio',
             'dateOfBirth',
+            'countryCode',
+            'countryName',
+            'language',
             'updatedAt'
           ])
         );

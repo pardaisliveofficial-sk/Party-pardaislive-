@@ -8,10 +8,16 @@ export interface SafepayCoinPackage {
   label: string;
   priceLabel: string;
   popular?: boolean;
+  isCustom?: boolean;
 }
 
 // Canonical server-side pricing table (Rs. 1 = 10 Coins; 10,000 Coins = Rs. 1,000).
-// Prices and coin amounts are ALWAYS resolved on the server from packageId.
+// Prices and coin amounts are ALWAYS resolved and validated on the server.
+export const SAFEPAY_COINS_PER_PKR = 10;
+export const SAFEPAY_MIN_CUSTOM_COINS = 1000; // Rs. 100 minimum
+export const SAFEPAY_MAX_CUSTOM_COINS = 5_000_000; // Rs. 500,000 maximum
+export const SAFEPAY_CUSTOM_COIN_STEP = 10; // Exact whole PKR amount
+
 export const SAFEPAY_COIN_PACKAGES: readonly SafepayCoinPackage[] = [
   { id: 'pkg_5000', coins: 5000, amountPkr: 500, amountPaisas: 50000, label: '5,000', priceLabel: 'Rs. 500' },
   { id: 'pkg_10000', coins: 10000, amountPkr: 1000, amountPaisas: 100000, label: '10,000', priceLabel: 'Rs. 1,000', popular: true },
@@ -31,6 +37,70 @@ export function findSafepayCoinPackage(packageIdOrCoins: string | number | undef
     return SAFEPAY_COIN_PACKAGES.find((pkg) => pkg.coins === numeric) || null;
   }
   return null;
+}
+
+export function resolveSafepayCoinPurchase(input: {
+  packageId?: string;
+  customCoins?: number | string;
+  coins?: number | string;
+}): { ok: true; pkg: SafepayCoinPackage } | { ok: false; error: string } {
+  const rawPackageId = String(input.packageId || '').trim();
+  if (rawPackageId && rawPackageId !== 'custom') {
+    const preset = SAFEPAY_COIN_PACKAGES.find((pkg) => pkg.id === rawPackageId);
+    if (!preset) {
+      return { ok: false, error: 'Please select a valid official Coin package.' };
+    }
+    return { ok: true, pkg: preset };
+  }
+
+  const rawCustom = input.customCoins !== undefined ? input.customCoins : input.coins;
+  if (rawCustom === undefined || rawCustom === null || String(rawCustom).trim() === '') {
+    return { ok: false, error: 'Please enter a valid custom Coin amount.' };
+  }
+
+  const normalized = String(rawCustom).replace(/,/g, '').trim();
+  if (!/^\d+$/.test(normalized)) {
+    return { ok: false, error: 'Custom Coins must be a whole number.' };
+  }
+  const parsedCoins = Number(normalized);
+  if (!Number.isSafeInteger(parsedCoins) || parsedCoins < SAFEPAY_MIN_CUSTOM_COINS) {
+    return {
+      ok: false,
+      error: `Minimum custom purchase is ${SAFEPAY_MIN_CUSTOM_COINS.toLocaleString()} Coins (Rs. ${(SAFEPAY_MIN_CUSTOM_COINS / SAFEPAY_COINS_PER_PKR).toLocaleString()}).`,
+    };
+  }
+  if (parsedCoins > SAFEPAY_MAX_CUSTOM_COINS) {
+    return {
+      ok: false,
+      error: `Maximum custom purchase is ${SAFEPAY_MAX_CUSTOM_COINS.toLocaleString()} Coins (Rs. ${(SAFEPAY_MAX_CUSTOM_COINS / SAFEPAY_COINS_PER_PKR).toLocaleString()}).`,
+    };
+  }
+  if (parsedCoins % SAFEPAY_CUSTOM_COIN_STEP !== 0) {
+    return {
+      ok: false,
+      error: `Custom Coins must be a multiple of ${SAFEPAY_CUSTOM_COIN_STEP} (${SAFEPAY_COINS_PER_PKR} Coins = Rs. 1).`,
+    };
+  }
+
+  const matchingPreset = SAFEPAY_COIN_PACKAGES.find((pkg) => pkg.coins === parsedCoins);
+  if (matchingPreset && rawPackageId !== 'custom') {
+    return { ok: true, pkg: matchingPreset };
+  }
+
+  const amountPkr = parsedCoins / SAFEPAY_COINS_PER_PKR;
+  const amountPaisas = amountPkr * 100;
+  return {
+    ok: true,
+    pkg: {
+      id: `custom_${parsedCoins}`,
+      coins: parsedCoins,
+      amountPkr,
+      amountPaisas,
+      label: parsedCoins.toLocaleString(),
+      priceLabel: `Rs. ${amountPkr.toLocaleString()}`,
+      isCustom: true,
+    },
+  };
 }
 
 export type SafepayEnvironment = 'sandbox' | 'production';

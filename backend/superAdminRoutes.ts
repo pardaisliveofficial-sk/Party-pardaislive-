@@ -10,6 +10,11 @@ import {
 } from './levelEconomy.ts';
 import { dispatchNotification } from './realtimeHub.ts';
 import {
+  getCountryName,
+  normalizeCountryCode,
+  normalizeLanguageCode,
+} from '../src/lib/localeCatalog.ts';
+import {
   isValidWithdrawStatus,
   validateWithdrawTransition,
 } from './walletEconomy.ts';
@@ -24,6 +29,13 @@ import {
   ensureDefaultGiftsSeeded,
   normalizeGiftDoc,
 } from './giftCatalog.ts';
+import {
+  clampEntryOpacity,
+  clampEntryVolume,
+  detectEntryAnimationType,
+  ensureDefaultEntryEffectsSeeded,
+  normalizeEntryEffectDoc,
+} from './entryEffectCatalog.ts';
 
 export const SUPER_ADMIN_EMAILS = new Set<string>([
   'saifkhokhar657@gmail.com',
@@ -54,7 +66,18 @@ const DEFAULT_APP_SETTINGS = {
   liveEnabled: true,
   partyEnabled: true,
   reelsEnabled: true,
+  storiesEnabled: true,
   dailyCheckinEnabled: true,
+  vipEntryBannersEnabled: true,
+  entryAnimationsEnabled: true,
+  profileFlagsEnabled: true,
+  customCoinsEnabled: true,
+  minCustomCoins: 1000,
+  maxCustomCoins: 5000000,
+  pkRankingsEnabled: true,
+  agencyRankingsEnabled: true,
+  defaultLanguage: 'en',
+  defaultCountryCode: 'PK',
   shareEarnRewardDiamonds: 500,
   minWithdrawDiamonds: 10000,
   withdrawDiamondsPerPkr: 10,
@@ -287,6 +310,21 @@ export function createSuperAdminRoutes({ verifiedUser, services, databaseId }: D
       }
     }],
 
+    'GET /api/entry-effects/catalog': [async () => {
+      try {
+        const { db } = await services();
+        await ensureDefaultEntryEffectsSeeded(db);
+        const snap = await db.collection('ppEntryEffects').limit(150).get();
+        const effects = snap.docs
+          .map((d: any) => normalizeEntryEffectDoc(d.id, d.data()))
+          .filter((item: any) => item.active !== false)
+          .sort((a: any, b: any) => a.displayOrder - b.displayOrder || a.name.localeCompare(b.name));
+        return json({ effects });
+      } catch (e) {
+        return error(e instanceof Error ? e.message : 'Could not load entry effects.', 500);
+      }
+    }],
+
     'POST /api/app/session-check': [async (ctx) => {
       try {
         const user = await verifiedUser(ctx);
@@ -356,6 +394,12 @@ export function createSuperAdminRoutes({ verifiedUser, services, databaseId }: D
           isSuperAdmin: superAdmin,
           deviceId,
           publicId: String(u.publicId || ''),
+          countryCode: normalizeCountryCode(u.countryCode || u.loginCountryCode || u.registeredCountryCode),
+          countryName: String(u.countryName || getCountryName(u.countryCode || u.loginCountryCode || u.registeredCountryCode)),
+          registeredCountryCode: normalizeCountryCode(u.registeredCountryCode || u.countryCode),
+          loginCountryCode: normalizeCountryCode(u.loginCountryCode || u.countryCode),
+          countryAuto: Boolean(u.countryAuto),
+          language: normalizeLanguageCode(u.language || 'en'),
           photoURL: resolvedPhotoUrl,
           photoVersion,
           photoStorage,
@@ -615,6 +659,9 @@ export function createSuperAdminRoutes({ verifiedUser, services, databaseId }: D
             level: resolveUserLevel(u, 0),
             vipLevel: Math.max(0, Number(u.vipLevel || 0)),
             vipLabel: String(u.vipLabel || (Number(u.vipLevel || 0) > 0 ? `VIP ${u.vipLevel}` : 'Member')),
+            isSvip: Boolean(u.isSvip === true || Number(u.vipLevel || 0) >= 13 || /SUPER\s*VIP|\bSVIP\b/i.test(String(u.vipLabel || ''))),
+            equippedEntryEffectId: String(u.equippedEntryEffectId || ''),
+            countryCode: String(u.countryCode || '').toUpperCase(),
             verifiedTag: Boolean(u.verifiedTag),
             kycStatus: String(u.kycStatus || 'none'),
             accountStatus: String(u.accountStatus || 'active'),
@@ -804,6 +851,9 @@ export function createSuperAdminRoutes({ verifiedUser, services, databaseId }: D
             levelProgress,
             vipLevel: Math.max(0, Number(u.vipLevel || 0)),
             vipLabel: String(u.vipLabel || 'Member'),
+            isSvip: Boolean(u.isSvip === true || Number(u.vipLevel || 0) >= 13 || /SUPER\s*VIP|\bSVIP\b/i.test(String(u.vipLabel || ''))),
+            equippedEntryEffectId: String(u.equippedEntryEffectId || ''),
+            countryCode: String(u.countryCode || '').toUpperCase(),
             verifiedTag: Boolean(u.verifiedTag),
             accountStatus: String(u.accountStatus || 'active'),
             createdAt: toIso(u.createdAt),
@@ -840,6 +890,9 @@ export function createSuperAdminRoutes({ verifiedUser, services, databaseId }: D
           level?: number;
           vipLevel?: number;
           vipLabel?: string;
+          isSvip?: boolean;
+          equippedEntryEffectId?: string;
+          countryCode?: string;
           verifiedTag?: boolean;
           amount?: number;
           allowNegative?: boolean;
@@ -925,23 +978,44 @@ export function createSuperAdminRoutes({ verifiedUser, services, databaseId }: D
         } else if (action === 'set_level_vip') {
           const level = Math.max(0, Math.min(100, Math.floor(Number(body.level ?? resolveUserLevel(targetData, 0)))));
           const vipLevel = Math.max(0, Math.min(16, Math.floor(Number(body.vipLevel ?? targetData.vipLevel ?? 0))));
+          const isSvip = typeof body.isSvip === 'boolean' ? body.isSvip : Boolean(targetData.isSvip || vipLevel >= 13);
+          const effectiveVipLevel = isSvip && vipLevel === 0 ? 1 : vipLevel;
           const vipLabel =
             String(body.vipLabel || '').trim().slice(0, 32) ||
-            (vipLevel >= 13 ? `Super VIP ${vipLevel - 12}` : vipLevel > 0 ? `VIP ${vipLevel}` : 'Member');
+            (isSvip
+              ? `SVIP · VIP ${Math.max(1, effectiveVipLevel)}`
+              : effectiveVipLevel > 0
+                ? `VIP ${effectiveVipLevel}`
+                : 'Member');
           const patch: Record<string, any> = {
             level,
             adminLevelOverride: level > 0,
-            vipLevel,
+            vipLevel: effectiveVipLevel,
+            isSvip,
             vipLabel,
             updatedAt: now,
           };
+          if (typeof body.equippedEntryEffectId === 'string') {
+            patch.equippedEntryEffectId = body.equippedEntryEffectId.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80);
+          }
+          if (typeof body.countryCode === 'string' && body.countryCode.trim()) {
+            const cc = normalizeCountryCode(body.countryCode);
+            patch.countryCode = cc;
+            patch.countryName = getCountryName(cc);
+          }
           if (typeof body.verifiedTag === 'boolean') {
             patch.verifiedTag = body.verifiedTag;
             patch.kycStatus = body.verifiedTag ? 'approved' : String(targetData.kycStatus || 'none');
           }
           await userRef.set(patch, { merge: true });
-          await logAudit(db, admin, 'set_level_vip', targetUid, `Set Level ${level}, ${vipLabel}, Verified=${patch.verifiedTag ?? Boolean(targetData.verifiedTag)}`);
-          message = `Updated to Level ${level} · ${vipLabel}.`;
+          await logAudit(
+            db,
+            admin,
+            'set_level_vip',
+            targetUid,
+            `Set Level ${level}, ${vipLabel}, SVIP=${isSvip}, EntryEffect=${patch.equippedEntryEffectId ?? String(targetData.equippedEntryEffectId || 'auto')}, Verified=${patch.verifiedTag ?? Boolean(targetData.verifiedTag)}`,
+          );
+          message = `Updated to Level ${level} · ${vipLabel}${isSvip ? ' (SVIP)' : ''}.`;
         } else if (action === 'freeze_wallet' || action === 'unfreeze_wallet') {
           const frozen = action === 'freeze_wallet';
           await ctrlRef.set({ uid: targetUid, walletFrozen: frozen, updatedAt: now }, { merge: true });
@@ -1497,6 +1571,232 @@ export function createSuperAdminRoutes({ verifiedUser, services, databaseId }: D
       }
     }],
 
+    // ==================== ENTRY EFFECTS STUDIO (VIP / SVIP / CAR / HORSE ANIMATIONS) ====================
+    'POST /api/super-admin/entry-effects/list': [async (ctx) => {
+      try {
+        await requireSuperAdmin(ctx);
+        const { db } = await services();
+        await ensureDefaultEntryEffectsSeeded(db);
+        const snap = await db.collection('ppEntryEffects').limit(200).get();
+        const effects = snap.docs
+          .map((d: any) => normalizeEntryEffectDoc(d.id, d.data()))
+          .sort((a: any, b: any) => a.displayOrder - b.displayOrder || a.name.localeCompare(b.name));
+        return json({ effects });
+      } catch (e) {
+        return handleAdminError(e);
+      }
+    }],
+
+    'POST /api/super-admin/entry-effects/save': [async (ctx) => {
+      try {
+        const admin = await requireSuperAdmin(ctx);
+        const body = (ctx.body || {}) as Record<string, any>;
+        const name = String(body.name || '').trim().slice(0, 64);
+        if (!name) return error('Entry effect name is required.', 400);
+        const { db } = await services();
+        const existingId = String(body.id || '').trim().replace(/[^a-zA-Z0-9_-]/g, '');
+        const id =
+          existingId ||
+          `entry-${name.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 28)}-${randomUUID().slice(0, 4)}`;
+
+        const rawImage = String(body.imageUrl ?? '').trim().slice(0, 500);
+        const safeImg = !rawImage || rawImage.startsWith('/') || rawImage.startsWith('https://') ? rawImage : '';
+        const rawAnim = String(body.animationUrl ?? '').trim().slice(0, 500);
+        const safeAnim = !rawAnim || rawAnim.startsWith('/') || rawAnim.startsWith('https://') ? rawAnim : '';
+
+        const rawCat = String(body.category || 'VIP').trim();
+        const category = rawCat === 'SVIP' || rawCat === 'VIP' || rawCat === 'Store' ? rawCat : 'VIP';
+        const rawStyle = String(body.bannerStyle || '').trim();
+        const bannerStyle =
+          rawStyle === 'svip_royal' || rawStyle === 'vip_gold' || rawStyle === 'standard'
+            ? rawStyle
+            : category === 'SVIP'
+              ? 'svip_royal'
+              : category === 'VIP'
+                ? 'vip_gold'
+                : 'standard';
+
+        const animationType = detectEntryAnimationType(safeAnim, body.animationType);
+        const now = new Date();
+        const payload: Record<string, any> = {
+          id,
+          name,
+          category,
+          bannerStyle,
+          minVipLevel: Math.max(0, Math.min(16, Math.floor(Number(body.minVipLevel ?? (category === 'Store' ? 0 : 1))))),
+          isSvipOnly: Boolean(body.isSvipOnly ?? category === 'SVIP'),
+          minLevel: Math.max(0, Math.min(100, Math.floor(Number(body.minLevel ?? 0)))),
+          coins: Math.max(0, Math.floor(Number(body.coins ?? 0))),
+          opacity: clampEntryOpacity(body.opacity, 0.94),
+          volume: clampEntryVolume(body.volume, 0.85),
+          durationSec: Math.max(2, Math.min(20, Math.round(Number(body.durationSec || 5.8) * 10) / 10)),
+          animationType,
+          displayOrder: Math.max(1, Math.floor(Number(body.displayOrder || 20))),
+          active: body.active !== false,
+          updatedAt: now,
+        };
+        if (body.imageUrl !== undefined) payload.imageUrl = safeImg;
+        if (body.animationUrl !== undefined) payload.animationUrl = safeAnim;
+        if (!existingId) payload.createdAt = now;
+
+        await db.collection('ppEntryEffects').doc(id).set(payload, { merge: true });
+        const savedSnap = await db.collection('ppEntryEffects').doc(id).get();
+        const effect = normalizeEntryEffectDoc(id, savedSnap.data());
+        await logAudit(
+          db,
+          admin,
+          'entry_effect_save',
+          id,
+          `Saved entry effect ${name} (${effect.category}, ${effect.animationType.toUpperCase()}, minVIP=${effect.minVipLevel}, active=${effect.active})`,
+        );
+        return json({ ok: true, effect });
+      } catch (e) {
+        return handleAdminError(e);
+      }
+    }],
+
+    'POST /api/super-admin/entry-effects/delete': [async (ctx) => {
+      try {
+        const admin = await requireSuperAdmin(ctx);
+        const id = String((ctx.body || {}).id || '').trim().replace(/[^a-zA-Z0-9_-]/g, '');
+        if (!id) return error('Entry effect ID is required.', 400);
+        const { db } = await services();
+        await db.collection('ppEntryEffects').doc(id).delete();
+        await logAudit(db, admin, 'entry_effect_delete', id, `Deleted entry effect ${id}`);
+        return json({ ok: true, id });
+      } catch (e) {
+        return handleAdminError(e);
+      }
+    }],
+
+    // ==================== STORIES & MODERATION REPORTS ====================
+    'POST /api/super-admin/stories/list': [async (ctx) => {
+      try {
+        await requireSuperAdmin(ctx);
+        const { db } = await services();
+        const snap = await db.collection('ppStories').orderBy('createdAt', 'desc').limit(150).get().catch(() => ({ docs: [] as any[] }));
+        const nowMs = Date.now();
+        const stories = snap.docs.map((d: any) => {
+          const s = d.data() || {};
+          const expiresIso = toIso(s.expiresAt);
+          const expiresMs = expiresIso ? Date.parse(expiresIso) : 0;
+          return {
+            id: d.id,
+            ownerUid: String(s.ownerUid || ''),
+            ownerName: String(s.ownerName || 'Member'),
+            ownerUsername: String(s.ownerUsername || ''),
+            ownerPhoto: String(s.ownerPhoto || ''),
+            text: String(s.text || ''),
+            type: String(s.type || 'text'),
+            viewsCount: Number(s.viewsCount || (Array.isArray(s.viewerUids) ? s.viewerUids.length : 0)),
+            active: !expiresMs || expiresMs > nowMs,
+            createdAt: toIso(s.createdAt),
+            expiresAt: expiresIso,
+          };
+        });
+        return json({ stories });
+      } catch (e) {
+        return handleAdminError(e);
+      }
+    }],
+
+    'POST /api/super-admin/stories/delete': [async (ctx) => {
+      try {
+        const admin = await requireSuperAdmin(ctx);
+        const storyId = String((ctx.body || {}).storyId || '').trim();
+        if (!storyId) return error('Story ID is required.', 400);
+        const { db } = await services();
+        await db.collection('ppStories').doc(storyId).delete();
+        await logAudit(db, admin, 'story_delete', storyId, `Deleted story ${storyId}`);
+        return json({ ok: true, storyId });
+      } catch (e) {
+        return handleAdminError(e);
+      }
+    }],
+
+    'POST /api/super-admin/reports/list': [async (ctx) => {
+      try {
+        await requireSuperAdmin(ctx);
+        const statusFilter = String((ctx.body || {}).status || 'all').trim().toLowerCase();
+        const { db } = await services();
+        const snap = await db.collection('ppReports').limit(200).get().catch(() => ({ docs: [] as any[] }));
+        const reports = snap.docs
+          .map((d: any) => {
+            const r = d.data() || {};
+            return {
+              id: d.id,
+              type: String(r.type || r.targetType || 'content'),
+              targetId: String(r.reelId || r.targetUid || r.liveId || r.roomId || r.targetId || ''),
+              targetUid: String(r.targetUid || r.ownerUid || ''),
+              reelId: String(r.reelId || ''),
+              reporterUid: String(r.reporterUid || r.uid || ''),
+              reporterName: String(r.reporterName || r.reporterEmail || 'Member'),
+              reason: String(r.reason || 'Reported content'),
+              details: String(r.details || r.note || ''),
+              status: String(r.status || 'open').toLowerCase(),
+              resolutionNote: String(r.resolutionNote || ''),
+              resolvedBy: String(r.resolvedBy || ''),
+              createdAt: toIso(r.createdAt),
+              resolvedAt: toIso(r.resolvedAt),
+            };
+          })
+          .filter((r: any) => !statusFilter || statusFilter === 'all' || r.status === statusFilter)
+          .sort((a: any, b: any) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || ''));
+        return json({ reports });
+      } catch (e) {
+        return handleAdminError(e);
+      }
+    }],
+
+    'POST /api/super-admin/reports/resolve': [async (ctx) => {
+      try {
+        const admin = await requireSuperAdmin(ctx);
+        const body = (ctx.body || {}) as {
+          reportId?: string;
+          status?: 'resolved' | 'dismissed' | 'open';
+          resolutionNote?: string;
+          removeReel?: boolean;
+        };
+        const reportId = String(body.reportId || '').trim();
+        if (!reportId) return error('Report ID is required.', 400);
+        const nextStatus =
+          body.status === 'dismissed' || body.status === 'open' ? body.status : 'resolved';
+        const { db } = await services();
+        const reportRef = db.collection('ppReports').doc(reportId);
+        const reportSnap = await reportRef.get();
+        if (!reportSnap.exists) return error('Report not found.', 404);
+        const rData = reportSnap.data() || {};
+        const now = new Date();
+        const note = String(body.resolutionNote || '').trim().slice(0, 240);
+        if (body.removeReel && rData.reelId) {
+          await db.collection('ppReels').doc(String(rData.reelId)).set(
+            { status: 'removed', removedByAdmin: String(admin.email || ''), updatedAt: now },
+            { merge: true },
+          );
+        }
+        await reportRef.set(
+          {
+            status: nextStatus,
+            resolutionNote: note,
+            resolvedBy: String(admin.email || ''),
+            resolvedAt: now,
+            updatedAt: now,
+          },
+          { merge: true },
+        );
+        await logAudit(
+          db,
+          admin,
+          'report_resolve',
+          reportId,
+          `Marked report ${reportId} as ${nextStatus}${body.removeReel && rData.reelId ? ` & removed reel ${rData.reelId}` : ''}`,
+        );
+        return json({ ok: true, reportId, status: nextStatus });
+      } catch (e) {
+        return handleAdminError(e);
+      }
+    }],
+
     'POST /api/super-admin/withdrawals/list': [async (ctx) => {
       try {
         await requireSuperAdmin(ctx);
@@ -1986,7 +2286,18 @@ export function createSuperAdminRoutes({ verifiedUser, services, databaseId }: D
             liveEnabled: raw.liveEnabled !== false,
             partyEnabled: raw.partyEnabled !== false,
             reelsEnabled: raw.reelsEnabled !== false,
+            storiesEnabled: raw.storiesEnabled !== false,
             dailyCheckinEnabled: raw.dailyCheckinEnabled !== false,
+            vipEntryBannersEnabled: raw.vipEntryBannersEnabled !== false,
+            entryAnimationsEnabled: raw.entryAnimationsEnabled !== false,
+            profileFlagsEnabled: raw.profileFlagsEnabled !== false,
+            customCoinsEnabled: raw.customCoinsEnabled !== false,
+            minCustomCoins: Math.max(100, Math.min(1000000, Math.floor(Number(raw.minCustomCoins ?? 1000)))),
+            maxCustomCoins: Math.max(1000, Math.min(100000000, Math.floor(Number(raw.maxCustomCoins ?? 5000000)))),
+            pkRankingsEnabled: raw.pkRankingsEnabled !== false,
+            agencyRankingsEnabled: raw.agencyRankingsEnabled !== false,
+            defaultLanguage: normalizeLanguageCode(raw.defaultLanguage || 'en'),
+            defaultCountryCode: normalizeCountryCode(raw.defaultCountryCode || 'PK'),
             shareEarnRewardDiamonds: Math.max(0, Math.min(100000, Math.floor(Number(raw.shareEarnRewardDiamonds ?? 500)))),
             minWithdrawDiamonds: Math.max(100, Math.min(100000000, Math.floor(Number(raw.minWithdrawDiamonds ?? 10000)))),
             withdrawDiamondsPerPkr: Math.max(1, Math.min(1000000, Math.floor(Number(raw.withdrawDiamondsPerPkr ?? 10)))),

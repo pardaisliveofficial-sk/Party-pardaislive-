@@ -14,6 +14,7 @@ import { api, resolveMediaUrl } from './lib/apiClient';
 import { auth } from './firebase';
 import { useScreenWakeLock } from './lib/wakeLock';
 import { useKeyboardOffset } from './lib/useKeyboardOffset';
+import VipEntryOverlay, { shouldShowVipEntryBanner } from './components/VipEntryOverlay';
 import {
   ArrowDown,
   ArrowUp,
@@ -799,8 +800,12 @@ export default function LiveViewerConnected({ live, onClose, onOpenWallet, notif
 
         if (d.latestEntry && d.latestEntry.id !== lastEntry) {
           lastEntry = d.latestEntry.id;
-          setEntry(d.latestEntry);
-          window.setTimeout(() => setEntry(null), 4200);
+          const nextEntry = d.latestEntry;
+          setEntry(nextEntry);
+          const entryDurationMs = shouldShowVipEntryBanner(nextEntry) || nextEntry?.entryEffect?.animationUrl
+            ? Math.max(5400, Math.min(18000, Math.round(Number(nextEntry?.entryEffect?.durationSec || 6.2) * 1000)))
+            : 4200;
+          window.setTimeout(() => setEntry((curr: any) => (curr?.id === nextEntry.id ? null : curr)), entryDurationMs);
         }
         const lvlEvents = Array.isArray(d.recentLevelUps) ? d.recentLevelUps : [];
         for (const ev of lvlEvents) {
@@ -1191,8 +1196,8 @@ export default function LiveViewerConnected({ live, onClose, onOpenWallet, notif
         </div>
       )}
 
-      {/* Proper Full-Viewport Party-Style Joining Entry Banner */}
-      {entry && (
+      {/* Proper Full-Viewport Entry Banner: Standard strip for normal users, Luxury Winged Banner + Lower-30% Animation for VIP/SVIP */}
+      {entry && !shouldShowVipEntryBanner(entry) && (
         <button
           type="button"
           className={'pr-rich-entry-banner pp-live-rich-entry ' + (Number(entry.level ?? 0) > 10 || entry.vipLabel ? 'premium' : '')}
@@ -1235,6 +1240,25 @@ export default function LiveViewerConnected({ live, onClose, onOpenWallet, notif
             </small>
           </div>
         </button>
+      )}
+      {entry && (shouldShowVipEntryBanner(entry) || entry.entryEffect?.animationUrl) && (
+        <VipEntryOverlay
+          entry={entry}
+          animationOnly={!shouldShowVipEntryBanner(entry)}
+          onInspectUser={(ev) => {
+            if (!ev.uid) return;
+            setInspectedUser({
+              uid: ev.uid,
+              name: ev.name || 'Member',
+              username: ev.username || '',
+              publicId: ev.publicId || '',
+              photoURL: ev.photoURL || '',
+              level: Number(ev.level ?? 0),
+              vipLabel: ev.vipLabel || '',
+              isModerator: Boolean(ev.isModerator),
+            });
+          }}
+        />
       )}
 
       <header className="experience-top solo-host-top">
@@ -1735,7 +1759,10 @@ export default function LiveViewerConnected({ live, onClose, onOpenWallet, notif
         )}
 
       {activeGiftAnim?.animationUrl && (
-        <div className="party-gift-animation" key={activeGiftAnim.playKey}>
+        <div
+          className={`party-gift-animation ${isCohost ? 'party-gift-animation--pk-lower' : ''}`}
+          key={activeGiftAnim.playKey}
+        >
           <GiftAnimationPlayer
             animationUrl={activeGiftAnim.animationUrl}
             animationType={activeGiftAnim.animationType || 'auto'}

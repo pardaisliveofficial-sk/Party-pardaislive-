@@ -104,6 +104,28 @@ if (gradlePath.endsWith('.kts')) {
     .replace(/versionCode\s+\d+/, `versionCode ${VERSION_CODE}`)
     .replace(/versionName\s+["'][^"']*["']/, `versionName '${APP_VERSION}'`)
     .replace(/minSdkVersion\s+\d+/, `minSdkVersion ${MIN_SDK}`);
+  if (!appGradle.includes('signingConfigs') && /buildTypes\s*\{/.test(appGradle)) {
+    const signingBlock = `signingConfigs {
+        release {
+            if (System.getenv("RELEASE_STORE_FILE")) {
+                storeFile file(System.getenv("RELEASE_STORE_FILE"))
+                storePassword System.getenv("RELEASE_STORE_PASSWORD")
+                keyAlias System.getenv("RELEASE_KEY_ALIAS")
+                keyPassword System.getenv("RELEASE_KEY_PASSWORD")
+                enableV1Signing true
+                enableV2Signing true
+            }
+        }
+    }
+    buildTypes {`;
+    appGradle = appGradle.replace(/buildTypes\s*\{/, signingBlock);
+  }
+  if (!appGradle.includes('signingConfig signingConfigs.release') && /release\s*\{/.test(appGradle)) {
+    appGradle = appGradle.replace(
+      /(buildTypes\s*\{[\s\S]*?release\s*\{)/,
+      `$1\n            if (System.getenv("RELEASE_STORE_FILE")) {\n                signingConfig signingConfigs.release\n            }`,
+    );
+  }
   if (!appGradle.includes('com.google.gms.google-services')) {
     appGradle += `\napply plugin: 'com.google.gms.google-services'\n`;
   }

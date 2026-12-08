@@ -31,6 +31,7 @@ import {
 } from './lib/mediaPermissions';
 import HostModerationManager from './HostModerationManager';
 import { VerifiedBadge } from './components/VerifiedBadge';
+import VipEntryOverlay, { shouldShowVipEntryBanner } from './components/VipEntryOverlay';
 import { useScreenWakeLock } from './lib/wakeLock';
 import { useKeyboardOffset } from './lib/useKeyboardOffset';
 import { api, resolveMediaUrl } from './lib/apiClient';
@@ -2007,7 +2008,10 @@ export default function PartyRoomConnected({
           const nextEntry = state.data.latestEntry;
           seenEntryIds.current.add(nextEntry.id);
           setEntry(nextEntry);
-          window.setTimeout(() => setEntry((current: any) => current?.id === nextEntry.id ? null : current), 4600);
+          const entryDurationMs = shouldShowVipEntryBanner(nextEntry) || nextEntry?.entryEffect?.animationUrl
+            ? Math.max(5400, Math.min(18000, Math.round(Number(nextEntry?.entryEffect?.durationSec || 6.2) * 1000)))
+            : 4600;
+          window.setTimeout(() => setEntry((current: any) => current?.id === nextEntry.id ? null : current), entryDurationMs);
         }
 
         // Deduplicated room-wide Level-Up celebration announcement
@@ -3104,8 +3108,8 @@ export default function PartyRoomConnected({
         </div>
       )}
 
-      {/* Rich Viewer Joining Announcement (DP, Name, ID, Level, VIP, Agency, MOD) */}
-      {entry && (
+      {/* Rich Viewer Joining Announcement: Standard strip for normal users, Luxury Winged Banner + Lower-30% Animation for VIP/SVIP */}
+      {entry && !shouldShowVipEntryBanner(entry) && (
         <button
           type="button"
           className={'pr-rich-entry-banner ' + (Number(entry.level ?? 0) > 10 || entry.vipLabel ? 'premium' : '')}
@@ -3133,6 +3137,15 @@ export default function PartyRoomConnected({
             </small>
           </div>
         </button>
+      )}
+      {entry && (shouldShowVipEntryBanner(entry) || entry.entryEffect?.animationUrl) && (
+        <VipEntryOverlay
+          entry={entry}
+          animationOnly={!shouldShowVipEntryBanner(entry)}
+          onInspectUser={(ev) => {
+            if (ev.uid) void openUserSheet({ ...ev, uid: ev.uid });
+          }}
+        />
       )}
 
       {/* Coordinate-Positioned Full-Screen Double-Tap Floating Hearts */}

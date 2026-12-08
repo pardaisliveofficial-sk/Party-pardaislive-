@@ -44,6 +44,8 @@ import { auth } from '../firebase';
 import { api } from '../lib/apiClient';
 import { isSuperAdminEmail } from '../lib/superAdmin';
 import GiftManagementStudio from './GiftManagementStudio';
+import EntryEffectStudio, { type AdminEntryEffectRecord } from './EntryEffectStudio';
+import { COUNTRY_OPTIONS, LANGUAGE_OPTIONS, countryCodeToFlag } from '../lib/localeCatalog';
 
 type AdminTab =
   | 'dashboard'
@@ -52,9 +54,11 @@ type AdminTab =
   | 'live_party'
   | 'pk_battles'
   | 'reels'
+  | 'stories_reports'
   | 'store'
   | 'agencies'
   | 'gifts'
+  | 'entry_effects'
   | 'levels'
   | 'ads'
   | 'kyc_payouts'
@@ -77,9 +81,11 @@ const TABS: { id: AdminTab; label: string; icon: typeof LayoutDashboard }[] = [
   { id: 'live_party', label: 'Live & Party', icon: Radio },
   { id: 'pk_battles', label: 'PK Battles', icon: Swords },
   { id: 'reels', label: 'Reels', icon: Film },
+  { id: 'stories_reports', label: 'Stories & Reports', icon: ShieldAlert },
   { id: 'store', label: 'Store', icon: ShoppingBag },
   { id: 'agencies', label: 'Agencies', icon: Building2 },
   { id: 'gifts', label: 'Gifts', icon: Gift },
+  { id: 'entry_effects', label: 'Entry Effects', icon: Crown },
   { id: 'kyc_payouts', label: 'KYC & Payouts', icon: ShieldCheck },
   { id: 'settings', label: 'App Settings', icon: Settings },
   { id: 'apis', label: 'APIs', icon: KeyRound },
@@ -116,6 +122,9 @@ export function SuperAdminPanel({ onClose, onConfigUpdated, notify }: Props) {
   const [editLevel, setEditLevel] = useState('0');
   const [editVipLevel, setEditVipLevel] = useState('0');
   const [editVipLabel, setEditVipLabel] = useState('');
+  const [editIsSvip, setEditIsSvip] = useState(false);
+  const [editEntryEffectId, setEditEntryEffectId] = useState('');
+  const [editCountryCode, setEditCountryCode] = useState('PK');
   const [editVerified, setEditVerified] = useState(false);
   const [editProfileForm, setEditProfileForm] = useState({ displayName: '', username: '', agencyName: '', bio: '' });
   const [coinAmount, setCoinAmount] = useState('1000');
@@ -177,8 +186,14 @@ export function SuperAdminPanel({ onClose, onConfigUpdated, notify }: Props) {
   const [agencies, setAgencies] = useState<any[]>([]);
   const [newAgency, setNewAgency] = useState({ name: '', code: '', initials: '', type: 'Coin Seller', whatsapp: '' });
 
-  // Gifts
+  // Gifts & Entry Effects
   const [gifts, setGifts] = useState<any[]>([]);
+  const [entryEffects, setEntryEffects] = useState<AdminEntryEffectRecord[]>([]);
+
+  // Stories & Moderation Reports
+  const [storiesList, setStoriesList] = useState<any[]>([]);
+  const [reportsList, setReportsList] = useState<any[]>([]);
+  const [reportStatusFilter, setReportStatusFilter] = useState<'all' | 'open' | 'resolved' | 'dismissed'>('all');
 
   // KYC & Withdrawals
   const [kycSubmissions, setKycSubmissions] = useState<any[]>([]);
@@ -206,7 +221,18 @@ export function SuperAdminPanel({ onClose, onConfigUpdated, notify }: Props) {
     liveEnabled: true,
     partyEnabled: true,
     reelsEnabled: true,
+    storiesEnabled: true,
     dailyCheckinEnabled: true,
+    vipEntryBannersEnabled: true,
+    entryAnimationsEnabled: true,
+    profileFlagsEnabled: true,
+    customCoinsEnabled: true,
+    minCustomCoins: 1000,
+    maxCustomCoins: 5000000,
+    pkRankingsEnabled: true,
+    agencyRankingsEnabled: true,
+    defaultLanguage: 'en',
+    defaultCountryCode: 'PK',
     shareEarnRewardDiamonds: 500,
     minWithdrawDiamonds: 10000,
     withdrawDiamondsPerPkr: 10,
@@ -264,16 +290,20 @@ export function SuperAdminPanel({ onClose, onConfigUpdated, notify }: Props) {
           });
           setFinanceReport(res.data || null);
         } else if (targetTab === 'users') {
-          const res = await adminPost('/api/super-admin/users/list', {
-            query: userQuery,
-            filter: userFilter,
-            page: userPage,
-            pageSize: 25,
-          });
+          const [res, effRes] = await Promise.all([
+            adminPost('/api/super-admin/users/list', {
+              query: userQuery,
+              filter: userFilter,
+              page: userPage,
+              pageSize: 25,
+            }),
+            adminPost('/api/super-admin/entry-effects/list').catch(() => ({ data: { effects: [] } })),
+          ]);
           setUsers(Array.isArray(res.data?.users) ? res.data.users : []);
           setUserSummary(res.data?.summary || null);
           setUserTotalPages(Math.max(1, Number(res.data?.totalPages || 1)));
           setUserTotalFiltered(Number(res.data?.totalFiltered || 0));
+          if (Array.isArray(effRes.data?.effects)) setEntryEffects(effRes.data.effects);
         } else if (targetTab === 'levels') {
           const res = await adminPost('/api/super-admin/levels/get');
           setLevelRows(Array.isArray(res.data?.levels) ? res.data.levels : []);
@@ -320,6 +350,16 @@ export function SuperAdminPanel({ onClose, onConfigUpdated, notify }: Props) {
           const res = await adminPost('/api/super-admin/gifts/list');
           const list = Array.isArray(res.data?.gifts) ? res.data.gifts : [];
           setGifts(list);
+        } else if (targetTab === 'entry_effects') {
+          const res = await adminPost('/api/super-admin/entry-effects/list');
+          setEntryEffects(Array.isArray(res.data?.effects) ? res.data.effects : []);
+        } else if (targetTab === 'stories_reports') {
+          const [sRes, rRes] = await Promise.all([
+            adminPost('/api/super-admin/stories/list'),
+            adminPost('/api/super-admin/reports/list', { status: reportStatusFilter }),
+          ]);
+          setStoriesList(Array.isArray(sRes.data?.stories) ? sRes.data.stories : []);
+          setReportsList(Array.isArray(rRes.data?.reports) ? rRes.data.reports : []);
         } else if (targetTab === 'kyc_payouts') {
           const [kycRes, wdRes] = await Promise.all([
             adminPost('/api/admin/kyc/list'),
@@ -360,6 +400,7 @@ export function SuperAdminPanel({ onClose, onConfigUpdated, notify }: Props) {
       wdQuery,
       wdStatusFilter,
       wdMethodFilter,
+      reportStatusFilter,
       notify,
     ],
   );
@@ -406,6 +447,9 @@ export function SuperAdminPanel({ onClose, onConfigUpdated, notify }: Props) {
     setEditLevel(String(Number(u.level ?? 0)));
     setEditVipLevel(String(u.vipLevel || 0));
     setEditVipLabel(u.vipLabel || '');
+    setEditIsSvip(Boolean(u.isSvip));
+    setEditEntryEffectId(String(u.equippedEntryEffectId || ''));
+    setEditCountryCode(String(u.countryCode || 'PK').toUpperCase());
     setEditVerified(Boolean(u.verifiedTag));
     setEditProfileForm({
       displayName: String(u.displayName || ''),
@@ -860,6 +904,45 @@ export function SuperAdminPanel({ onClose, onConfigUpdated, notify }: Props) {
                         <label className="pp-sa-check-row">
                           <input
                             type="checkbox"
+                            checked={editIsSvip}
+                            onChange={(e) => setEditIsSvip(e.target.checked)}
+                          />
+                          <span>Super VIP (SVIP Royal Winged Banner + VIP No.)</span>
+                        </label>
+                        <div className="pp-sa-btn-grid">
+                          <label>
+                            <span>Assigned Entry Animation</span>
+                            <select
+                              className="pp-sa-input"
+                              value={editEntryEffectId}
+                              onChange={(e) => setEditEntryEffectId(e.target.value)}
+                            >
+                              <option value="">Auto-match by VIP / SVIP Tier</option>
+                              {entryEffects.map((eff) => (
+                                <option key={eff.id} value={eff.id}>
+                                  {eff.name} ({eff.category} · {eff.animationType.toUpperCase()})
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                          <label>
+                            <span>Profile Country Flag</span>
+                            <select
+                              className="pp-sa-input"
+                              value={editCountryCode}
+                              onChange={(e) => setEditCountryCode(e.target.value)}
+                            >
+                              {COUNTRY_OPTIONS.map((c) => (
+                                <option key={c.code} value={c.code}>
+                                  {countryCodeToFlag(c.code)} {c.name} ({c.code})
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                        </div>
+                        <label className="pp-sa-check-row">
+                          <input
+                            type="checkbox"
                             checked={editVerified}
                             onChange={(e) => setEditVerified(e.target.checked)}
                           />
@@ -875,11 +958,14 @@ export function SuperAdminPanel({ onClose, onConfigUpdated, notify }: Props) {
                               level: Number(editLevel),
                               vipLevel: Number(editVipLevel),
                               vipLabel: editVipLabel,
+                              isSvip: editIsSvip,
+                              equippedEntryEffectId: editEntryEffectId,
+                              countryCode: editCountryCode,
                               verifiedTag: editVerified,
                             })
                           }
                         >
-                          <Save size={14} /> Save Level, VIP &amp; Badge
+                          <Save size={14} /> Save Level, VIP, SVIP &amp; Entry Effect
                         </button>
                       </div>
 
@@ -1885,6 +1971,155 @@ export function SuperAdminPanel({ onClose, onConfigUpdated, notify }: Props) {
             />
           )}
 
+          {/* ==================== 7B. ENTRY EFFECTS STUDIO ==================== */}
+          {tab === 'entry_effects' && (
+            <EntryEffectStudio
+              effects={entryEffects}
+              adminPost={adminPost}
+              onReload={() => loadTab('entry_effects')}
+              notify={notify}
+            />
+          )}
+
+          {/* ==================== 7C. STORIES & REPORTS MODERATION ==================== */}
+          {tab === 'stories_reports' && (
+            <div className="pp-sa-section">
+              <div className="pp-sa-card">
+                <div className="pp-sa-card-head">
+                  <h4><ShieldAlert size={15} /> Content &amp; User Reports ({reportsList.length})</h4>
+                  <div className="pp-sa-filter-row" style={{ margin: 0 }}>
+                    {(['all', 'open', 'resolved', 'dismissed'] as const).map((st) => (
+                      <button
+                        key={st}
+                        type="button"
+                        className={reportStatusFilter === st ? 'active' : ''}
+                        onClick={() => setReportStatusFilter(st)}
+                      >
+                        {st.toUpperCase()}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                {reportsList.length ? (
+                  <div className="pp-sa-list">
+                    {reportsList.map((rep) => (
+                      <div key={rep.id} className="pp-sa-item-row">
+                        <div>
+                          <b>
+                            [{String(rep.type || 'content').toUpperCase()}] {rep.reason} · {String(rep.status || 'open').toUpperCase()}
+                          </b>
+                          <small>
+                            Reporter: {rep.reporterName}
+                            {rep.targetId ? ` · Target: ${rep.targetId}` : ''}
+                            {rep.createdAt ? ` · ${new Date(rep.createdAt).toLocaleString()}` : ''}
+                          </small>
+                          {rep.details && <small>{rep.details}</small>}
+                        </div>
+                        <div className="pp-sa-row-actions">
+                          {rep.reelId && rep.status === 'open' && (
+                            <button
+                              type="button"
+                              className="pp-sa-mini-btn is-danger"
+                              onClick={async () => {
+                                await adminPost('/api/super-admin/reports/resolve', {
+                                  reportId: rep.id,
+                                  status: 'resolved',
+                                  removeReel: true,
+                                  resolutionNote: 'Removed reported reel by Super Admin',
+                                });
+                                notify('Reported reel removed & report resolved.');
+                                void loadTab('stories_reports');
+                              }}
+                            >
+                              Remove Reel
+                            </button>
+                          )}
+                          {rep.status === 'open' && (
+                            <>
+                              <button
+                                type="button"
+                                className="pp-sa-mini-btn is-success"
+                                onClick={async () => {
+                                  await adminPost('/api/super-admin/reports/resolve', {
+                                    reportId: rep.id,
+                                    status: 'resolved',
+                                    resolutionNote: 'Resolved by Super Admin',
+                                  });
+                                  notify('Report marked resolved.');
+                                  void loadTab('stories_reports');
+                                }}
+                              >
+                                Resolve
+                              </button>
+                              <button
+                                type="button"
+                                className="pp-sa-mini-btn"
+                                onClick={async () => {
+                                  await adminPost('/api/super-admin/reports/resolve', {
+                                    reportId: rep.id,
+                                    status: 'dismissed',
+                                    resolutionNote: 'Dismissed by Super Admin',
+                                  });
+                                  notify('Report dismissed.');
+                                  void loadTab('stories_reports');
+                                }}
+                              >
+                                Dismiss
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="pp-sa-empty">No moderation reports in this filter.</p>
+                )}
+              </div>
+
+              <div className="pp-sa-card">
+                <div className="pp-sa-card-head">
+                  <h4><Sparkles size={15} /> Active 24h Stories ({storiesList.length})</h4>
+                  <button type="button" className="pp-sa-mini-btn" onClick={() => void loadTab('stories_reports')}>
+                    <RefreshCw size={12} /> Refresh
+                  </button>
+                </div>
+                {storiesList.length ? (
+                  <div className="pp-sa-list">
+                    {storiesList.map((st) => (
+                      <div key={st.id} className="pp-sa-item-row">
+                        <div>
+                          <b>
+                            {st.ownerName} {st.active ? '(LIVE 24h)' : '(EXPIRED)'}
+                          </b>
+                          <small>
+                            {st.text ? st.text.slice(0, 90) : `[${st.type} story]`} · {st.viewsCount} views
+                            {st.createdAt ? ` · ${new Date(st.createdAt).toLocaleString()}` : ''}
+                          </small>
+                        </div>
+                        <div className="pp-sa-row-actions">
+                          <button
+                            type="button"
+                            className="pp-sa-mini-btn is-danger"
+                            onClick={async () => {
+                              await adminPost('/api/super-admin/stories/delete', { storyId: st.id });
+                              notify(`Deleted story by ${st.ownerName}`);
+                              void loadTab('stories_reports');
+                            }}
+                          >
+                            <Trash2 size={12} /> Delete
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="pp-sa-empty">No user stories found.</p>
+                )}
+              </div>
+            </div>
+          )}
+
           {/* ==================== 8. KYC & PAYOUTS ==================== */}
           {tab === 'kyc_payouts' && (
             <div className="pp-sa-section">
@@ -2338,6 +2573,120 @@ export function SuperAdminPanel({ onClose, onConfigUpdated, notify }: Props) {
                 />
                 <span>Daily Check-In Enabled</span>
               </label>
+
+              <div className="pp-sa-control-group" style={{ marginTop: 6 }}>
+                <h5><Crown size={14} /> VIP Entry Banners, Stories, Flags &amp; Feature Controls</h5>
+                <label className="pp-sa-check-row">
+                  <input
+                    type="checkbox"
+                    checked={appSettings.vipEntryBannersEnabled !== false}
+                    onChange={(e) => setAppSettings({ ...appSettings, vipEntryBannersEnabled: e.target.checked })}
+                  />
+                  <span>VIP / SVIP Winged Entry Banners Enabled (Party, Solo &amp; PK)</span>
+                </label>
+                <label className="pp-sa-check-row">
+                  <input
+                    type="checkbox"
+                    checked={appSettings.entryAnimationsEnabled !== false}
+                    onChange={(e) => setAppSettings({ ...appSettings, entryAnimationsEnabled: e.target.checked })}
+                  />
+                  <span>Entry Ride Animations Enabled (Lower-30% Car / Horse / WebM / SVGA / PNG)</span>
+                </label>
+                <label className="pp-sa-check-row">
+                  <input
+                    type="checkbox"
+                    checked={appSettings.storiesEnabled !== false}
+                    onChange={(e) => setAppSettings({ ...appSettings, storiesEnabled: e.target.checked })}
+                  />
+                  <span>24-Hour Stories Feature Enabled</span>
+                </label>
+                <label className="pp-sa-check-row">
+                  <input
+                    type="checkbox"
+                    checked={appSettings.profileFlagsEnabled !== false}
+                    onChange={(e) => setAppSettings({ ...appSettings, profileFlagsEnabled: e.target.checked })}
+                  />
+                  <span>Show User Country Flags on Profile &amp; Entry Banners</span>
+                </label>
+                <label className="pp-sa-check-row">
+                  <input
+                    type="checkbox"
+                    checked={appSettings.customCoinsEnabled !== false}
+                    onChange={(e) => setAppSettings({ ...appSettings, customCoinsEnabled: e.target.checked })}
+                  />
+                  <span>Wallet Custom Coin Amount Recharge Enabled</span>
+                </label>
+                <div className="pp-sa-btn-grid">
+                  <label>
+                    <span>Min Custom Coins</span>
+                    <input
+                      type="number"
+                      min={100}
+                      className="pp-sa-input"
+                      value={appSettings.minCustomCoins ?? 1000}
+                      onChange={(e) => setAppSettings({ ...appSettings, minCustomCoins: Number(e.target.value) })}
+                    />
+                  </label>
+                  <label>
+                    <span>Max Custom Coins</span>
+                    <input
+                      type="number"
+                      min={1000}
+                      className="pp-sa-input"
+                      value={appSettings.maxCustomCoins ?? 5000000}
+                      onChange={(e) => setAppSettings({ ...appSettings, maxCustomCoins: Number(e.target.value) })}
+                    />
+                  </label>
+                </div>
+                <div className="pp-sa-btn-grid">
+                  <label className="pp-sa-check-row">
+                    <input
+                      type="checkbox"
+                      checked={appSettings.pkRankingsEnabled !== false}
+                      onChange={(e) => setAppSettings({ ...appSettings, pkRankingsEnabled: e.target.checked })}
+                    />
+                    <span>PK Rankings Leaderboard</span>
+                  </label>
+                  <label className="pp-sa-check-row">
+                    <input
+                      type="checkbox"
+                      checked={appSettings.agencyRankingsEnabled !== false}
+                      onChange={(e) => setAppSettings({ ...appSettings, agencyRankingsEnabled: e.target.checked })}
+                    />
+                    <span>Top Agencies Leaderboard</span>
+                  </label>
+                </div>
+                <div className="pp-sa-btn-grid">
+                  <label>
+                    <span>Default App Language</span>
+                    <select
+                      className="pp-sa-input"
+                      value={appSettings.defaultLanguage || 'en'}
+                      onChange={(e) => setAppSettings({ ...appSettings, defaultLanguage: e.target.value })}
+                    >
+                      {LANGUAGE_OPTIONS.map((l) => (
+                        <option key={l.code} value={l.code}>
+                          {l.nativeName} ({l.name})
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label>
+                    <span>Default User Country</span>
+                    <select
+                      className="pp-sa-input"
+                      value={appSettings.defaultCountryCode || 'PK'}
+                      onChange={(e) => setAppSettings({ ...appSettings, defaultCountryCode: e.target.value })}
+                    >
+                      {COUNTRY_OPTIONS.map((c) => (
+                        <option key={c.code} value={c.code}>
+                          {countryCodeToFlag(c.code)} {c.name} ({c.code})
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+              </div>
 
               <div className="pp-sa-control-group" style={{ marginTop: 6 }}>
                 <h5>Official WhatsApp Channel (User Settings)</h5>

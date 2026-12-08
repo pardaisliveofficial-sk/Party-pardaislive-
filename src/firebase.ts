@@ -43,11 +43,15 @@ function resolveClientDatabaseId(): string {
 
 function getFirestoreInstance(databaseId: string): Firestore {
   const normalizedDbId = !databaseId || databaseId === '(default)' ? undefined : databaseId;
+  const settings = {
+    // Force HTTP long-polling to prevent 10s WebChannel streaming timeouts in embedded iframes, mobile carrier NATs, and proxies
+    experimentalForceLongPolling: true,
+    experimentalLongPollingOptions: { timeoutSeconds: 15 },
+  };
   try {
-    // Auto-detect long-polling prevents 10s WebChannel timeouts on mobile carrier NATs, proxies, and embedded iframes
     return normalizedDbId
-      ? initializeFirestore(app, { experimentalAutoDetectLongPolling: true }, normalizedDbId)
-      : initializeFirestore(app, { experimentalAutoDetectLongPolling: true });
+      ? initializeFirestore(app, settings, normalizedDbId)
+      : initializeFirestore(app, settings);
   } catch {
     return normalizedDbId ? getFirestore(app, normalizedDbId) : getFirestore(app);
   }
@@ -586,7 +590,7 @@ export async function loadProfileMediaFromFirestore(uid: string): Promise<Loaded
     coverDataUrl: '',
     coverVersion: '',
   };
-  if (!uid) return result;
+  if (!uid || isUsingServerEmailSession()) return result;
   try {
     const [avatarSnap, coverSnap] = await Promise.all([
       getDoc(doc(db, 'ppUserMedia', `${uid}_avatar`)).catch(() => null),
@@ -729,38 +733,75 @@ export async function ensureUserProfile(user: User): Promise<Record<string, any>
 
   const usingServerSession = isUsingServerEmailSession();
 
-  // Run backend bootstrap and client Firestore profile/media reads in parallel with a soft timeout
-  // so login is instant even when Firestore WebChannel/long-polling is slow on mobile networks.
-  const [bootstrapResult, firestoreProfileSnap, firestoreMedia] = await Promise.all([
-    (async () => {
-      for (let attempt = 1; attempt <= 2; attempt++) {
-        try {
-          const token = await user.getIdToken(attempt === 2);
-          const res = await api.post(
-            '/api/auth/bootstrap',
-            { firebaseToken: token },
-            { Authorization: `Bearer ${token}` }
-          );
-          if (res.data?.profile) {
-            return {
-              ...res.data.profile,
-              levelProgress: res.data.levelProgress || null,
-              isSuperAdmin: Boolean(res.data.isSuperAdmin),
-              __firestoreMode: String(res.data.firestoreMode || 'cloud_firestore'),
-            };
-          }
-        } catch (err) {
-          if (attempt === 2) {
-            console.warn('Bootstrap API fallback to direct Firestore profile read:', err);
-          } else {
-            await new Promise((r) => window.setTimeout(r, 400));
-          }
-        }
+  // 1) Bootstrap authoritatively via backend API first (returns complete durable profile + wallet + level).
+  let bootstrapResult: Record<string, any> | null = null;
+  let clientTimezone = '';
+  let clientLocale = '';
+  let clientLanguage = '';
+  try {
+    clientTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone || '';
+  } catch {
+    clientTimezone = '';
+  }
+  try {
+    clientLocale = navigator.language || '';
+  } catch {
+    clientLocale = '';
+  }
+  try {
+    clientLanguage = localStorage.getItem('pp_app_language') || '';
+  } catch {
+    clientLanguage = '';
+  }
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const token = await user.getIdToken(attempt === 2);
+      const res = await api.post(
+        '/api/auth/bootstrap',
+        {
+          firebaseToken: token,
+          clientTimezone,
+          clientLocale,
+          clientLanguage,
+        },
+        { Authorization: `Bearer ${token}` }
+      );
+      if (res.data?.profile) {
+        bootstrapResult = {
+          ...res.data.profile,
+          levelProgress: res.data.levelProgress || null,
+          isSuperAdmin: Boolean(res.data.isSuperAdmin),
+          __firestoreMode: String(res.data.firestoreMode || 'cloud_firestore'),
+        };
+        break;
       }
-      return null;
-    })(),
-    usingServerSession ? Promise.resolve(null) : withSoftTimeout(getDoc(doc(db, 'ppUsers', user.uid)), 3500, null),
-    usingServerSession ? Promise.resolve(emptyMedia) : withSoftTimeout(loadProfileMediaFromFirestore(user.uid), 3500, emptyMedia),
+    } catch (err) {
+      if (attempt === 2) {
+        console.warn('Bootstrap API fallback to direct Firestore profile read:', err);
+      } else {
+        await new Promise((r) => window.setTimeout(r, 400));
+      }
+    }
+  }
+
+  // 2) Only query direct client Firestore when needed (backend unavailable, local fallback, new user, or broken/missing custom media).
+  const bootstrapPhoto = String(bootstrapResult?.photoURL || '').trim();
+  const bootstrapCover = String(bootstrapResult?.coverURL || '').trim();
+  const needsFirestoreProfileRead =
+    !usingServerSession &&
+    (!bootstrapResult ||
+      bootstrapResult.__firestoreMode === 'local_fallback' ||
+      Boolean(bootstrapResult.isNewUser));
+  const needsFirestoreMediaRead =
+    !usingServerSession &&
+    (needsFirestoreProfileRead ||
+      !bootstrapPhoto ||
+      isBrokenLegacyR2Url(bootstrapPhoto) ||
+      isBrokenLegacyR2Url(bootstrapCover));
+
+  const [firestoreProfileSnap, firestoreMedia] = await Promise.all([
+    needsFirestoreProfileRead ? withSoftTimeout(getDoc(doc(db, 'ppUsers', user.uid)), 4500, null) : Promise.resolve(null),
+    needsFirestoreMediaRead ? withSoftTimeout(loadProfileMediaFromFirestore(user.uid), 4500, emptyMedia) : Promise.resolve(emptyMedia),
   ]);
 
   const path = `ppUsers/${user.uid}`;
@@ -894,8 +935,8 @@ export async function ensureUserProfile(user: User): Promise<Record<string, any>
 export async function updateUserProfile(
   user: User,
   changes: {
-    displayName: string;
-    username: string;
+    displayName?: string;
+    username?: string;
     photoURL?: string;
     photoKey?: string;
     photoVersion?: string;
@@ -906,13 +947,31 @@ export async function updateUserProfile(
     coverStorage?: string;
     bio?: string;
     dateOfBirth?: string;
+    countryCode?: string;
+    countryName?: string;
+    language?: string;
   }
 ) {
-  const safeDisplayName = String(changes.displayName || '').trim().slice(0, 120) || 'Pardais Member';
-  const safeUsername = sanitizeUsername(changes.username, user.uid);
-  const payload = {
-    displayName: safeDisplayName,
-    username: safeUsername,
+  let clientTimezone = '';
+  let clientLocale = '';
+  try {
+    clientTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone || '';
+  } catch {
+    clientTimezone = '';
+  }
+  try {
+    clientLocale = navigator.language || '';
+  } catch {
+    clientLocale = '';
+  }
+
+  const payload: Record<string, any> = {
+    ...(changes.displayName !== undefined
+      ? { displayName: String(changes.displayName || '').trim().slice(0, 120) || 'Pardais Member' }
+      : {}),
+    ...(changes.username !== undefined
+      ? { username: sanitizeUsername(changes.username, user.uid) }
+      : {}),
     ...(changes.photoURL !== undefined ? { photoURL: String(changes.photoURL).slice(0, 2048) } : {}),
     ...(changes.photoKey !== undefined ? { photoKey: String(changes.photoKey).slice(0, 512) } : {}),
     ...(changes.photoVersion !== undefined ? { photoVersion: String(changes.photoVersion).slice(0, 64) } : {}),
@@ -923,27 +982,35 @@ export async function updateUserProfile(
     ...(changes.coverStorage !== undefined ? { coverStorage: String(changes.coverStorage).slice(0, 32) } : {}),
     ...(changes.bio !== undefined ? { bio: String(changes.bio).slice(0, 500) } : {}),
     ...(changes.dateOfBirth !== undefined ? { dateOfBirth: String(changes.dateOfBirth).slice(0, 32) } : {}),
+    ...(changes.countryCode !== undefined ? { countryCode: String(changes.countryCode).trim().toUpperCase().slice(0, 8) } : {}),
+    ...(changes.countryName !== undefined ? { countryName: String(changes.countryName).trim().slice(0, 80) } : {}),
+    ...(changes.language !== undefined ? { language: String(changes.language).trim().slice(0, 16) } : {}),
   };
 
-  // Always write editable fields to Firestore directly (when Firebase Auth is active) AND via backend API
   const path = `ppUsers/${user.uid}`;
   const profileRef = doc(db, 'ppUsers', user.uid);
   const usingServerSession = isUsingServerEmailSession();
-  const clientWritePromise = usingServerSession
-    ? Promise.resolve(undefined)
-    : updateDoc(profileRef, {
-        ...payload,
-        updatedAt: serverTimestamp(),
-      }).catch(() => undefined);
 
   try {
     const token = await user.getIdToken();
     const res = await api.post('/api/profile/update', {
       firebaseToken: token,
       ...payload,
+      ...(changes.countryCode === 'AUTO' ? { clientTimezone, clientLocale } : {}),
     });
-    await clientWritePromise;
     if (res.data?.updated) {
+      // Mirror non-privileged display edits to client Firestore in background (non-blocking)
+      if (!usingServerSession) {
+        const mirrorPayload: Record<string, any> = { ...payload };
+        if (mirrorPayload.countryCode === 'AUTO') {
+          mirrorPayload.countryCode = String(res.data.profile?.countryCode || '');
+          mirrorPayload.countryName = String(res.data.profile?.countryName || '');
+        }
+        void updateDoc(profileRef, {
+          ...mirrorPayload,
+          updatedAt: serverTimestamp(),
+        }).catch(() => undefined);
+      }
       return res.data.profile;
     }
   } catch (serverErr) {

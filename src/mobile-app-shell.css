@@ -9287,6 +9287,28 @@ textarea.pp-sa-input {
   object-fit: contain;
 }
 
+/* PK / 1v1 Co-Host mode: keep top 35% completely clear for hosts and confine gift animations to lower 65% */
+.party-gift-animation.party-gift-animation--pk-lower {
+  top: 35% !important;
+  bottom: 0 !important;
+  left: 0 !important;
+  right: 0 !important;
+  height: 65% !important;
+  inset: 35% 0 0 0 !important;
+  overflow: hidden !important;
+  display: grid;
+  place-items: center;
+}
+
+.party-gift-animation.party-gift-animation--pk-lower video,
+.party-gift-animation.party-gift-animation--pk-lower .pp-gift-svga-stage,
+.party-gift-animation.party-gift-animation--pk-lower .pp-gift-svga-canvas-host {
+  width: min(100%, 520px);
+  height: 100%;
+  max-height: 100%;
+  object-fit: contain;
+}
+
 .pp-gift-svga-status {
   position: absolute;
   bottom: 12px;
@@ -10645,4 +10667,1676 @@ textarea.pp-sa-input {
   cursor: pointer !important;
 }
 
+/* ============================================================================
+   FLAT SEAMLESS PROFILE & USER JOURNEY / CONTENT LAYOUT
+   Removes outer floating card boxes, heavy drop shadows, and nested white cards
+   so sections sit cleanly on the page background with subtle hairline dividers.
+   ============================================================================ */
+.app-shell .profile-page.profile-page--flat {
+  --pf-divider: rgba(255, 255, 255, 0.11);
+  --pf-hover: rgba(255, 255, 255, 0.04);
+  --pf-subtle-pill: rgba(255, 255, 255, 0.07);
+  --pf-text: #ffffff;
+  --pf-muted: #b5a7c3;
+  --pf-accent-link: #f0ca78;
+  display: flex !important;
+  flex-direction: column !important;
+  gap: 0 !important;
+  padding-bottom: 24px !important;
+}
 
+.app-shell.theme-light .profile-page.profile-page--flat {
+  --pf-divider: rgba(229, 231, 235, 0.88);
+  --pf-hover: rgba(15, 23, 42, 0.03);
+  --pf-subtle-pill: rgba(15, 23, 42, 0.055);
+  --pf-text: #181420;
+  --pf-muted: #645a70;
+  --pf-accent-link: #8f26a8;
+}
+
+/* 1. Profile Hero & User Details directly on flat background */
+.app-shell .profile-page--flat .profile-hero {
+  background: transparent !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  overflow: visible !important;
+  padding: 0 !important;
+}
+
+.app-shell .profile-page--flat .profile-cover {
+  border-radius: 14px !important;
+  overflow: hidden !important;
+  box-shadow: none !important;
+}
+
+.app-shell .profile-page--flat .profile-identity {
+  padding: 0 4px !important;
+  margin-top: -36px !important;
+}
+
+.app-shell .profile-page--flat .profile-main-actions button {
+  box-shadow: none !important;
+  min-height: 36px !important;
+  padding: 7px 12px !important;
+  border-radius: 10px !important;
+  font-weight: 700 !important;
+  transition: background-color 0.16s ease, transform 0.16s ease !important;
+}
+
+.app-shell .profile-page--flat .profile-name-block {
+  padding: 12px 4px 14px !important;
+}
+
+.app-shell .profile-page--flat .profile-name-line h1 {
+  color: var(--pf-text) !important;
+}
+
+.app-shell .profile-page--flat .profile-id-line {
+  color: var(--pf-muted) !important;
+  display: flex !important;
+  align-items: center !important;
+  gap: 6px !important;
+  margin: 6px 0 !important;
+  font-size: 11.5px !important;
+}
+
+.app-shell .profile-page--flat .profile-id-line button {
+  min-width: 28px !important;
+  min-height: 28px !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  border-radius: 7px !important;
+  color: var(--pf-muted) !important;
+}
+
+.app-shell .profile-page--flat .profile-bio {
+  color: var(--pf-text) !important;
+  opacity: 0.88;
+}
+
+.app-shell .profile-page--flat .vip-chip,
+.app-shell .profile-page--flat .member-chip,
+.app-shell .profile-page--flat .profile-featured-level {
+  box-shadow: none !important;
+}
+
+.app-shell.theme-light .profile-page--flat .vip-chip,
+.app-shell.theme-light .profile-page--flat .member-chip {
+  background: #23192d !important;
+  border-color: rgba(240, 202, 120, 0.35) !important;
+  color: #f6d78a !important;
+}
+
+.app-shell.theme-light .profile-page--flat .profile-share-btn {
+  background: transparent !important;
+  border: 1px solid var(--pf-divider) !important;
+  color: var(--pf-text) !important;
+}
+
+/* Couple space flat row with subtle hairline dividers */
+.app-shell .profile-page--flat .couple-link-card {
+  width: 100% !important;
+  background: transparent !important;
+  border: 0 !important;
+  border-top: 1px solid var(--pf-divider) !important;
+  border-bottom: 1px solid var(--pf-divider) !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  padding: 14px 4px !important;
+  min-height: 58px !important;
+  color: var(--pf-text) !important;
+  transition: background-color 0.16s ease !important;
+}
+
+.app-shell .profile-page--flat .couple-link-card:hover {
+  background: var(--pf-hover) !important;
+  transform: none !important;
+  box-shadow: none !important;
+}
+
+.app-shell .profile-page--flat .couple-link-card b {
+  font-size: 13px !important;
+  color: var(--pf-text) !important;
+}
+
+.app-shell .profile-page--flat .couple-link-card small {
+  font-size: 11.5px !important;
+  color: var(--pf-muted) !important;
+}
+
+.app-shell .profile-page--flat .couple-link-card > svg {
+  color: var(--pf-muted) !important;
+  flex-shrink: 0;
+}
+
+/* Following / Followers / Likes flat stats strip */
+.app-shell .profile-page--flat .profile-stats {
+  background: transparent !important;
+  border: 0 !important;
+  border-bottom: 1px solid var(--pf-divider) !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  padding: 14px 4px !important;
+}
+
+.app-shell .profile-page--flat .profile-stats > div {
+  border-right: 1px solid var(--pf-divider) !important;
+}
+
+.app-shell .profile-page--flat .profile-stats > div:last-child {
+  border-right: 0 !important;
+}
+
+.app-shell .profile-page--flat .profile-stats b {
+  font-size: 17px !important;
+  font-variant-numeric: tabular-nums !important;
+  color: var(--pf-text) !important;
+}
+
+.app-shell .profile-page--flat .profile-stats span {
+  font-size: 11px !important;
+  color: var(--pf-muted) !important;
+}
+
+/* 2. Super Admin Panel, Share & Earn Rewards, and PK Arena sections */
+.app-shell .profile-page--flat .pp-super-admin-entry-card {
+  margin: 0 !important;
+  padding: 14px 0 !important;
+  border-bottom: 1px solid var(--pf-divider) !important;
+}
+
+.app-shell .profile-page--flat .pp-super-admin-entry-card > button {
+  border-radius: 14px !important;
+  box-shadow: none !important;
+  border: 1px solid rgba(251, 191, 36, 0.34) !important;
+}
+
+.app-shell .profile-page--flat .pp-sa-entry-badge {
+  box-shadow: none !important;
+}
+
+.app-shell .profile-page--flat .pp-share-earn-profile-card,
+.app-shell .profile-page--flat .pp-profile-pk-card {
+  margin: 0 !important;
+  padding: 16px 0 !important;
+  border-bottom: 1px solid var(--pf-divider) !important;
+  background: transparent !important;
+}
+
+.app-shell .profile-page--flat .pp-se-profile-trigger,
+.app-shell .profile-page--flat .pp-pk-profile-trigger {
+  background: transparent !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  padding: 2px 4px !important;
+  color: var(--pf-text) !important;
+}
+
+.app-shell .profile-page--flat .pp-se-profile-icon,
+.app-shell .profile-page--flat .pp-pk-profile-icon,
+.app-shell .profile-page--flat .pp-se-profile-cta {
+  box-shadow: none !important;
+}
+
+.app-shell .profile-page--flat .pp-se-profile-stats,
+.app-shell .profile-page--flat .pp-pk-profile-stats {
+  border-top: 1px solid var(--pf-divider) !important;
+  padding-top: 10px !important;
+  margin-top: 2px !important;
+}
+
+.app-shell.theme-light .profile-page--flat .pp-se-profile-stats > span {
+  background: var(--pf-subtle-pill) !important;
+  border-color: var(--pf-divider) !important;
+  color: #334155 !important;
+}
+
+.app-shell.theme-light .profile-page--flat .pp-se-profile-code {
+  background: rgba(14, 165, 233, 0.1) !important;
+  border-color: rgba(2, 132, 199, 0.28) !important;
+  color: #0369a1 !important;
+}
+
+/* 3. Quick Grid (Top Achievements / My Wallet / Agency Center / Ranking) */
+.app-shell .profile-page--flat .profile-quick-grid {
+  display: grid !important;
+  grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  gap: 0 !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  border-bottom: 1px solid var(--pf-divider) !important;
+  background: transparent !important;
+}
+
+.app-shell .profile-page--flat .profile-quick-grid > button {
+  background: transparent !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  padding: 16px 12px !important;
+  min-height: 84px !important;
+  color: var(--pf-text) !important;
+  transition: background-color 0.16s ease !important;
+}
+
+.app-shell .profile-page--flat .profile-quick-grid > button:hover {
+  background: var(--pf-hover) !important;
+  transform: none !important;
+  box-shadow: none !important;
+}
+
+.app-shell .profile-page--flat .profile-quick-grid > button:nth-child(odd) {
+  border-right: 1px solid var(--pf-divider) !important;
+  padding-left: 4px !important;
+}
+
+.app-shell .profile-page--flat .profile-quick-grid > button:nth-child(even) {
+  padding-right: 4px !important;
+}
+
+.app-shell .profile-page--flat .profile-quick-grid > button:nth-child(1),
+.app-shell .profile-page--flat .profile-quick-grid > button:nth-child(2) {
+  border-bottom: 1px solid var(--pf-divider) !important;
+}
+
+.app-shell .profile-page--flat .profile-quick-grid .quick-icon {
+  box-shadow: none !important;
+}
+
+.app-shell .profile-page--flat .profile-quick-grid b {
+  color: var(--pf-text) !important;
+}
+
+.app-shell .profile-page--flat .profile-quick-grid small {
+  color: var(--pf-muted) !important;
+}
+
+@media (min-width: 700px) {
+  .app-shell .profile-page--flat .profile-quick-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr)) !important;
+  }
+
+  .app-shell .profile-page--flat .profile-quick-grid > button {
+    border-bottom: 0 !important;
+    border-right: 1px solid var(--pf-divider) !important;
+    padding: 18px 14px !important;
+  }
+
+  .app-shell .profile-page--flat .profile-quick-grid > button:first-child {
+    padding-left: 4px !important;
+  }
+
+  .app-shell .profile-page--flat .profile-quick-grid > button:last-child {
+    border-right: 0 !important;
+    padding-right: 4px !important;
+  }
+}
+
+/* 4. YOUR JOURNEY — Levels & VIP flat rows with hairline dividers */
+.app-shell .profile-page--flat .profile-progress-panel {
+  background: transparent !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  padding: 20px 4px 6px !important;
+  border-bottom: 1px solid var(--pf-divider) !important;
+}
+
+.app-shell .profile-page--flat .profile-section-heading {
+  margin-bottom: 6px !important;
+}
+
+.app-shell .profile-page--flat .profile-section-heading h2 {
+  color: var(--pf-text) !important;
+  font-size: 17px !important;
+  font-weight: 800 !important;
+}
+
+.app-shell .profile-page--flat .profile-section-heading .eyebrow,
+.app-shell .profile-page--flat .vip-collection-entry .eyebrow {
+  color: var(--pf-muted) !important;
+  font-size: 10px !important;
+  font-weight: 700 !important;
+  letter-spacing: 0.08em !important;
+}
+
+.app-shell .profile-page--flat .profile-section-heading button,
+.app-shell .profile-page--flat .badge-list-link {
+  color: var(--pf-accent-link) !important;
+  font-size: 12px !important;
+  font-weight: 700 !important;
+  padding: 4px 0 !important;
+  min-height: 32px !important;
+}
+
+.app-shell .profile-page--flat .level-vip-row {
+  padding: 16px 0 !important;
+  border-bottom: 1px solid var(--pf-divider) !important;
+}
+
+.app-shell .profile-page--flat .level-profile-preview {
+  width: 100% !important;
+  background: transparent !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  padding: 0 !important;
+  gap: 12px !important;
+  color: var(--pf-text) !important;
+}
+
+.app-shell .profile-page--flat .level-profile-preview > span {
+  flex: 1 !important;
+  min-width: 0 !important;
+  gap: 5px !important;
+}
+
+.app-shell .profile-page--flat .level-profile-preview b {
+  font-size: 13.5px !important;
+  color: var(--pf-text) !important;
+}
+
+.app-shell .profile-page--flat .level-profile-preview small {
+  font-size: 11.5px !important;
+  color: var(--pf-muted) !important;
+  font-variant-numeric: tabular-nums !important;
+}
+
+.app-shell .profile-page--flat .level-progress {
+  width: min(240px, 100%) !important;
+  height: 6px !important;
+  margin: 2px 0 !important;
+  background: var(--pf-subtle-pill) !important;
+}
+
+.app-shell .profile-page--flat .muted-chevron {
+  color: var(--pf-muted) !important;
+  flex-shrink: 0;
+}
+
+.app-shell .profile-page--flat .vip-badge-row {
+  margin: 0 !important;
+  padding: 16px 0 !important;
+  background: transparent !important;
+  border: 0 !important;
+  border-bottom: 1px solid var(--pf-divider) !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  gap: 12px !important;
+}
+
+.app-shell .profile-page--flat .vip-badge-row .level-copy b {
+  font-size: 13.5px !important;
+  color: var(--pf-text) !important;
+}
+
+.app-shell .profile-page--flat .vip-badge-row .level-copy small {
+  font-size: 11.5px !important;
+  color: var(--pf-muted) !important;
+}
+
+.app-shell.theme-light .profile-page--flat .vip-current {
+  background: rgba(16, 185, 129, 0.12) !important;
+  border-color: rgba(16, 185, 129, 0.35) !important;
+  color: #047857 !important;
+}
+
+.app-shell .profile-page--flat .profile-badges-row {
+  padding: 16px 0 !important;
+  border-bottom: 1px solid var(--pf-divider) !important;
+  display: flex !important;
+  flex-direction: column !important;
+  align-items: flex-start !important;
+  gap: 10px !important;
+}
+
+.app-shell .profile-page--flat .badge-collection {
+  padding: 0 !important;
+  gap: 10px !important;
+  align-items: center !important;
+}
+
+.app-shell .profile-page--flat .mini-badge {
+  width: 32px !important;
+  height: 32px !important;
+  box-shadow: none !important;
+}
+
+.app-shell .profile-page--flat .mini-badge.more-badges {
+  width: auto !important;
+  padding: 0 10px !important;
+  font-size: 10px !important;
+  font-weight: 800 !important;
+}
+
+.app-shell .profile-page--flat .badge-list-link {
+  margin: 0 !important;
+}
+
+.app-shell .profile-page--flat .vip-collection-entry {
+  background: transparent !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  padding: 16px 0 12px !important;
+  gap: 12px !important;
+}
+
+.app-shell .profile-page--flat .vip-collection-entry b {
+  font-size: 13.5px !important;
+  color: var(--pf-text) !important;
+}
+
+.app-shell .profile-page--flat .vip-collection-entry small {
+  font-size: 11.5px !important;
+  color: var(--pf-muted) !important;
+}
+
+.app-shell .profile-page--flat .vip-collection-entry button {
+  box-shadow: none !important;
+  flex-shrink: 0 !important;
+  padding: 9px 13px !important;
+  border-radius: 10px !important;
+  font-size: 11px !important;
+}
+
+/* 5. YOUR CONTENT — Videos directly on flat background */
+.app-shell .profile-page--flat .profile-videos-section {
+  background: transparent !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  padding: 20px 4px 12px !important;
+}
+
+.app-shell .profile-page--flat .profile-video-tabs {
+  gap: 6px !important;
+  margin: 14px 0 16px !important;
+}
+
+.app-shell .profile-page--flat .video-tab {
+  min-height: 38px !important;
+  border-radius: 10px !important;
+  box-shadow: none !important;
+  font-size: 11.5px !important;
+  font-weight: 700 !important;
+}
+
+.app-shell.theme-light .profile-page--flat .video-tab:not(.active) {
+  background: transparent !important;
+  border: 1px solid var(--pf-divider) !important;
+  color: var(--pf-muted) !important;
+}
+
+.app-shell .profile-page--flat .video-tab.active {
+  box-shadow: none !important;
+}
+
+.app-shell .profile-page--flat .profile-reel-tile {
+  box-shadow: none !important;
+  border-radius: 10px !important;
+}
+
+.app-shell .profile-page--flat .video-empty-card {
+  background: transparent !important;
+  border: 1px dashed var(--pf-divider) !important;
+  border-radius: 12px !important;
+  box-shadow: none !important;
+  color: var(--pf-text) !important;
+}
+
+.app-shell .profile-page--flat .video-empty-card b {
+  color: var(--pf-text) !important;
+}
+
+.app-shell .profile-page--flat .video-empty-card small {
+  color: var(--pf-muted) !important;
+}
+
+/* ============================================================================
+   PROFILE ID COUNTRY FLAG & LANGUAGE / COUNTRY SETTINGS PANEL
+   ============================================================================ */
+.app-shell .profile-page--flat .profile-id-line {
+  flex-wrap: wrap !important;
+}
+
+.app-shell .profile-id-flag {
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 5px !important;
+  min-height: 26px !important;
+  padding: 2px 8px !important;
+  border-radius: 7px !important;
+  border: 1px solid rgba(255, 255, 255, 0.16) !important;
+  background: rgba(255, 255, 255, 0.06) !important;
+  color: #f4edf9 !important;
+  font-size: 11px !important;
+  font-weight: 700 !important;
+  letter-spacing: 0.03em !important;
+  cursor: pointer !important;
+  transition: background-color 0.16s ease, border-color 0.16s ease !important;
+}
+
+.app-shell .profile-id-flag:hover {
+  background: rgba(255, 255, 255, 0.12) !important;
+  border-color: rgba(240, 202, 120, 0.45) !important;
+}
+
+.app-shell.theme-light .profile-id-flag {
+  background: rgba(15, 23, 42, 0.045) !important;
+  border-color: rgba(15, 23, 42, 0.12) !important;
+  color: #1e1828 !important;
+}
+
+.app-shell.theme-light .profile-id-flag:hover {
+  background: rgba(15, 23, 42, 0.085) !important;
+  border-color: rgba(143, 38, 168, 0.35) !important;
+}
+
+.pp-flag-emoji {
+  font-size: 14px !important;
+  line-height: 1 !important;
+}
+
+.profile-id-flag-sub {
+  opacity: 0.85;
+  font-size: 12px;
+}
+
+.pp-visit-handle {
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  flex-wrap: wrap !important;
+  gap: 6px !important;
+}
+
+.pp-visit-id-flag {
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 4px !important;
+  padding: 2px 7px !important;
+  border-radius: 6px !important;
+  border: 1px solid rgba(255, 255, 255, 0.16) !important;
+  background: rgba(255, 255, 255, 0.07) !important;
+  font-size: 10.5px !important;
+  font-weight: 700 !important;
+  letter-spacing: 0.03em !important;
+}
+
+.app-shell.theme-light .pp-visit-id-flag {
+  background: rgba(15, 23, 42, 0.05) !important;
+  border-color: rgba(15, 23, 42, 0.12) !important;
+  color: #1e1828 !important;
+}
+
+.profile-editor-modal select {
+  width: 100%;
+  min-height: 42px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 600;
+  outline: none;
+}
+
+.profile-editor-modal select option {
+  background: #1b1526;
+  color: #ffffff;
+}
+
+.app-shell.theme-light .profile-editor-modal select {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.16);
+  color: #181420;
+}
+
+.app-shell.theme-light .profile-editor-modal select option {
+  background: #ffffff;
+  color: #181420;
+}
+
+.settings-locale-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.settings-locale-preview {
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.settings-locale-preview small {
+  display: block;
+  font-size: 10.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  opacity: 0.7;
+  margin-bottom: 4px;
+}
+
+.settings-locale-preview b {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 14px;
+  margin-bottom: 3px;
+}
+
+.settings-locale-preview > div > span {
+  font-size: 11.5px;
+  opacity: 0.78;
+}
+
+.settings-locale-flag-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(240, 202, 120, 0.35);
+  background: rgba(240, 202, 120, 0.12);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.settings-locale-locations {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.settings-locale-locations > div {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.settings-locale-locations small {
+  display: block;
+  font-size: 10px;
+  opacity: 0.68;
+  margin-bottom: 3px;
+}
+
+.settings-locale-locations b {
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.settings-locale-field {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.settings-locale-field label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.settings-locale-auto-btn {
+  align-self: flex-start;
+  min-height: 36px;
+  padding: 7px 12px;
+  border-radius: 9px;
+  border: 1px solid rgba(240, 202, 120, 0.35);
+  background: rgba(240, 202, 120, 0.12);
+  color: #f6d78a;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.settings-lang-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.settings-lang-option {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 10px 12px;
+  min-height: 48px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.04);
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.settings-lang-option b {
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.settings-lang-option small {
+  font-size: 10.5px;
+  opacity: 0.72;
+}
+
+.settings-lang-option.selected {
+  border-color: #f0ca78;
+  background: rgba(240, 202, 120, 0.14);
+}
+
+.app-shell.theme-light .settings-locale-preview,
+.app-shell.theme-light .settings-locale-locations > div,
+.app-shell.theme-light .settings-lang-option {
+  background: rgba(15, 23, 42, 0.03);
+  border-color: rgba(15, 23, 42, 0.12);
+  color: #181420;
+}
+
+.app-shell.theme-light .settings-locale-auto-btn {
+  background: rgba(143, 38, 168, 0.09);
+  border-color: rgba(143, 38, 168, 0.32);
+  color: #7c1f94;
+}
+
+.app-shell.theme-light .settings-lang-option.selected {
+  border-color: #8f26a8;
+  background: rgba(143, 38, 168, 0.1);
+}
+
+/* ============================================================================
+   NATIVE MOBILE SINGLE-COLUMN SETTINGS UI (VERTICAL TAP LIST + DETAIL VIEW)
+   ============================================================================ */
+.app-shell .pp-settings-modal {
+  display: flex !important;
+  flex-direction: column !important;
+  width: min(540px, calc(100vw - 20px)) !important;
+  max-height: calc(100dvh - 28px - env(safe-area-inset-top) - env(safe-area-inset-bottom)) !important;
+  padding: 0 !important;
+  overflow: hidden !important;
+  border-radius: 18px !important;
+}
+
+.app-shell .pp-settings-header {
+  display: flex !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  gap: 10px !important;
+  padding: 14px 16px !important;
+  margin: 0 !important;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1) !important;
+  flex-shrink: 0 !important;
+}
+
+.app-shell .pp-settings-header-left {
+  display: flex !important;
+  align-items: center !important;
+  gap: 10px !important;
+  min-width: 0 !important;
+  flex: 1 !important;
+}
+
+.app-shell .pp-settings-header-left > div {
+  min-width: 0 !important;
+}
+
+.app-shell .pp-settings-header-left h2 {
+  display: flex !important;
+  align-items: center !important;
+  gap: 8px !important;
+  font-size: 16px !important;
+  font-weight: 800 !important;
+  margin: 0 !important;
+  white-space: nowrap !important;
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
+}
+
+.app-shell .pp-settings-back-btn,
+.app-shell .pp-settings-close-btn {
+  width: 38px !important;
+  height: 38px !important;
+  min-width: 38px !important;
+  min-height: 38px !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  border-radius: 10px !important;
+  border: 1px solid rgba(255, 255, 255, 0.14) !important;
+  background: rgba(255, 255, 255, 0.06) !important;
+  color: inherit !important;
+  cursor: pointer !important;
+  flex-shrink: 0 !important;
+  padding: 0 !important;
+}
+
+.app-shell .pp-settings-body {
+  flex: 1 1 auto !important;
+  min-height: 0 !important;
+  overflow-y: auto !important;
+  overscroll-behavior: contain !important;
+  -webkit-overflow-scrolling: touch !important;
+  padding: 12px 16px 18px !important;
+  display: flex !important;
+  flex-direction: column !important;
+  gap: 10px !important;
+}
+
+.app-shell .pp-settings-brand-compact {
+  margin: 0 !important;
+  padding: 10px 4px 12px !important;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.09) !important;
+  background: transparent !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+}
+
+.app-shell .pp-settings-list {
+  display: flex !important;
+  flex-direction: column !important;
+  width: 100% !important;
+  gap: 0 !important;
+}
+
+.app-shell .pp-settings-row {
+  display: flex !important;
+  align-items: center !important;
+  gap: 12px !important;
+  width: 100% !important;
+  min-height: 56px !important;
+  padding: 11px 6px !important;
+  margin: 0 !important;
+  background: transparent !important;
+  border: 0 !important;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.09) !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  color: #f6effa !important;
+  text-align: left !important;
+  cursor: pointer !important;
+  transition: background-color 0.14s ease !important;
+}
+
+.app-shell .pp-settings-row:last-child {
+  border-bottom: 0 !important;
+}
+
+.app-shell .pp-settings-row:hover,
+.app-shell .pp-settings-row:active {
+  background: rgba(255, 255, 255, 0.05) !important;
+}
+
+.app-shell .pp-settings-row-icon {
+  width: 36px !important;
+  height: 36px !important;
+  min-width: 36px !important;
+  border-radius: 10px !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  background: rgba(255, 255, 255, 0.07) !important;
+  color: #f0ca78 !important;
+  flex-shrink: 0 !important;
+}
+
+.app-shell .pp-settings-row-text {
+  flex: 1 1 auto !important;
+  min-width: 0 !important;
+  display: flex !important;
+  flex-direction: column !important;
+  gap: 2px !important;
+}
+
+.app-shell .pp-settings-row-text b {
+  font-size: 14px !important;
+  font-weight: 700 !important;
+  line-height: 1.25 !important;
+  white-space: nowrap !important;
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
+}
+
+.app-shell .pp-settings-row-text small {
+  font-size: 11.5px !important;
+  opacity: 0.68 !important;
+  line-height: 1.25 !important;
+  white-space: nowrap !important;
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
+}
+
+.app-shell .pp-settings-row-arrow {
+  opacity: 0.5 !important;
+  flex-shrink: 0 !important;
+}
+
+.app-shell .pp-settings-row.is-warn .pp-settings-row-icon {
+  background: rgba(245, 158, 11, 0.14) !important;
+  color: #fbbf24 !important;
+}
+
+.app-shell .pp-settings-row.is-danger {
+  color: #fda4af !important;
+}
+
+.app-shell .pp-settings-row.is-danger .pp-settings-row-icon {
+  background: rgba(244, 63, 94, 0.15) !important;
+  color: #fb7185 !important;
+}
+
+.app-shell .pp-settings-detail {
+  width: 100% !important;
+  padding: 4px 0 12px !important;
+}
+
+.app-shell.theme-light .pp-settings-header {
+  border-bottom-color: rgba(15, 23, 42, 0.1) !important;
+}
+
+.app-shell.theme-light .pp-settings-back-btn,
+.app-shell.theme-light .pp-settings-close-btn {
+  background: rgba(15, 23, 42, 0.05) !important;
+  border-color: rgba(15, 23, 42, 0.12) !important;
+  color: #181420 !important;
+}
+
+.app-shell.theme-light .pp-settings-brand-compact,
+.app-shell.theme-light .pp-settings-row {
+  border-bottom-color: rgba(15, 23, 42, 0.09) !important;
+}
+
+.app-shell.theme-light .pp-settings-row {
+  color: #181420 !important;
+}
+
+.app-shell.theme-light .pp-settings-row:hover,
+.app-shell.theme-light .pp-settings-row:active {
+  background: rgba(15, 23, 42, 0.035) !important;
+}
+
+.app-shell.theme-light .pp-settings-row-icon {
+  background: rgba(143, 38, 168, 0.09) !important;
+  color: #8f26a8 !important;
+}
+
+.app-shell.theme-light .pp-settings-row.is-warn .pp-settings-row-icon {
+  background: rgba(217, 119, 6, 0.12) !important;
+  color: #b45309 !important;
+}
+
+.app-shell.theme-light .pp-settings-row.is-danger {
+  color: #be123c !important;
+}
+
+.app-shell.theme-light .pp-settings-row.is-danger .pp-settings-row-icon {
+  background: rgba(225, 29, 72, 0.11) !important;
+  color: #e11d48 !important;
+}
+
+/* ============================================================================
+   LUXURY SVIP / VIP WINGED ENTRY BANNER + LOWER-30% ENTRY ANIMATION STAGE
+   Strictly occupies the lower 50% of screen (top 50% stays 100% clear for
+   Solo hosts, 1v1 PK cameras, and Party seats).
+   ============================================================================ */
+.pp-vip-entry-stage {
+  position: fixed;
+  top: 50%;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 50%;
+  z-index: 68;
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-start;
+  padding: 6px 10px calc(10px + env(safe-area-inset-bottom, 0px));
+  overflow: hidden;
+  box-sizing: border-box;
+}
+
+.pp-vip-entry-stage.is-preview {
+  position: absolute;
+  top: 46%;
+  height: 54%;
+  z-index: 12;
+  padding: 6px 8px 8px;
+}
+
+.pp-vip-entry-stage.is-ride-only {
+  justify-content: flex-end;
+}
+
+.pp-vip-entry-banner {
+  position: relative;
+  pointer-events: auto;
+  width: min(96vw, 430px);
+  max-width: 100%;
+  padding: 20px 4px 4px;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  text-align: left;
+  flex-shrink: 0;
+  animation: ppVipBannerSlideIn 0.62s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.pp-vip-top-crest {
+  position: absolute;
+  top: 0;
+  left: 50%;
+  transform: translateX(-44%);
+  z-index: 6;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  filter: drop-shadow(0 4px 12px rgba(250, 204, 21, 0.55));
+}
+
+.pp-vip-crest-wing {
+  width: 38px;
+  height: 26px;
+  margin: 0 -7px;
+  animation: ppVipWingFlutter 2.2s ease-in-out infinite;
+}
+
+.pp-vip-crest-plaque {
+  position: relative;
+  z-index: 2;
+  min-width: 78px;
+  padding: 2px 14px 3px;
+  border-radius: 10px 10px 14px 14px;
+  background: linear-gradient(180deg, #6d28d9 0%, #3b0764 55%, #1e0538 100%);
+  border: 2px solid #facc15;
+  box-shadow:
+    0 0 0 1px rgba(255, 247, 173, 0.7) inset,
+    0 0 18px rgba(217, 70, 239, 0.72),
+    0 4px 12px rgba(0, 0, 0, 0.55);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.pp-vip-crest-crown {
+  position: absolute;
+  top: -15px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 28px;
+  height: 18px;
+  filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.6));
+}
+
+.pp-vip-crest-plaque strong {
+  font-size: 16px;
+  font-weight: 900;
+  letter-spacing: 0.08em;
+  line-height: 1.05;
+  background: linear-gradient(180deg, #fffbeb 0%, #fde047 45%, #f59e0b 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  filter: drop-shadow(0 1px 2px rgba(30, 5, 56, 0.95));
+}
+
+.pp-vip-banner-shell {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 76px;
+  padding: 12px 10px 10px 8px;
+  border-radius: 18px 22px 18px 22px;
+  background:
+    radial-gradient(circle at 22% 15%, rgba(217, 70, 239, 0.48), transparent 48%),
+    radial-gradient(circle at 82% 85%, rgba(250, 204, 21, 0.28), transparent 52%),
+    linear-gradient(135deg, rgba(46, 10, 82, 0.96) 0%, rgba(24, 6, 48, 0.97) 52%, rgba(56, 12, 92, 0.96) 100%);
+  border: 2px solid rgba(250, 204, 21, 0.9);
+  box-shadow:
+    0 0 0 1px rgba(232, 121, 249, 0.65),
+    0 0 26px rgba(192, 38, 211, 0.58),
+    0 10px 28px rgba(0, 0, 0, 0.58),
+    inset 0 1px 14px rgba(254, 240, 138, 0.34);
+  overflow: visible;
+}
+
+.pp-vip-entry-banner.is-vip:not(.is-svip) .pp-vip-banner-shell {
+  background:
+    radial-gradient(circle at 22% 15%, rgba(250, 204, 21, 0.34), transparent 50%),
+    linear-gradient(135deg, rgba(45, 18, 74, 0.96) 0%, rgba(22, 10, 44, 0.97) 52%, rgba(64, 28, 72, 0.96) 100%);
+  box-shadow:
+    0 0 0 1px rgba(253, 224, 71, 0.72),
+    0 0 24px rgba(245, 158, 11, 0.52),
+    0 10px 26px rgba(0, 0, 0, 0.56),
+    inset 0 1px 14px rgba(254, 240, 138, 0.42);
+}
+
+.pp-vip-shimmer {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.pp-vip-shimmer::after {
+  content: '';
+  position: absolute;
+  top: -20%;
+  left: -45%;
+  width: 36%;
+  height: 150%;
+  transform: rotate(22deg);
+  background: linear-gradient(90deg, transparent, rgba(255, 249, 196, 0.32), transparent);
+  animation: ppVipShimmerSweep 2.6s ease-in-out infinite;
+}
+
+/* Left Winged DP Medallion + Crown + Pardais Party Shield */
+.pp-vip-avatar-cluster {
+  position: relative;
+  width: 72px;
+  height: 72px;
+  flex-shrink: 0;
+  margin-left: 2px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.pp-vip-avatar-wing {
+  position: absolute;
+  top: 4px;
+  width: 34px;
+  height: 58px;
+  z-index: 1;
+  filter: drop-shadow(0 2px 8px rgba(250, 204, 21, 0.65));
+  animation: ppVipWingFlutter 2.4s ease-in-out infinite;
+}
+
+.pp-vip-avatar-wing.is-left {
+  left: -17px;
+}
+
+.pp-vip-avatar-wing.is-right {
+  right: -14px;
+}
+
+.pp-vip-avatar-crown {
+  position: absolute;
+  top: -19px;
+  left: 50%;
+  transform: translateX(-50%) rotate(-4deg);
+  width: 44px;
+  height: 28px;
+  z-index: 5;
+  filter: drop-shadow(0 3px 6px rgba(0, 0, 0, 0.65));
+}
+
+.pp-vip-avatar-ring {
+  position: relative;
+  z-index: 3;
+  width: 60px;
+  height: 60px;
+  border-radius: 999px;
+  padding: 3px;
+  background: conic-gradient(from 0deg, #fffbeb, #facc15, #f59e0b, #fde047, #d946ef, #facc15, #fffbeb);
+  box-shadow:
+    0 0 0 2px rgba(255, 245, 173, 0.8),
+    0 0 18px rgba(250, 204, 21, 0.82),
+    0 0 26px rgba(217, 70, 239, 0.55);
+}
+
+.pp-vip-avatar-inner {
+  width: 100%;
+  height: 100%;
+  border-radius: 999px;
+  overflow: hidden;
+  background: linear-gradient(135deg, #581c87, #1e1b4b);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #fef08a;
+  font-size: 22px;
+  font-weight: 900;
+}
+
+.pp-vip-avatar-inner img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.pp-vip-brand-shield {
+  position: absolute;
+  left: -6px;
+  bottom: -9px;
+  z-index: 6;
+  width: 34px;
+  padding: 2px 2px 3px;
+  border-radius: 7px 7px 14px 14px;
+  background: linear-gradient(180deg, #7e22ce 0%, #3b0764 100%);
+  border: 1.5px solid #fde047;
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.65);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  line-height: 0.92;
+  text-align: center;
+}
+
+.pp-vip-brand-shield b {
+  font-size: 11px;
+  font-weight: 900;
+  color: #fde047;
+}
+
+.pp-vip-brand-shield span {
+  font-size: 6.4px;
+  font-weight: 800;
+  color: #fffbeb;
+  letter-spacing: 0.01em;
+}
+
+.pp-vip-brand-shield small {
+  font-size: 6px;
+  font-weight: 700;
+  color: #facc15;
+}
+
+/* Center Headline & User Info Row */
+.pp-vip-center-copy {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  z-index: 3;
+  padding-left: 4px;
+}
+
+.pp-vip-headline {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: nowrap;
+  white-space: nowrap;
+}
+
+.pp-vip-headline-lead {
+  font-size: 13.5px;
+  font-weight: 800;
+  font-style: italic;
+  color: #ffffff;
+  text-shadow: 0 2px 8px rgba(0, 0, 0, 0.72);
+}
+
+.pp-vip-headline-tier {
+  font-size: 17px;
+  font-weight: 900;
+  font-style: italic;
+  letter-spacing: 0.03em;
+  background: linear-gradient(180deg, #fffbeb 0%, #fde047 48%, #f59e0b 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.85));
+}
+
+.pp-vip-inline-crown {
+  width: 22px;
+  height: 15px;
+  flex-shrink: 0;
+  filter: drop-shadow(0 2px 4px rgba(250, 204, 21, 0.65));
+}
+
+.pp-vip-user-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 4px 8px;
+  border-radius: 10px;
+  background: linear-gradient(90deg, rgba(15, 5, 32, 0.78) 0%, rgba(44, 12, 74, 0.56) 100%);
+  border: 1px solid rgba(250, 204, 21, 0.42);
+}
+
+.pp-vip-user-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+
+.pp-vip-user-ic {
+  color: #e9d5ff;
+  flex-shrink: 0;
+}
+
+.pp-vip-flag {
+  font-style: normal;
+  font-size: 12px;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.pp-vip-user-name b {
+  font-size: 13px;
+  font-weight: 800;
+  font-style: italic;
+  color: #ffffff;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pp-vip-divider {
+  color: #fde047;
+  font-size: 10px;
+  opacity: 0.85;
+  flex-shrink: 0;
+}
+
+.pp-vip-level-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 8px 2px 5px;
+  border-radius: 999px;
+  background: linear-gradient(180deg, rgba(120, 53, 15, 0.92), rgba(69, 26, 3, 0.96));
+  border: 1px solid #facc15;
+  box-shadow: 0 0 10px rgba(250, 204, 21, 0.4);
+  flex-shrink: 0;
+}
+
+.pp-vip-level-star {
+  font-style: normal;
+  font-size: 11px;
+  color: #fde047;
+  line-height: 1;
+}
+
+.pp-vip-level-pill b {
+  font-size: 11.5px;
+  font-weight: 900;
+  color: #fef08a;
+  letter-spacing: 0.02em;
+}
+
+/* Right Angled VIP No. Badge + Tilted Crown */
+.pp-vip-right-cluster {
+  position: relative;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  padding-top: 10px;
+  z-index: 4;
+}
+
+.pp-vip-right-crown {
+  position: absolute;
+  top: -22px;
+  right: 4px;
+  width: 42px;
+  height: 27px;
+  transform: rotate(15deg);
+  filter: drop-shadow(0 3px 8px rgba(250, 204, 21, 0.72));
+}
+
+.pp-vip-no-badge {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 3px;
+  padding: 5px 10px;
+  border-radius: 10px;
+  transform: skewX(-10deg);
+  background: linear-gradient(135deg, #431407 0%, #7c2d12 45%, #270a3d 100%);
+  border: 2px solid #facc15;
+  box-shadow:
+    0 0 14px rgba(250, 204, 21, 0.65),
+    0 0 22px rgba(217, 70, 239, 0.45),
+    inset 0 1px 6px rgba(254, 240, 138, 0.45);
+}
+
+.pp-vip-no-label {
+  transform: skewX(10deg);
+  font-size: 10px;
+  font-weight: 800;
+  color: #fef3c7;
+  white-space: nowrap;
+}
+
+.pp-vip-no-num {
+  transform: skewX(10deg);
+  font-size: 18px;
+  font-weight: 900;
+  line-height: 1;
+  background: linear-gradient(180deg, #fffbeb 0%, #fde047 50%, #f59e0b 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+/* Floating Decorative Hearts & Confetti Ribbons */
+.pp-vip-heart {
+  position: absolute;
+  color: #f0abfc;
+  font-size: 14px;
+  text-shadow: 0 0 10px rgba(232, 121, 249, 0.9);
+  pointer-events: none;
+  z-index: 7;
+  animation: ppVipFloatUp 2.6s ease-in-out infinite;
+}
+
+.pp-vip-heart.h1 {
+  top: 4px;
+  left: 26%;
+}
+
+.pp-vip-heart.h2 {
+  top: 10px;
+  right: 22%;
+  font-size: 12px;
+  animation-delay: 0.7s;
+}
+
+.pp-vip-confetti {
+  position: absolute;
+  width: 10px;
+  height: 5px;
+  border-radius: 3px;
+  background: linear-gradient(90deg, #fef08a, #f59e0b);
+  box-shadow: 0 0 8px rgba(250, 204, 21, 0.8);
+  pointer-events: none;
+  z-index: 7;
+  animation: ppVipFloatUp 3s ease-in-out infinite;
+}
+
+.pp-vip-confetti.c1 {
+  top: 10px;
+  left: 8%;
+  transform: rotate(-28deg);
+}
+
+.pp-vip-confetti.c2 {
+  top: 8px;
+  right: 9%;
+  transform: rotate(32deg);
+  animation-delay: 0.4s;
+}
+
+.pp-vip-confetti.c3 {
+  bottom: 2px;
+  right: 16%;
+  transform: rotate(-18deg);
+  animation-delay: 1s;
+}
+
+/* Lower-30% Entry Animation Container (Car / Horse / Custom WebM / SVGA / PNG) */
+.pp-vip-entry-anim-zone {
+  position: relative;
+  width: min(100%, 440px);
+  flex: 1;
+  min-height: 0;
+  max-height: 62%;
+  margin-top: 4px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.pp-vip-entry-player {
+  width: 100% !important;
+  height: 100% !important;
+  max-height: 100% !important;
+  object-fit: contain !important;
+}
+
+.pp-vip-png-ride-stage {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  animation: ppVipRideGlide 4.8s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.pp-vip-png-aura {
+  position: absolute;
+  width: 72%;
+  height: 52%;
+  border-radius: 999px;
+  background: radial-gradient(circle, rgba(250, 204, 21, 0.42) 0%, rgba(192, 38, 211, 0.28) 48%, transparent 74%);
+  filter: blur(18px);
+}
+
+.pp-vip-png-ride-img {
+  position: relative;
+  z-index: 2;
+  max-width: 82%;
+  max-height: 82%;
+  object-fit: contain;
+  filter: drop-shadow(0 12px 24px rgba(0, 0, 0, 0.65)) drop-shadow(0 0 18px rgba(250, 204, 21, 0.45));
+}
+
+.pp-vip-ride-caption {
+  position: relative;
+  z-index: 3;
+  margin-top: 2px;
+  padding: 2px 10px;
+  border-radius: 999px;
+  background: rgba(24, 6, 48, 0.82);
+  border: 1px solid rgba(250, 204, 21, 0.65);
+  color: #fef08a;
+  font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+}
+
+@keyframes ppVipBannerSlideIn {
+  0% {
+    opacity: 0;
+    transform: translate3d(-44px, 14px, 0) scale(0.88);
+  }
+  65% {
+    opacity: 1;
+    transform: translate3d(4px, 0, 0) scale(1.02);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes ppVipWingFlutter {
+  0%, 100% {
+    filter: drop-shadow(0 2px 7px rgba(250, 204, 21, 0.6));
+  }
+  50% {
+    filter: drop-shadow(0 2px 14px rgba(254, 240, 138, 0.95));
+  }
+}
+
+@keyframes ppVipShimmerSweep {
+  0% {
+    left: -55%;
+  }
+  55%, 100% {
+    left: 135%;
+  }
+}
+
+@keyframes ppVipFloatUp {
+  0%, 100% {
+    transform: translateY(0px) scale(1);
+    opacity: 0.88;
+  }
+  50% {
+    transform: translateY(-6px) scale(1.1);
+    opacity: 1;
+  }
+}
+
+@keyframes ppVipRideGlide {
+  0% {
+    opacity: 0;
+    transform: translate3d(48%, 10px, 0) scale(0.82);
+  }
+  20% {
+    opacity: 1;
+    transform: translate3d(0%, 0, 0) scale(1.02);
+  }
+  82% {
+    opacity: 1;
+    transform: translate3d(-4%, 0, 0) scale(1);
+  }
+  100% {
+    opacity: 0.92;
+    transform: translate3d(-12%, 0, 0) scale(0.96);
+  }
+}
+
+@media (max-width: 390px) {
+  .pp-vip-avatar-cluster {
+    width: 60px;
+    height: 60px;
+  }
+  .pp-vip-avatar-ring {
+    width: 52px;
+    height: 52px;
+  }
+  .pp-vip-headline-lead {
+    font-size: 12px;
+  }
+  .pp-vip-headline-tier {
+    font-size: 14.5px;
+  }
+  .pp-vip-no-badge {
+    padding: 4px 7px;
+  }
+  .pp-vip-no-num {
+    font-size: 15px;
+  }
+}

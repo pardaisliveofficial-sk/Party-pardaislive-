@@ -81,6 +81,22 @@
           "description": "Optional date of birth string.",
           "maxLength": 32
         },
+        "countryCode": {
+          "type": "string",
+          "description": "ISO 3166-1 alpha-2 country code for profile ID flag display.",
+          "maxLength": 8,
+          "pattern": "^([A-Z]{2})?$"
+        },
+        "countryName": {
+          "type": "string",
+          "description": "Human-readable country name corresponding to countryCode.",
+          "maxLength": 80
+        },
+        "language": {
+          "type": "string",
+          "description": "Preferred UI language code (e.g. en, ur, ur-Latn, ar, hi).",
+          "maxLength": 16
+        },
         "accountStatus": {
           "type": "string",
           "description": "Account lifecycle status.",

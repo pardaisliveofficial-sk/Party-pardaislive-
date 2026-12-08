@@ -18,6 +18,12 @@ import { S3Client, PutObjectCommand, GetObjectCommand, ListObjectsV2Command } fr
 import { createSuperAdminRoutes, enforceUserAccess, isSuperAdminEmail } from './superAdminRoutes.ts';
 import { applyQualifyingGiftSpendInTx, computeLevelProgress, getLevelConfig, resolveUserLevel } from './levelEconomy.ts';
 import {
+  getCountryName,
+  inferCountryFromTimezoneAndLocale,
+  normalizeCountryCode,
+  normalizeLanguageCode,
+} from '../src/lib/localeCatalog.ts';
+import {
   ALLOWED_GIFT_COMBOS,
   calculateMultiRecipientGift,
   calculateWithdrawalPkr,
@@ -51,6 +57,12 @@ import {
   readGiftMedia,
   storeGiftMedia,
 } from './giftCatalog.ts';
+import {
+  extractUserVipIdentity,
+  readEntryEffectMedia,
+  resolveEntryEffectForUser,
+  storeEntryEffectMedia,
+} from './entryEffectCatalog.ts';
 import {
   dispatchNotification,
   emitToUser,
@@ -90,14 +102,18 @@ import {
   verifySignedSessionToken,
 } from './emailAuth.ts';
 import {
+  SAFEPAY_COINS_PER_PKR,
   SAFEPAY_COIN_PACKAGES,
+  SAFEPAY_CUSTOM_COIN_STEP,
+  SAFEPAY_MAX_CUSTOM_COINS,
+  SAFEPAY_MIN_CUSTOM_COINS,
   createSafepayCheckoutSession,
   fetchSafepayPaymentStatus,
-  findSafepayCoinPackage,
   getSafepayConfig,
   isSafepayFailedState,
   isSafepayPaidState,
   resolveSafePublicOrigin,
+  resolveSafepayCoinPurchase,
   verifySafepayWebhookSignature,
 } from './safepay.ts';
 
@@ -1256,6 +1272,35 @@ function triggerBackgroundR2ReelRecovery(db: any) {
 }
 
 async function services() {
+  const explicitPersistenceMode = String(process.env.PARDAIS_PERSISTENCE_MODE || '').trim().toLowerCase();
+  const fallback = getLocalFallbackServices();
+
+  // Production Data Lock: When Cloudflare R2 durable persistent store is configured and already holds
+  // live production records (e.g. _pardais_db/firestore-state-v1.json on Railway), stay pinned to R2
+  // unless PARDAIS_PERSISTENCE_MODE=firestore is explicitly requested. This avoids probing a
+  // non-existent Firestore database (5 NOT_FOUND / deprecated credentials warnings) and guarantees
+  // existing production data is never bypassed across deployments.
+  if (!adminInitAttempted && explicitPersistenceMode !== 'firestore') {
+    await fallback.ensureHydrated();
+    const r2Status = fallback.getStatus();
+    if (r2Status.r2Configured && (r2Status.documentCount > 0 || r2Status.revision > 0 || explicitPersistenceMode === 'r2')) {
+      adminInitAttempted = true;
+      if (!fallbackWarned) {
+        fallbackWarned = true;
+        console.log(
+          `[Pardais Party] Connected to Cloudflare R2 durable persistent store (${r2Status.documentCount} docs across ${r2Status.collectionCount} collections, rev ${r2Status.revision}).`,
+        );
+      }
+      triggerBackgroundR2ReelRecovery(fallback.db);
+      return {
+        ...fallback,
+        persistenceMode: 'r2_persistent_store' as const,
+        projectId: PRIMARY_PROJECT_ID,
+        databaseId: resolveDatabaseId(PRIMARY_PROJECT_ID),
+      };
+    }
+  }
+
   if (!adminInitAttempted) {
     adminInitAttempted = true;
     try {
@@ -1318,18 +1363,21 @@ async function services() {
     };
   }
 
-  const fallback = getLocalFallbackServices();
   await fallback.ensureHydrated();
   const status = fallback.getStatus();
   const persistenceMode = status.r2Configured ? ('r2_persistent_store' as const) : ('local_fallback' as const);
   if (!fallbackWarned) {
     fallbackWarned = true;
-    const reasonText = adminInitFailedReason ? ` (${adminInitFailedReason})` : '';
-    console.warn(
-      `[Pardais Party] Cloud Firestore Admin SDK unavailable${reasonText} — using ${
-        status.r2Configured ? 'Cloudflare R2 durable persistent store' : 'local disk/memory fallback store'
-      }.`,
-    );
+    if (status.r2Configured) {
+      console.log(
+        `[Pardais Party] Connected to Cloudflare R2 durable persistent store (${status.documentCount} docs across ${status.collectionCount} collections, rev ${status.revision}).`,
+      );
+    } else {
+      const reasonText = adminInitFailedReason ? ` (${adminInitFailedReason})` : '';
+      console.warn(
+        `[Pardais Party] Cloud Firestore Admin SDK unavailable${reasonText} — using local disk/memory fallback store.`,
+      );
+    }
   }
   triggerBackgroundR2ReelRecovery(fallback.db);
   return {
@@ -1859,6 +1907,41 @@ export async function uploadGiftMediaAsAdmin(params: {
 export async function fetchGiftMediaByParam(mediaParam: string) {
   const { db } = await services();
   return readGiftMedia(db, mediaParam, r2);
+}
+export async function uploadEntryEffectMediaAsAdmin(params: {
+  authorizationHeader: string;
+  kind: string;
+  fileName: string;
+  contentType: string;
+  buffer: Buffer;
+}) {
+  const user = await verifiedUser({
+    body: {},
+    event: { headers: { authorization: params.authorizationHeader } },
+  });
+  const { db } = await services();
+  let isAdmin = isSuperAdminEmail(user.email);
+  if (!isAdmin) {
+    const uSnap = await db.collection('ppUsers').doc(user.uid).get();
+    const uData = uSnap.exists ? uSnap.data() || {} : {};
+    isAdmin = Boolean(uData.isSuperAdmin === true || String(uData.role || '').toLowerCase() === 'super_admin');
+  }
+  if (!isAdmin) {
+    throw new Error('Super Admin access required.');
+  }
+  const kind = params.kind === 'thumbnail' ? 'thumbnail' : 'animation';
+  return storeEntryEffectMedia(db, {
+    kind,
+    contentType: params.contentType,
+    fileName: params.fileName,
+    buffer: params.buffer,
+    uploadedByUid: user.uid,
+    getR2: r2,
+  });
+}
+export async function fetchEntryEffectMediaByParam(mediaParam: string) {
+  const { db } = await services();
+  return readEntryEffectMedia(db, mediaParam, r2);
 }
 export async function uploadChatMediaViaServerProxy(params: {
   authorizationHeader: string;
@@ -2716,6 +2799,9 @@ export const handler = router({
       const svc = await services();
       const { db } = svc;
       const body = (ctx.body || {}) as {
+        clientTimezone?: string;
+        clientLocale?: string;
+        clientLanguage?: string;
         clientProfile?: {
           displayName?: string;
           username?: string;
@@ -2723,6 +2809,8 @@ export const handler = router({
           dateOfBirth?: string;
           photoURL?: string;
           coverURL?: string;
+          countryCode?: string;
+          language?: string;
         };
       };
       const cp = body.clientProfile && typeof body.clientProfile === 'object' ? body.clientProfile : null;
@@ -2732,6 +2820,36 @@ export const handler = router({
       const safeClientDob = String(cp?.dateOfBirth || '').trim().slice(0, 32);
       const safeClientPhoto = String(cp?.photoURL || '').trim().slice(0, 2048);
       const safeClientCover = String(cp?.coverURL || '').trim().slice(0, 2048);
+      const headers = (ctx.headers || {}) as Record<string, string | string[] | undefined>;
+      const headerGeoCandidates = [
+        headers['cf-ipcountry'],
+        headers['x-vercel-ip-country'],
+        headers['cloudfront-viewer-country'],
+        headers['x-appengine-country'],
+        headers['x-country-code'],
+        headers['x-geo-country'],
+      ];
+      let detectedCountry = '';
+      for (const rawHeader of headerGeoCandidates) {
+        const val = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader;
+        const code = normalizeCountryCode(val);
+        if (code) {
+          detectedCountry = code;
+          break;
+        }
+      }
+      if (!detectedCountry) {
+        const acceptLangHeader = Array.isArray(headers['accept-language'])
+          ? headers['accept-language'][0]
+          : headers['accept-language'];
+        const firstAcceptLocale = String(acceptLangHeader || '').split(',')[0]?.split(';')[0]?.trim() || '';
+        detectedCountry = inferCountryFromTimezoneAndLocale(
+          body.clientTimezone,
+          body.clientLocale || firstAcceptLocale
+        );
+      }
+      const safeClientCountry = normalizeCountryCode(cp?.countryCode);
+      const safeClientLanguage = normalizeLanguageCode(body.clientLanguage || cp?.language || 'en');
 
       const userRef = db.collection('ppUsers').doc(user.uid);
       const permanentPublicId = generatePermanentPublicId(user.uid);
@@ -2741,6 +2859,7 @@ export const handler = router({
       const profileData = await db.runTransaction(async (tx) => {
         const snap = await tx.get(userRef);
         if (!snap.exists) {
+          const initialCountry = safeClientCountry || detectedCountry;
           const initial = {
             uid: user.uid,
             publicId: permanentPublicId,
@@ -2751,6 +2870,12 @@ export const handler = router({
             coverURL: safeClientCover || '',
             bio: safeClientBio || '',
             dateOfBirth: safeClientDob || '',
+            countryCode: initialCountry,
+            countryName: getCountryName(initialCountry),
+            registeredCountryCode: detectedCountry || initialCountry,
+            loginCountryCode: detectedCountry || initialCountry,
+            countryAuto: !safeClientCountry,
+            language: safeClientLanguage,
             accountStatus: 'active',
             coinBalance: 0,
             earningDiamonds: 0,
@@ -2786,6 +2911,23 @@ export const handler = router({
         if (!existing.coverURL && safeClientCover) patch.coverURL = safeClientCover;
         if ((!existing.photoURL || existing.photoURL === user.picture) && safeClientPhoto && !safeClientPhoto.startsWith('data:')) {
           patch.photoURL = safeClientPhoto;
+        }
+        const existingCountry = normalizeCountryCode(existing.countryCode);
+        const existingRegisteredCountry = normalizeCountryCode(existing.registeredCountryCode);
+        if (!existingRegisteredCountry && (existingCountry || detectedCountry)) {
+          patch.registeredCountryCode = existingCountry || detectedCountry;
+        }
+        if (detectedCountry) {
+          patch.loginCountryCode = detectedCountry;
+          if (!existingCountry || existing.countryAuto === true) {
+            patch.countryCode = detectedCountry;
+            patch.countryName = getCountryName(detectedCountry);
+          }
+        } else if (existingCountry && !existing.countryName) {
+          patch.countryName = getCountryName(existingCountry);
+        }
+        if (!existing.language && safeClientLanguage) {
+          patch.language = safeClientLanguage;
         }
         tx.set(userRef, patch, { merge: true });
         return {
@@ -2882,6 +3024,12 @@ export const handler = router({
           coverStorage: resolvedCover.storage,
           bio: String(profileData.bio || ''),
           dateOfBirth: String(profileData.dateOfBirth || ''),
+          countryCode: normalizeCountryCode(profileData.countryCode || profileData.loginCountryCode || profileData.registeredCountryCode),
+          countryName: String(profileData.countryName || getCountryName(profileData.countryCode || profileData.loginCountryCode || profileData.registeredCountryCode)),
+          registeredCountryCode: normalizeCountryCode(profileData.registeredCountryCode || profileData.countryCode),
+          loginCountryCode: normalizeCountryCode(profileData.loginCountryCode || detectedCountry || profileData.countryCode),
+          countryAuto: Boolean(profileData.countryAuto),
+          language: normalizeLanguageCode(profileData.language || 'en'),
           accountStatus: String(profileData.accountStatus || 'active'),
           coinBalance: Math.max(0, Number(profileData.coinBalance ?? profileData.coinsBalance ?? 0)),
           earningDiamonds: Math.max(0, Number(profileData.earningDiamonds ?? profileData.diamondsBalance ?? 0)),
@@ -2933,6 +3081,10 @@ export const handler = router({
         coverStorage?: string;
         bio?: string;
         dateOfBirth?: string;
+        countryCode?: string;
+        language?: string;
+        clientTimezone?: string;
+        clientLocale?: string;
       };
       const { db } = await services();
       const patch: Record<string, any> = { updatedAt: new Date(), lastActiveAt: new Date() };
@@ -2989,6 +3141,54 @@ export const handler = router({
       if (typeof body.dateOfBirth === 'string') {
         patch.dateOfBirth = body.dateOfBirth.trim().slice(0, 32);
       }
+      if (typeof body.countryCode === 'string') {
+        const rawCountry = body.countryCode.trim().toUpperCase();
+        if (rawCountry === 'AUTO') {
+          const headers = (ctx.headers || {}) as Record<string, string | string[] | undefined>;
+          let autoCode = '';
+          for (const rawHeader of [
+            headers['cf-ipcountry'],
+            headers['x-vercel-ip-country'],
+            headers['cloudfront-viewer-country'],
+            headers['x-appengine-country'],
+            headers['x-country-code'],
+            headers['x-geo-country'],
+          ]) {
+            const val = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader;
+            const code = normalizeCountryCode(val);
+            if (code) {
+              autoCode = code;
+              break;
+            }
+          }
+          if (!autoCode) {
+            const acceptLang = Array.isArray(headers['accept-language'])
+              ? headers['accept-language'][0]
+              : headers['accept-language'];
+            const firstLocale = String(acceptLang || '').split(',')[0]?.split(';')[0]?.trim() || '';
+            autoCode = inferCountryFromTimezoneAndLocale(body.clientTimezone, body.clientLocale || firstLocale);
+          }
+          patch.countryAuto = true;
+          if (autoCode) {
+            patch.countryCode = autoCode;
+            patch.countryName = getCountryName(autoCode);
+            patch.loginCountryCode = autoCode;
+          }
+        } else if (rawCountry === '') {
+          patch.countryCode = '';
+          patch.countryName = '';
+          patch.countryAuto = false;
+        } else {
+          const cleanCountry = normalizeCountryCode(rawCountry);
+          if (!cleanCountry) return error('Invalid country code.', 400);
+          patch.countryCode = cleanCountry;
+          patch.countryName = getCountryName(cleanCountry);
+          patch.countryAuto = false;
+        }
+      }
+      if (typeof body.language === 'string') {
+        patch.language = normalizeLanguageCode(body.language);
+      }
 
       const userRef = db.collection('ppUsers').doc(user.uid);
       await userRef.set(patch, { merge: true });
@@ -2996,6 +3196,9 @@ export const handler = router({
         await syncUserProfileToActiveRooms(db, user.uid, syncPatch);
       }
       const updated = (await userRef.get()).data() || {};
+      const resolvedCountryCode = normalizeCountryCode(
+        updated.countryCode || updated.loginCountryCode || updated.registeredCountryCode
+      );
       return json({
         updated: true,
         profile: {
@@ -3013,6 +3216,12 @@ export const handler = router({
           coverStorage: String(updated.coverStorage || ''),
           bio: String(updated.bio || ''),
           dateOfBirth: String(updated.dateOfBirth || ''),
+          countryCode: resolvedCountryCode,
+          countryName: String(updated.countryName || getCountryName(resolvedCountryCode)),
+          registeredCountryCode: normalizeCountryCode(updated.registeredCountryCode || updated.countryCode),
+          loginCountryCode: normalizeCountryCode(updated.loginCountryCode || updated.countryCode),
+          countryAuto: Boolean(updated.countryAuto),
+          language: normalizeLanguageCode(updated.language || 'en'),
         },
       });
     } catch (e) {
@@ -3418,11 +3627,112 @@ export const handler = router({
       return error(e instanceof Error ? e.message : 'Could not open reel video.', 500);
     }
   }],
+  'GET /api/reels/item/:id': [async (ctx) => {
+    try {
+      const reelId = String(ctx.params.id || '').trim();
+      if (!reelId) return error('Reel ID is required.', 400);
+      const { db } = await services();
+      const snap = await db.collection('ppReels').doc(reelId).get();
+      if (!snap.exists) return error('Reel not found.', 404);
+      const data = snap.data() || {};
+      if (data.status !== 'published' || data.privacy !== 'Public' || !String(data.objectKey || '').startsWith('reels/')) {
+        return error('This reel is not publicly available.', 403);
+      }
+      const ownerSnap = data.ownerUid ? await db.collection('ppUsers').doc(String(data.ownerUid)).get() : null;
+      const profile = (ownerSnap?.data?.() || {}) as Record<string, string>;
+      return json({
+        reel: {
+          id: snap.id,
+          ownerUid: data.ownerUid || '',
+          ownerName: profile.displayName || data.ownerName || 'Pardais Party member',
+          ownerUsername: profile.username || '',
+          ownerPhoto: profile.photoURL || '',
+          ownerVip: profile.vipLabel || profile.vipLevel || data.ownerVip || '',
+          videoUrl: await signedR2GetUrl(String(data.objectKey)),
+          caption: data.caption || '',
+          hashtags: Array.isArray(data.hashtags) ? data.hashtags : [],
+          sound: data.sound || '',
+          soundUrl: data.soundSourceKey ? await signedR2GetUrl(String(data.soundSourceKey)) : '',
+          likesCount: Number(data.likesCount || 0),
+          commentsCount: Number(data.commentsCount || 0),
+          createdAt: data.createdAt?.toDate?.()?.toISOString?.() || null,
+        },
+      });
+    } catch (e) {
+      return error(e instanceof Error ? e.message : 'Could not load reel.', 500);
+    }
+  }],
+  'POST /api/reels/state': [async (ctx) => {
+    try {
+      const user = await verifiedUser(ctx);
+      const body = (ctx.body || {}) as { reelIds?: string[] };
+      const reelIds = Array.isArray(body.reelIds)
+        ? body.reelIds.map(x => String(x || '').trim()).filter(Boolean).slice(0, 60)
+        : [];
+      const { db } = await services();
+      const [savesSnap, followsSnap, userLikesSnap] = await Promise.all([
+        db.collection('ppReelSaves').doc(user.uid).collection('items').limit(200).get().catch(() => ({ docs: [] })),
+        db.collection('ppReelFollows').where('followerUid', '==', user.uid).limit(300).get().catch(() => ({ docs: [] })),
+        db.collection('ppReelUserLikes').doc(user.uid).collection('items').limit(200).get().catch(() => ({ docs: [] })),
+      ]);
+      const savedIds = savesSnap.docs.map(d => d.id);
+      const followedUids = followsSnap.docs.map(d => String(d.data().followingUid || '')).filter(Boolean);
+      const likedSet = new Set<string>(userLikesSnap.docs.map(d => d.id));
+      // Check historical likes stored under ppReels/{id}/likes/{uid} for requested feed items
+      const unchecked = reelIds.filter(id => !likedSet.has(id)).slice(0, 35);
+      if (unchecked.length) {
+        const checks = await Promise.all(
+          unchecked.map(id => db.collection('ppReels').doc(id).collection('likes').doc(user.uid).get().catch(() => null))
+        );
+        checks.forEach((s, idx) => {
+          if (s && s.exists) likedSet.add(unchecked[idx]);
+        });
+      }
+      return json({
+        likedIds: Array.from(likedSet),
+        savedIds,
+        followedUids,
+      });
+    } catch (e) {
+      return error(e instanceof Error ? e.message : 'Could not load reel state.', 500);
+    }
+  }],
+  'POST /api/reels/report': [async (ctx) => {
+    try {
+      const user = await verifiedUser(ctx);
+      const body = (ctx.body || {}) as { reelId?: string; reason?: string; details?: string };
+      const reelId = String(body.reelId || '').trim();
+      const reason = String(body.reason || 'Inappropriate content').trim().slice(0, 120);
+      const details = String(body.details || '').trim().slice(0, 500);
+      if (!reelId) return error('Reel ID is required.', 400);
+      const { db } = await services();
+      const reelSnap = await db.collection('ppReels').doc(reelId).get();
+      if (!reelSnap.exists) return error('Reel not found.', 404);
+      const reelData = reelSnap.data() || {};
+      await db.collection('ppReports').add({
+        type: 'reel',
+        targetId: reelId,
+        targetUid: String(reelData.ownerUid || ''),
+        reporterUid: user.uid,
+        reason,
+        details,
+        status: 'open',
+        createdAt: new Date(),
+      });
+      return json({ reported: true });
+    } catch (e) {
+      return error(e instanceof Error ? e.message : 'Could not submit reel report.', 500);
+    }
+  }],
   'POST /api/reels/profile': [async (ctx) => {
     try {
       const user = await verifiedUser(ctx);
       const { db } = await services();
-      const snap = await db.collection('ppReels').where('ownerUid', '==', user.uid).limit(100).get();
+      const [snap, savesSnap, userLikesSnap] = await Promise.all([
+        db.collection('ppReels').where('ownerUid', '==', user.uid).limit(100).get(),
+        db.collection('ppReelSaves').doc(user.uid).collection('items').limit(60).get().catch(() => ({ docs: [] })),
+        db.collection('ppReelUserLikes').doc(user.uid).collection('items').limit(60).get().catch(() => ({ docs: [] })),
+      ]);
       const ownReels = snap.docs
         .map(d => ({ id: d.id, data: d.data() }))
         .filter(item => item.data.status === 'published' && String(item.data.objectKey || '').startsWith('reels/'))
@@ -3431,13 +3741,52 @@ export const handler = router({
           const bTime = b.data.createdAt?.toDate?.()?.getTime?.() || 0;
           return bTime - aTime;
         });
-      const reels = await Promise.all(ownReels.map(async item => ({
-        id: item.id,
-        ...item.data,
-        videoUrl: await signedR2GetUrl(String(item.data.objectKey)),
-        createdAt: item.data.createdAt?.toDate?.()?.toISOString?.() || null,
-      })));
-      return json({ reels });
+
+      const hydrateReelList = async (ids: string[]) => {
+        const unique = Array.from(new Set(ids.filter(Boolean))).slice(0, 40);
+        if (!unique.length) return [];
+        const docSnaps = await Promise.all(unique.map(id => db.collection('ppReels').doc(id).get().catch(() => null)));
+        const validDocs = docSnaps.filter((s): s is any => {
+          if (!s || !s.exists) return false;
+          const d = s.data() || {};
+          return d.status === 'published' && (d.privacy === 'Public' || d.ownerUid === user.uid) && String(d.objectKey || '').startsWith('reels/');
+        });
+        return Promise.all(validDocs.map(async s => {
+          const d = s.data() || {};
+          return {
+            id: s.id,
+            ...d,
+            videoUrl: await signedR2GetUrl(String(d.objectKey)),
+            createdAt: d.createdAt?.toDate?.()?.toISOString?.() || null,
+          };
+        }));
+      };
+
+      const savedIds = savesSnap.docs.map(d => d.id);
+      const likedIdSet = new Set<string>(userLikesSnap.docs.map(d => d.id));
+      // Backward-compatible scan of recent published reels for historical likes prior to index
+      if (likedIdSet.size < 20) {
+        const recentSnap = await db.collection('ppReels').orderBy('createdAt', 'desc').limit(40).get().catch(() => ({ docs: [] }));
+        const candidates = recentSnap.docs.map(d => d.id).filter(id => !likedIdSet.has(id));
+        const likeChecks = await Promise.all(
+          candidates.map(id => db.collection('ppReels').doc(id).collection('likes').doc(user.uid).get().catch(() => null))
+        );
+        likeChecks.forEach((s, idx) => {
+          if (s && s.exists) likedIdSet.add(candidates[idx]);
+        });
+      }
+
+      const [reels, likedReels, savedReels] = await Promise.all([
+        Promise.all(ownReels.map(async item => ({
+          id: item.id,
+          ...item.data,
+          videoUrl: await signedR2GetUrl(String(item.data.objectKey)),
+          createdAt: item.data.createdAt?.toDate?.()?.toISOString?.() || null,
+        }))),
+        hydrateReelList(Array.from(likedIdSet)),
+        hydrateReelList(savedIds),
+      ]);
+      return json({ reels, likedReels, savedReels });
     } catch (e) {
       console.error('Reel profile list error:', e);
       return error(e instanceof Error ? e.message : 'Could not load your profile videos.', 500);
@@ -3451,16 +3800,19 @@ export const handler = router({
       const { db } = await services();
       const reelRef = db.collection('ppReels').doc(body.reelId);
       const likeRef = reelRef.collection('likes').doc(user.uid);
+      const userLikeRef = db.collection('ppReelUserLikes').doc(user.uid).collection('items').doc(body.reelId);
       const result = await db.runTransaction(async tx => {
         const [reelSnap, likeSnap] = await Promise.all([tx.get(reelRef), tx.get(likeRef)]);
         if (!reelSnap.exists || reelSnap.data()?.status !== 'published') throw new Error('Reel not found.');
         const reelData = reelSnap.data() || {};
         if (likeSnap.exists) {
           tx.delete(likeRef);
+          tx.delete(userLikeRef);
           tx.update(reelRef, { likesCount: Math.max(0, Number(reelData.likesCount || 0) - 1) });
           return { liked: false, likesCount: Math.max(0, Number(reelData.likesCount || 0) - 1), ownerUid: String(reelData.ownerUid || ''), caption: String(reelData.caption || '') };
         }
         tx.set(likeRef, { uid: user.uid, createdAt: new Date() });
+        tx.set(userLikeRef, { reelId: body.reelId, likedAt: new Date() });
         tx.update(reelRef, { likesCount: Number(reelData.likesCount || 0) + 1 });
         return { liked: true, likesCount: Number(reelData.likesCount || 0) + 1, ownerUid: String(reelData.ownerUid || ''), caption: String(reelData.caption || '') };
       });
@@ -3671,7 +4023,17 @@ export const handler = router({
       const profileSnap = await db.collection('ppUsers').doc(ownerUid).get();
       const profile = profileSnap.data() || {};
       const host = { ...(live.host || {}), uid: ownerUid, displayName: profile.displayName || live.hostName || 'Pardais Member', username: profile.username || '', publicId: profile.publicId || profile.uniqueId || profile.username || '', photoURL: profile.photoURL || '', level: resolveUserLevel(profile, 0), vipLevel: profile.vipLevel || '', vipLabel: profile.vipLabel || '', cameraOn: live.cameraOn !== false, micOn: live.micOn !== false };
-      const viewerProfile = (await db.collection('ppUsers').doc(user.uid).get()).data() || {};
+      const [viewerProfileSnap, appSettingsSnap] = await Promise.all([
+        db.collection('ppUsers').doc(user.uid).get(),
+        db.collection('ppAdminConfig').doc('appSettings').get().catch(() => null),
+      ]);
+      const viewerProfile = viewerProfileSnap.data() || {};
+      const appCfg = appSettingsSnap?.exists ? appSettingsSnap.data() || {} : {};
+      const viewerLevel = resolveUserLevel(viewerProfile, 0);
+      const vipIdentity = extractUserVipIdentity(viewerProfile);
+      const resolvedEntryEffect = await resolveEntryEffectForUser(db, viewerProfile, viewerLevel, {
+        entryAnimationsEnabled: appCfg.entryAnimationsEnabled !== false,
+      }).catch(() => null);
       const now = new Date();
       const nowMs = now.getTime();
       const joinEvent = {
@@ -3679,9 +4041,14 @@ export const handler = router({
         name: viewerProfile.displayName || user.name || 'Member',
         username: viewerProfile.username || '',
         publicId: viewerProfile.publicId || viewerProfile.uniqueId || viewerProfile.username || '',
-        level: resolveUserLevel(viewerProfile, 0),
-        vipLabel: viewerProfile.vipLabel || viewerProfile.vipLevel || '',
+        level: viewerLevel,
+        vipLabel: vipIdentity.vipLabel || viewerProfile.vipLabel || viewerProfile.vipLevel || '',
+        vipNumber: vipIdentity.vipNumber,
+        isSvip: vipIdentity.isSvip,
+        countryCode: String(viewerProfile.countryCode || '').trim().toUpperCase(),
         photoURL: viewerProfile.photoURL || '',
+        vipEntryBannerEnabled: appCfg.vipEntryBannersEnabled !== false,
+        entryEffect: resolvedEntryEffect,
         createdAt: now,
       };
       await Promise.all([
@@ -5872,8 +6239,15 @@ export const handler = router({
     try {
       const { db } = await services();
       const rawCategory = String(ctx.query?.category || 'Top Hosts').toLowerCase();
-      const category = rawCategory.includes('gift') ? 'gifters' : 'hosts';
+      const category = rawCategory.includes('agenc')
+        ? 'agencies'
+        : rawCategory.includes('pk')
+          ? 'pk'
+          : rawCategory.includes('gift')
+            ? 'gifters'
+            : 'hosts';
       const period = String(ctx.query?.period || 'Overall');
+      const isOverall = period === 'Overall' || period === 'All-time';
       const now = Date.now();
       const periodMs: Record<string, number> = {
         Daily: 24 * 60 * 60 * 1000,
@@ -5882,11 +6256,113 @@ export const handler = router({
       };
       const cutoff = periodMs[period] ? new Date(now - periodMs[period]) : null;
 
+      if (category === 'agencies') {
+        const [agSnap, usersSnap] = await Promise.all([
+          db.collection('ppAgencies').limit(100).get().catch(() => ({ docs: [] })),
+          db.collection('ppUsers').limit(300).get().catch(() => ({ docs: [] })),
+        ]);
+        const hostsByAgency = new Map<string, { hosts: number; diamonds: number }>();
+        usersSnap.docs.forEach((doc: any) => {
+          const u = doc.data() || {};
+          const code = String(u.agencyCode || u.agencyName || '').trim().toUpperCase();
+          if (!code) return;
+          const prev = hostsByAgency.get(code) || { hosts: 0, diamonds: 0 };
+          prev.hosts += 1;
+          prev.diamonds += Math.max(0, Number(u.earningDiamonds ?? u.diamondsBalance ?? 0));
+          hostsByAgency.set(code, prev);
+        });
+        const leaders = agSnap.docs
+          .map((d: any) => ({ docId: d.id, ...(d.data() || {}) }))
+          .filter((a: any) => a.active !== false && String(a.status || 'ACTIVE') !== 'DELETED')
+          .map((a: any) => {
+            const code = String(a.code || a.id || a.docId).toUpperCase();
+            const stats = hostsByAgency.get(code) || hostsByAgency.get(String(a.name || '').toUpperCase()) || { hosts: 0, diamonds: 0 };
+            const score = stats.diamonds > 0 ? stats.diamonds : Math.max(0, Number(a.totalVolume || stats.hosts * 1000 || 0));
+            return {
+              uid: String(a.docId || code),
+              id: code,
+              name: String(a.name || 'Official Agency'),
+              username: String(a.type || 'Official Agency'),
+              photoURL: '',
+              avatar: String(a.initials || 'AG').slice(0, 3).toUpperCase(),
+              level: Math.max(1, stats.hosts),
+              vipLabel: `${String(a.type || 'Agency')} · ${stats.hosts} Hosts`,
+              verifiedTag: true,
+              score: Math.round(score),
+              unit: 'Diamonds',
+              liveRoom: null,
+            };
+          })
+          .sort((a: any, b: any) => b.score - a.score || b.level - a.level || a.name.localeCompare(b.name))
+          .slice(0, 50)
+          .map((item: any, idx: number) => ({ ...item, rank: idx + 1 }));
+        return json({ category: 'Top Agencies', period, leaders });
+      }
+
+      if (category === 'pk') {
+        const [usersSnap, roomsSnap] = await Promise.all([
+          db.collection('ppUsers').limit(200).get(),
+          db.collection('ppPartyRooms').where('status', '==', 'active').limit(50).get(),
+        ]);
+        const activeHostRoomByUid = new Map<string, any>();
+        roomsSnap.docs.forEach(doc => {
+          const r = doc.data() || {};
+          if (r.ownerUid) activeHostRoomByUid.set(String(r.ownerUid), { roomId: doc.id, title: r.title || 'Party Room', seats: Number(r.seats || 8) });
+        });
+        const pkScoreByUid = new Map<string, { wins: number; streak: number; score: number }>();
+        if (cutoff) {
+          try {
+            const pkSnap = await db.collection('ppLivePkSessions').where('updatedAt', '>=', cutoff).limit(200).get();
+            pkSnap.docs.forEach((doc: any) => {
+              const s = doc.data() || {};
+              if (s.status !== 'pk_ended' && s.status !== 'ended') return;
+              const winnerUid = s.winnerSide === 'left' ? String(s.leftHost?.uid || '') : s.winnerSide === 'right' ? String(s.rightHost?.uid || '') : '';
+              if (!winnerUid) return;
+              const cur = pkScoreByUid.get(winnerUid) || { wins: 0, streak: 0, score: 0 };
+              cur.wins += 1;
+              cur.score += Math.max(1, Number(s.winnerSide === 'left' ? s.leftScore : s.rightScore) || 1);
+              pkScoreByUid.set(winnerUid, cur);
+            });
+          } catch {
+            // Fallback gracefully if no PK index
+          }
+        }
+        const leaders = usersSnap.docs
+          .map(doc => {
+            const u = doc.data() || {};
+            const st = (u.pkStats && typeof u.pkStats === 'object') ? u.pkStats : {};
+            const periodEntry = pkScoreByUid.get(doc.id);
+            const wins = cutoff ? Number(periodEntry?.wins || 0) : Number(st.totalWins || 0);
+            const bestStreak = Number(st.highestStreak || 0);
+            const name = String(u.displayName || u.name || 'Pardais Member');
+            const initials = name.trim().split(/\s+/).slice(0, 2).map((p: string) => p[0] || '').join('').toUpperCase() || 'P';
+            return {
+              uid: doc.id,
+              id: String(u.publicId || doc.id.slice(0, 8).toUpperCase()),
+              name,
+              username: String(u.username || ''),
+              photoURL: String(u.photoURL || ''),
+              avatar: initials,
+              level: resolveUserLevel(u, 0),
+              vipLabel: bestStreak > 0 ? `🔥 ${bestStreak} Best Streak` : String(u.vipLabel || 'PK Contender'),
+              verifiedTag: Boolean(u.verifiedTag || u.kycStatus === 'approved'),
+              score: wins,
+              unit: wins === 1 ? 'PK Win' : 'PK Wins',
+              liveRoom: activeHostRoomByUid.get(doc.id) || null,
+            };
+          })
+          .filter(item => item.score > 0 || isOverall)
+          .sort((a, b) => b.score - a.score || b.level - a.level || a.name.localeCompare(b.name))
+          .slice(0, 50)
+          .map((item, idx) => ({ ...item, rank: idx + 1 }));
+        return json({ category: 'PK Rankings', period, leaders });
+      }
+
       const scoreByUid = new Map<string, number>();
       try {
         let ledgerQuery: any = db.collection('ppAppGiftLedger');
         if (cutoff) ledgerQuery = ledgerQuery.where('createdAt', '>=', cutoff);
-        const ledgerSnap = await ledgerQuery.orderBy('createdAt', 'desc').limit(400).get();
+        const ledgerSnap = await ledgerQuery.orderBy('createdAt', 'desc').limit(500).get();
         ledgerSnap.docs.forEach((doc: any) => {
           const d = doc.data() || {};
           const uid = String(category === 'gifters' ? d.senderUid || '' : d.recipientUid || '');
@@ -5898,20 +6374,22 @@ export const handler = router({
         // Fallback when composite index or ledger is empty
       }
 
-      // Include active rooms' hostGiftCoins and registered users so leaderboard is always populated with real members
       const [roomsSnap, usersSnap] = await Promise.all([
         db.collection('ppPartyRooms').where('status', '==', 'active').limit(50).get(),
-        db.collection('ppUsers').limit(60).get(),
+        db.collection('ppUsers').limit(80).get(),
       ]);
 
+      // Include live active room gift totals for hosts (current session activity)
       if (category === 'hosts') {
         roomsSnap.docs.forEach(doc => {
           const r = doc.data() || {};
           const uid = String(r.ownerUid || '');
           if (!uid) return;
-          const roomCoins = Number(r.hostGiftCoins || 0);
-          if (roomCoins > (scoreByUid.get(uid) || 0)) {
-            scoreByUid.set(uid, roomCoins);
+          const roomCreatedMs = r.createdAt?.toDate?.()?.getTime?.() || now;
+          if (cutoff && roomCreatedMs < cutoff.getTime()) return;
+          const roomDiamonds = Math.floor(Number(r.hostGiftCoins || 0) * 0.6);
+          if (roomDiamonds > (scoreByUid.get(uid) || 0)) {
+            scoreByUid.set(uid, roomDiamonds);
           }
         });
       }
@@ -5920,10 +6398,11 @@ export const handler = router({
       usersSnap.docs.forEach(doc => {
         const u = doc.data() || {};
         userMap.set(doc.id, u);
-        if (!scoreByUid.has(doc.id)) {
+        // Only backfill with all-time lifetime balances when viewing Overall/All-time rankings
+        if (isOverall && !scoreByUid.has(doc.id)) {
           const fallbackScore = category === 'hosts'
             ? Number(u.earningDiamonds ?? u.diamondsBalance ?? 0)
-            : Number(u.totalCoinsGifted ?? u.giftedCoins ?? 0);
+            : Number(u.totalQualifyingCoinsSpent ?? u.totalCoinsGifted ?? u.giftedCoins ?? 0);
           if (fallbackScore > 0 || scoreByUid.size < 25) {
             scoreByUid.set(doc.id, fallbackScore);
           }
@@ -5943,6 +6422,7 @@ export const handler = router({
       });
 
       const leaders = [...scoreByUid.entries()]
+        .filter(([, score]) => isOverall || score > 0)
         .map(([uid, score]) => {
           const u = userMap.get(uid) || {};
           const name = String(u.displayName || u.name || 'Pardais Member');
@@ -6100,12 +6580,18 @@ export const handler = router({
       const myPublicId = String(profile.publicId || profile.uniqueId || user.uid.slice(0, 8).toUpperCase());
       const myPhoto = String(profile.photoURL || user.picture || '');
       const myLevel = resolveUserLevel(profile, 0);
-      const myVip = String(profile.vipLabel || profile.vipLevel || '');
+      const vipIdentity = extractUserVipIdentity(profile);
+      const myVip = String(vipIdentity.vipLabel || profile.vipLabel || profile.vipLevel || '');
       const myAgency = String(profile.agencyName || profile.agencyBadge || '');
       const isModerator = !isHost && modUids.has(user.uid);
       const existingMember = members.find((m: any) => m.uid === user.uid);
       const normalized = members.filter((m: any) => m.uid !== user.uid);
       if (!isHost && !existingMember) {
+        const appSettingsSnap = await db.collection('ppAdminConfig').doc('appSettings').get().catch(() => null);
+        const appCfg = appSettingsSnap?.exists ? appSettingsSnap.data() || {} : {};
+        const resolvedEntryEffect = await resolveEntryEffectForUser(db, profile, myLevel, {
+          entryAnimationsEnabled: appCfg.entryAnimationsEnabled !== false,
+        }).catch(() => null);
         const event = {
           uid: user.uid,
           name: myName,
@@ -6113,9 +6599,14 @@ export const handler = router({
           publicId: myPublicId,
           level: myLevel,
           vipLabel: myVip,
+          vipNumber: vipIdentity.vipNumber,
+          isSvip: vipIdentity.isSvip,
+          countryCode: String(profile.countryCode || '').trim().toUpperCase(),
           agencyBadge: myAgency,
           isModerator,
           photoURL: myPhoto,
+          vipEntryBannerEnabled: appCfg.vipEntryBannersEnabled !== false,
+          entryEffect: resolvedEntryEffect,
           joinedAt: now,
         };
         await ref.collection('joinEvents').add(event);
@@ -7500,6 +7991,10 @@ export const handler = router({
           bio: String(p.bio || ''),
           level: resolveUserLevel(p, 0),
           publicId: String(p.publicId || p.uniqueId || targetUid.slice(0, 8).toUpperCase()),
+          countryCode: normalizeCountryCode(p.countryCode || p.loginCountryCode || p.registeredCountryCode),
+          countryName: String(p.countryName || getCountryName(p.countryCode || p.loginCountryCode || p.registeredCountryCode)),
+          registeredCountryCode: normalizeCountryCode(p.registeredCountryCode || p.countryCode),
+          loginCountryCode: normalizeCountryCode(p.loginCountryCode || p.countryCode),
           badgeName: String(p.badgeName || p.levelBadge || 'Member'),
           vipLabel: String(p.vipLabel || p.vipLevel || ''),
           vipLevel: String(p.vipLevel || p.vipLabel || ''),
@@ -7980,16 +8475,281 @@ export const handler = router({
     try {
       const user = await verifiedUser(ctx);
       const { db } = await services();
-      const follows = await db.collection('ppReelFollows').where('followerUid','==',user.uid).limit(300).get();
-      const followedUids = follows.docs.map(d=>String(d.data().followingUid||'')).filter(Boolean);
-      const allowed = new Set([user.uid,...followedUids]);
-      const snap = await db.collection('ppStories').orderBy('createdAt','desc').limit(500).get();
-      const docs = snap.docs.filter(d=>allowed.has(String(d.data().ownerUid||'')) && d.data().expiresAt?.toDate?.()?.getTime?.() > Date.now());
-      const livesSnap = await db.collection('ppLiveStreams').where('status','==','live').limit(100).get();
-      const lives = livesSnap.docs.filter(d=>allowed.has(String(d.data().ownerUid||''))).map(d=>({id:d.id,ownerUid:d.data().ownerUid,hostName:d.data().hostName||'',title:d.data().title||'Live now'}));
-      const stories = await Promise.all(docs.map(async d=>{const x=d.data();const profile=(await db.collection('ppUsers').doc(String(x.ownerUid)).get()).data()||{};return {id:d.id,ownerUid:x.ownerUid,ownerName:profile.displayName||x.ownerName||'Member',ownerUsername:profile.username||x.ownerUsername||'',ownerPhoto:profile.photoURL||x.ownerPhoto||'',text:x.text||'',type:x.type||'text',mediaUrl:x.objectKey?await signedR2GetUrl(String(x.objectKey)):'',createdAt:x.createdAt?.toDate?.()?.toISOString?.()||null,expiresAt:x.expiresAt?.toDate?.()?.toISOString?.()||null};}));
-      return json({stories,lives,followedUids});
+      const [follows, snap, livesSnap] = await Promise.all([
+        db.collection('ppReelFollows').where('followerUid', '==', user.uid).limit(300).get(),
+        db.collection('ppStories').orderBy('createdAt', 'desc').limit(300).get(),
+        db.collection('ppLiveStreams').where('status', '==', 'live').limit(100).get(),
+      ]);
+      const followedUids = follows.docs.map(d => String(d.data().followingUid || '')).filter(Boolean);
+      const allowed = new Set([user.uid, ...followedUids]);
+      const nowMs = Date.now();
+      const docs = snap.docs.filter(d => allowed.has(String(d.data().ownerUid || '')) && (d.data().expiresAt?.toDate?.()?.getTime?.() || 0) > nowMs);
+      const lives = livesSnap.docs
+        .filter(d => allowed.has(String(d.data().ownerUid || '')))
+        .map(d => ({ id: d.id, ownerUid: d.data().ownerUid, hostName: d.data().hostName || '', title: d.data().title || 'Live now' }));
+
+      // Batch fetch unique story owners once (eliminates N+1 profile queries)
+      const uniqueOwnerUids = Array.from(new Set(docs.map(d => String(d.data().ownerUid || '')).filter(Boolean)));
+      const ownerSnaps = uniqueOwnerUids.length
+        ? await Promise.all(uniqueOwnerUids.map(uid => db.collection('ppUsers').doc(uid).get().catch(() => null)))
+        : [];
+      const ownerProfileMap = new Map<string, Record<string, any>>();
+      ownerSnaps.forEach((s, idx) => {
+        if (s && s.exists) ownerProfileMap.set(uniqueOwnerUids[idx], s.data() || {});
+      });
+
+      const stories = await Promise.all(docs.map(async d => {
+        const x = d.data();
+        const ownerUid = String(x.ownerUid || '');
+        const profile = ownerProfileMap.get(ownerUid) || {};
+        let viewers: { uid: string; name: string; photoURL: string; viewedAt: string | null }[] = [];
+        if (ownerUid === user.uid) {
+          const vSnap = await d.ref.collection('views').orderBy('viewedAt', 'desc').limit(50).get().catch(() => ({ docs: [] }));
+          viewers = vSnap.docs.map((v: any) => {
+            const vd = v.data() || {};
+            return {
+              uid: String(vd.uid || v.id),
+              name: String(vd.name || 'Member'),
+              photoURL: String(vd.photoURL || ''),
+              viewedAt: vd.viewedAt?.toDate?.()?.toISOString?.() || null,
+            };
+          });
+        }
+        return {
+          id: d.id,
+          ownerUid,
+          ownerName: profile.displayName || x.ownerName || 'Member',
+          ownerUsername: profile.username || x.ownerUsername || '',
+          ownerPhoto: profile.photoURL || x.ownerPhoto || '',
+          text: x.text || '',
+          type: x.type || 'text',
+          mediaUrl: x.objectKey ? await signedR2GetUrl(String(x.objectKey)) : '',
+          viewsCount: Math.max(Number(x.viewsCount || 0), viewers.length),
+          viewers: ownerUid === user.uid ? viewers : undefined,
+          createdAt: x.createdAt?.toDate?.()?.toISOString?.() || null,
+          expiresAt: x.expiresAt?.toDate?.()?.toISOString?.() || null,
+        };
+      }));
+      return json({ stories, lives, followedUids });
     } catch (e) { return error(e instanceof Error ? e.message : 'Could not load stories.', 500); }
+  }],
+  'POST /api/stories/view': [async (ctx) => {
+    try {
+      const user = await verifiedUser(ctx);
+      const storyId = String((ctx.body || {}).storyId || '').trim();
+      if (!storyId) return error('Story ID is required.', 400);
+      const { db } = await services();
+      const storyRef = db.collection('ppStories').doc(storyId);
+      const viewRef = storyRef.collection('views').doc(user.uid);
+      const [storySnap, viewSnap] = await Promise.all([storyRef.get(), viewRef.get()]);
+      if (!storySnap.exists) return error('Story not found.', 404);
+      const storyData = storySnap.data() || {};
+      if (storyData.ownerUid === user.uid || viewSnap.exists) {
+        return json({ recorded: false, viewsCount: Number(storyData.viewsCount || 0) });
+      }
+      const viewerProfile = (await db.collection('ppUsers').doc(user.uid).get().catch(() => null))?.data?.() || {};
+      await viewRef.set({
+        uid: user.uid,
+        name: String(viewerProfile.displayName || user.name || 'Member'),
+        photoURL: String(viewerProfile.photoURL || ''),
+        viewedAt: new Date(),
+      });
+      const nextCount = Number(storyData.viewsCount || 0) + 1;
+      await storyRef.update({ viewsCount: nextCount });
+      return json({ recorded: true, viewsCount: nextCount });
+    } catch (e) { return error(e instanceof Error ? e.message : 'Could not record story view.', 500); }
+  }],
+  'POST /api/stories/delete': [async (ctx) => {
+    try {
+      const user = await verifiedUser(ctx);
+      const storyId = String((ctx.body || {}).storyId || '').trim();
+      if (!storyId) return error('Story ID is required.', 400);
+      const { db } = await services();
+      const storyRef = db.collection('ppStories').doc(storyId);
+      const storySnap = await storyRef.get();
+      if (!storySnap.exists) return error('Story not found.', 404);
+      if (String(storySnap.data()?.ownerUid || '') !== user.uid) {
+        return error('You can only delete your own story.', 403);
+      }
+      await storyRef.delete();
+      return json({ deleted: true, storyId });
+    } catch (e) { return error(e instanceof Error ? e.message : 'Could not delete story.', 500); }
+  }],
+  'POST /api/people/connections': [async (ctx) => {
+    try {
+      const user = await verifiedUser(ctx);
+      const body = (ctx.body || {}) as { uid?: string; type?: 'followers' | 'following' };
+      const targetUid = String(body.uid || user.uid).trim();
+      const listType = body.type === 'following' ? 'following' : 'followers';
+      const { db } = await services();
+
+      const [edgeSnap, myFollowingSnap, myFollowersSnap] = await Promise.all([
+        listType === 'followers'
+          ? db.collection('ppReelFollows').where('followingUid', '==', targetUid).limit(200).get()
+          : db.collection('ppReelFollows').where('followerUid', '==', targetUid).limit(200).get(),
+        db.collection('ppReelFollows').where('followerUid', '==', user.uid).limit(500).get(),
+        db.collection('ppReelFollows').where('followingUid', '==', user.uid).limit(500).get(),
+      ]);
+
+      const myFollowingSet = new Set(myFollowingSnap.docs.map(d => String(d.data().followingUid || '')).filter(Boolean));
+      const myFollowersSet = new Set(myFollowersSnap.docs.map(d => String(d.data().followerUid || '')).filter(Boolean));
+
+      const peerUids = Array.from(
+        new Set(
+          edgeSnap.docs
+            .map(d => String(listType === 'followers' ? d.data().followerUid || '' : d.data().followingUid || ''))
+            .filter(Boolean)
+        )
+      ).slice(0, 100);
+
+      const profileSnaps = peerUids.length
+        ? await Promise.all(peerUids.map(uid => db.collection('ppUsers').doc(uid).get().catch(() => null)))
+        : [];
+
+      const items = profileSnaps
+        .map((snap, idx) => {
+          const uid = peerUids[idx];
+          const p: any = snap?.exists ? snap.data() || {} : {};
+          const photoURL = p?.photoStorage === 'firestore'
+            ? `/api/profile/media/${uid}/avatar${p.photoVersion ? `?v=${encodeURIComponent(String(p.photoVersion))}` : ''}`
+            : String(p.photoURL || '');
+          const isFollowing = uid !== user.uid && myFollowingSet.has(uid);
+          const followsMe = uid !== user.uid && myFollowersSet.has(uid);
+          return {
+            uid,
+            id: String(p.publicId || p.uniqueId || uid.slice(0, 8).toUpperCase()),
+            displayName: String(p.displayName || p.name || 'Pardais Member'),
+            username: String(p.username || ''),
+            photoURL,
+            level: resolveUserLevel(p, 0),
+            vipLabel: String(p.vipLabel || p.vipLevel || 'Member'),
+            verifiedTag: Boolean(p.verifiedTag || p.kycStatus === 'approved'),
+            countryCode: String(p.countryCode || p.loginCountryCode || p.registeredCountryCode || ''),
+            isSelf: uid === user.uid,
+            isFollowing,
+            followsMe,
+            isFriend: isFollowing && followsMe,
+          };
+        });
+
+      return json({ type: listType, uid: targetUid, count: items.length, items });
+    } catch (e) { return error(e instanceof Error ? e.message : 'Could not load connections.', 500); }
+  }],
+  'POST /api/people/resolve': [async (ctx) => {
+    try {
+      await verifiedUser(ctx);
+      const body = (ctx.body || {}) as { handle?: string; uid?: string; publicId?: string };
+      const rawHandle = String(body.handle || body.uid || body.publicId || '').trim().replace(/^@/, '');
+      if (!rawHandle) return error('Profile handle or ID is required.', 400);
+      const { db } = await services();
+
+      // 1. Direct UID match
+      const directSnap = await db.collection('ppUsers').doc(rawHandle).get().catch(() => null);
+      let matchedSnap: any = directSnap?.exists ? directSnap : null;
+
+      // 2. Username match (exact lowercase)
+      if (!matchedSnap) {
+        const lower = rawHandle.toLowerCase();
+        const byUsername = await db.collection('ppUsers').where('username', '==', lower).limit(1).get().catch(() => ({ docs: [] }));
+        if (byUsername.docs.length) matchedSnap = byUsername.docs[0];
+      }
+
+      // 3. Public ID match (exact uppercase)
+      if (!matchedSnap) {
+        const upper = rawHandle.toUpperCase();
+        const byPublicId = await db.collection('ppUsers').where('publicId', '==', upper).limit(1).get().catch(() => ({ docs: [] }));
+        if (byPublicId.docs.length) matchedSnap = byPublicId.docs[0];
+      }
+
+      if (!matchedSnap) return error('Member profile not found.', 404);
+      const p: any = matchedSnap.data() || {};
+      const uid = matchedSnap.id;
+      const photoURL = p?.photoStorage === 'firestore'
+        ? `/api/profile/media/${uid}/avatar${p.photoVersion ? `?v=${encodeURIComponent(String(p.photoVersion))}` : ''}`
+        : String(p.photoURL || '');
+      return json({
+        user: {
+          uid,
+          id: String(p.publicId || p.uniqueId || uid.slice(0, 8).toUpperCase()),
+          name: String(p.displayName || p.name || 'Pardais Member'),
+          username: String(p.username || ''),
+          dp: photoURL,
+          level: resolveUserLevel(p, 0),
+          vip: String(p.vipLabel || p.vipLevel || 'Member'),
+          countryCode: String(p.countryCode || p.loginCountryCode || p.registeredCountryCode || ''),
+        },
+      });
+    } catch (e) { return error(e instanceof Error ? e.message : 'Could not resolve member profile.', 500); }
+  }],
+  'POST /api/agency/me': [async (ctx) => {
+    try {
+      const user = await verifiedUser(ctx);
+      const { db } = await services();
+      const [userSnap, agenciesSnap, txSnap] = await Promise.all([
+        db.collection('ppUsers').doc(user.uid).get(),
+        db.collection('ppAgencies').limit(100).get().catch(() => ({ docs: [] })),
+        db.collection('ppWalletTransactions').where('uid', '==', user.uid).limit(50).get().catch(() => ({ docs: [] })),
+      ]);
+      const u: any = userSnap.data() || {};
+      const allAgencies = agenciesSnap.docs
+        .map((d: any) => ({ docId: d.id, ...(d.data() || {}) }))
+        .filter((a: any) => a.active !== false && String(a.status || 'ACTIVE') !== 'DELETED')
+        .map((a: any) => ({
+          id: String(a.code || a.id || a.docId),
+          docId: String(a.docId || a.id),
+          name: String(a.name || 'Official Agency'),
+          initials: String(a.initials || 'AG').slice(0, 3).toUpperCase(),
+          type: String(a.type || 'Coin Seller'),
+          status: String(a.status || 'ACTIVE'),
+          whatsapp: String(a.whatsapp || ''),
+          ownerUid: String(a.ownerUid || ''),
+        }));
+
+      const userAgencyCode = String(u.agencyCode || '').trim().toUpperCase();
+      const myAgency = allAgencies.find(
+        (a: any) =>
+          (a.ownerUid && a.ownerUid === user.uid) ||
+          (userAgencyCode && a.id.toUpperCase() === userAgencyCode)
+      ) || null;
+
+      let rosterHosts: any[] = [];
+      if (myAgency) {
+        const hostSnap = await db.collection('ppUsers').where('agencyCode', '==', myAgency.id).limit(100).get().catch(() => ({ docs: [] }));
+        rosterHosts = hostSnap.docs.map((h: any) => {
+          const hd = h.data() || {};
+          return {
+            uid: h.id,
+            name: String(hd.displayName || hd.name || 'Host'),
+            publicId: String(hd.publicId || h.id.slice(0, 8).toUpperCase()),
+            level: resolveUserLevel(hd, 0),
+            earningDiamonds: Math.max(0, Number(hd.earningDiamonds ?? hd.diamondsBalance ?? 0)),
+          };
+        });
+      }
+
+      const transfers = txSnap.docs
+        .map((d: any) => ({ id: d.id, ...(d.data() || {}) }))
+        .filter((t: any) => /agency|commission|recharge|gift|withdraw/i.test(String(t.type || t.category || '')))
+        .sort((a: any, b: any) => (b.createdAt?.toDate?.()?.getTime?.() || 0) - (a.createdAt?.toDate?.()?.getTime?.() || 0))
+        .slice(0, 20)
+        .map((t: any) => ({
+          id: t.id,
+          type: String(t.type || 'Transaction'),
+          note: String(t.note || t.description || t.type || ''),
+          amount: Number(t.amount || t.coins || t.diamonds || 0),
+          currency: String(t.currency || (t.diamonds ? 'Diamonds' : 'Coins')),
+          createdAt: t.createdAt?.toDate?.()?.toISOString?.() || null,
+        }));
+
+      return json({
+        myAgency,
+        agencyCoinBalance: Math.max(0, Number(u.agencyCoinBalance ?? 0)),
+        hostEarningsDiamonds: Math.max(0, Number(u.earningDiamonds ?? u.diamondsBalance ?? 0)),
+        rosterHosts,
+        transfers,
+        officialAgencies: allAgencies,
+      });
+    } catch (e) { return error(e instanceof Error ? e.message : 'Could not load Agency Center.', 500); }
   }],
   'POST /api/reels/user-profile': [async (ctx) => {
     try {
@@ -8242,6 +9002,10 @@ export const handler = router({
           displayName: String(p.displayName || p.username || 'Pardais Member'),
           username: String(p.username || ''),
           publicId: String(p.publicId || p.uniqueId || targetUid.slice(0, 8)),
+          countryCode: normalizeCountryCode(p.countryCode || p.loginCountryCode || p.registeredCountryCode),
+          countryName: String(p.countryName || getCountryName(p.countryCode || p.loginCountryCode || p.registeredCountryCode)),
+          registeredCountryCode: normalizeCountryCode(p.registeredCountryCode || p.countryCode),
+          loginCountryCode: normalizeCountryCode(p.loginCountryCode || p.countryCode),
           photoURL: resolveAvatar(targetUid, p),
           coverURL: resolveCover(targetUid, p),
           bio: String(p.bio || ''),
@@ -9185,16 +9949,28 @@ export const handler = router({
       environment: cfg.env,
       supportedMethods: ['Visa', 'Mastercard', 'UnionPay', 'Pakistani Debit/Credit Cards'],
       packages: SAFEPAY_COIN_PACKAGES,
+      customCoins: {
+        enabled: true,
+        minCoins: SAFEPAY_MIN_CUSTOM_COINS,
+        maxCoins: SAFEPAY_MAX_CUSTOM_COINS,
+        step: SAFEPAY_CUSTOM_COIN_STEP,
+        coinsPerPkr: SAFEPAY_COINS_PER_PKR,
+      },
     });
   }],
   'POST /api/payments/safepay/checkout': [async (ctx) => {
     try {
       const user = await verifiedUser(ctx);
-      const body = (ctx.body || {}) as { packageId?: string; coins?: number };
-      const pkg = findSafepayCoinPackage(body.packageId ?? body.coins);
-      if (!pkg) {
-        return error('Please select a valid official Coin package.', 400);
+      const body = (ctx.body || {}) as { packageId?: string; customCoins?: number | string; coins?: number | string };
+      const resolved = resolveSafepayCoinPurchase({
+        packageId: body.packageId,
+        customCoins: body.customCoins,
+        coins: body.coins,
+      });
+      if (!resolved.ok) {
+        return error(resolved.error, 400);
       }
+      const pkg = resolved.pkg;
 
       const cfg = getSafepayConfig();
       if (!cfg.configured) {
@@ -9226,6 +10002,7 @@ export const handler = router({
         provider: 'safepay',
         environment: session.env,
         packageId: pkg.id,
+        isCustom: Boolean(pkg.isCustom),
         coins: pkg.coins,
         amountPkr: pkg.amountPkr,
         amountPaisas: pkg.amountPaisas,

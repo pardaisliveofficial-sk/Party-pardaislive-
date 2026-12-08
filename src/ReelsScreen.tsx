@@ -22,6 +22,7 @@ import {
   ChevronDown,
   Volume2,
   VolumeX,
+  Flag,
 } from 'lucide-react';
 import { api } from './lib/apiClient';
 import { auth } from './firebase';
@@ -94,11 +95,15 @@ export default function ReelsScreen({
   onBack,
   onVisitProfile,
   onOpenGlobalSearch,
+  initialReelId,
+  onConsumedInitialReel,
 }: {
   notify: (message: string) => void;
   onBack: () => void;
   onVisitProfile?: (profile: any) => void;
   onOpenGlobalSearch?: () => void;
+  initialReelId?: string | null;
+  onConsumedInitialReel?: () => void;
 }) {
   const [reels, setReels] = useState<Reel[]>([]);
   const [loadingFeed, setLoadingFeed] = useState(true);
@@ -152,13 +157,14 @@ export default function ReelsScreen({
     setLoadingFeed(true);
     setFeedError('');
     try {
+      let loadedList: Reel[] = [];
       if (mode === 'following') {
         if (!auth.currentUser) {
           throw new Error('Sign in to see videos from creators you follow.');
         }
         const firebaseToken = await auth.currentUser.getIdToken();
         const response = await api.post('/api/reels/following-feed', { firebaseToken });
-        setReels(Array.isArray(response.data?.reels) ? response.data.reels : []);
+        loadedList = Array.isArray(response.data?.reels) ? response.data.reels : [];
         setFollowingUids(
           Array.isArray(response.data?.followedUids) ? response.data.followedUids : [],
         );
@@ -173,11 +179,67 @@ export default function ReelsScreen({
               (Number(a.likesCount || 0) + Number(a.commentsCount || 0) * 2),
           );
         }
-        setReels(list);
+        loadedList = list;
       }
+
+      // If opened via a deep link (?reel=...) or Profile video tap, ensure that exact reel appears first
+      if (initialReelId && mode === 'for-you') {
+        const existingIdx = loadedList.findIndex((r) => r.id === initialReelId);
+        if (existingIdx > 0) {
+          const [picked] = loadedList.splice(existingIdx, 1);
+          loadedList.unshift(picked);
+        } else if (existingIdx === -1) {
+          try {
+            const single = await api.get(`/api/reels/item/${encodeURIComponent(initialReelId)}`);
+            if (single.data?.reel?.id) {
+              loadedList = [single.data.reel, ...loadedList];
+            }
+          } catch {
+            // Keep default feed if linked reel is private/deleted
+          }
+        }
+        onConsumedInitialReel?.();
+      }
+
+      setReels(loadedList);
       setActiveReelIndex(0);
       setPausedIds([]);
       if (feedRef.current) feedRef.current.scrollTo({ top: 0 });
+
+      // Hydrate user's real liked / saved / following state for loaded reels
+      if (auth.currentUser && loadedList.length > 0) {
+        void auth.currentUser
+          .getIdToken()
+          .then((firebaseToken) =>
+            api.post('/api/reels/state', {
+              firebaseToken,
+              reelIds: loadedList.slice(0, 40).map((r) => r.id),
+            }),
+          )
+          .then((st) => {
+            const likedIds: string[] = Array.isArray(st.data?.likedIds) ? st.data.likedIds : [];
+            const savedIds: string[] = Array.isArray(st.data?.savedIds) ? st.data.savedIds : [];
+            const followed: string[] = Array.isArray(st.data?.followedUids) ? st.data.followedUids : [];
+            if (likedIds.length) {
+              setLiked((prev) => {
+                const next = { ...prev };
+                likedIds.forEach((id) => { next[id] = true; });
+                return next;
+              });
+            }
+            if (savedIds.length) {
+              setSaved((prev) => {
+                const next = { ...prev };
+                savedIds.forEach((id) => { next[id] = true; });
+                return next;
+              });
+            }
+            if (followed.length) {
+              setFollowingUids(followed);
+            }
+          })
+          .catch(() => undefined);
+      }
     } catch (e) {
       setFeedError(e instanceof Error ? e.message : 'Could not load reels.');
     } finally {
@@ -190,7 +252,7 @@ export default function ReelsScreen({
     return () => {
       if (singleTapTimer.current) window.clearTimeout(singleTapTimer.current);
     };
-  }, []);
+  }, [initialReelId]);
 
   const visibleReels = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -285,16 +347,27 @@ export default function ReelsScreen({
   useEffect(() => {
     const root = feedRef.current;
     if (!root || !visibleReels.length) return;
+    // Network-aware tiered preloading for next 5-6 videos:
+    // +1..+2 buffer video data (`auto`) for zero-lag swipe; +3..+6 warm headers/keyframes (`metadata`)
+    // without saturating 3G/4G bandwidth or stalling the active video.
+    const conn = (navigator as any)?.connection;
+    const isConstrainedNetwork = Boolean(
+      conn?.saveData || conn?.effectiveType === '2g' || conn?.effectiveType === 'slow-2g' || conn?.effectiveType === '3g',
+    );
+    const autoCount = isConstrainedNetwork ? 1 : 2;
+    const totalPreloadCount = isConstrainedNetwork ? 4 : 6;
+
     const preloaders: HTMLVideoElement[] = [];
     for (
       let i = activeReelIndex + 1;
-      i <= Math.min(activeReelIndex + 6, visibleReels.length - 1);
+      i <= Math.min(activeReelIndex + totalPreloadCount, visibleReels.length - 1);
       i++
     ) {
       const item = visibleReels[i];
       if (!item?.videoUrl) continue;
+      const offset = i - activeReelIndex;
       const video = document.createElement('video');
-      video.preload = 'auto';
+      video.preload = offset <= autoCount ? 'auto' : 'metadata';
       video.muted = true;
       video.playsInline = true;
       video.src = item.videoUrl;
@@ -633,16 +706,22 @@ export default function ReelsScreen({
     link.remove();
   };
 
+  const getReelShareUrl = (reel: Reel) => {
+    const origin = typeof window !== 'undefined' ? window.location.origin : 'https://pardaisparty.soulverseapps.com';
+    return `${origin}/?reel=${encodeURIComponent(reel.id)}`;
+  };
+
   const shareReelNative = async (reel: Reel) => {
+    const shareUrl = getReelShareUrl(reel);
     try {
       if (navigator.share) {
         await navigator.share({
           title: 'Pardais Party Reel',
           text: reel.caption || 'Watch this reel on Pardais Party',
-          url: reel.videoUrl,
+          url: shareUrl,
         });
       } else {
-        await navigator.clipboard.writeText(reel.videoUrl);
+        await navigator.clipboard.writeText(shareUrl);
         notify('Reel link copied.');
       }
     } catch (e) {
@@ -652,10 +731,24 @@ export default function ReelsScreen({
 
   const copyReelLink = async (reel: Reel) => {
     try {
-      await navigator.clipboard.writeText(reel.videoUrl);
-      notify('Link copied to clipboard.');
+      await navigator.clipboard.writeText(getReelShareUrl(reel));
+      notify('Reel link copied to clipboard.');
     } catch {
       notify('Could not copy link in this browser.');
+    }
+  };
+
+  const reportReel = async (reel: Reel) => {
+    try {
+      const token = await tokenBody();
+      await api.post('/api/reels/report', {
+        ...token,
+        reelId: reel.id,
+        reason: 'Reported from Reels feed',
+      });
+      notify('Thank you — this video has been reported to Pardais Party moderation.');
+    } catch (e) {
+      notify(e instanceof Error ? e.message : 'Could not report this video.');
     }
   };
 
@@ -1254,16 +1347,26 @@ export default function ReelsScreen({
               <button
                 type="button"
                 onClick={() => {
+                  const target = shareSheetReel;
                   setShareSheetReel(null);
-                  notify(
-                    'Video gifts need the production wallet and gift-catalog connection before coins can be charged.',
-                  );
+                  if (onVisitProfile && target.ownerUid) {
+                    onVisitProfile({
+                      uid: target.ownerUid,
+                      id: target.ownerUid,
+                      name: target.ownerName || 'Pardais Member',
+                      username: target.ownerUsername || '',
+                      dp: target.ownerPhoto || '',
+                      vipLabel: target.ownerVip || '',
+                    });
+                  } else {
+                    void openCreatorProfile(target);
+                  }
                 }}
               >
                 <span className="tt-share-circle tt-share-gold">
-                  <Gift size={22} />
+                  <UserRound size={22} />
                 </span>
-                <small>Send Gift</small>
+                <small>Creator</small>
               </button>
               <button
                 type="button"
@@ -1277,6 +1380,19 @@ export default function ReelsScreen({
                   <Music2 size={22} />
                 </span>
                 <small>Use sound</small>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const target = shareSheetReel;
+                  setShareSheetReel(null);
+                  void reportReel(target);
+                }}
+              >
+                <span className="tt-share-circle">
+                  <Flag size={22} />
+                </span>
+                <small>Report</small>
               </button>
             </div>
           </section>

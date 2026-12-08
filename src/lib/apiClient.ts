@@ -85,74 +85,107 @@ function getClientDeviceId(): string {
   }
 }
 
+const inFlightGetRequests = new Map<string, Promise<ApiResponse<any>>>();
+
 async function request<T = any>(
   method: string,
   url: string,
   body?: unknown,
   headers?: Record<string, string>
 ): Promise<ApiResponse<T>> {
+  const upperMethod = String(method || 'GET').toUpperCase();
   const targetUrl = resolveApiUrl(url);
   const isCrossOrigin = Boolean(API_BASE_URL) && targetUrl.startsWith(API_BASE_URL);
   const deviceId = getClientDeviceId();
 
-  const init: RequestInit = {
-    method,
-    credentials: isCrossOrigin ? 'include' : 'same-origin',
-    headers: {
+  const dedupeKey =
+    upperMethod === 'GET' && (!headers || Object.keys(headers).length === 0)
+      ? targetUrl
+      : '';
+  if (dedupeKey && inFlightGetRequests.has(dedupeKey)) {
+    return inFlightGetRequests.get(dedupeKey) as Promise<ApiResponse<T>>;
+  }
+
+  const execute = async (): Promise<ApiResponse<T>> => {
+    const baseHeaders: Record<string, string> = {
       'X-Requested-With': 'XMLHttpRequest',
       ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
       ...(deviceId ? { 'X-Device-Id': deviceId } : {}),
       ...(headers || {}),
-    },
+    };
+
+    const payloadBody = body !== undefined ? JSON.stringify(body) : undefined;
+    // Only retry safe idempotent reads; never blindly retry non-idempotent POST/PUT/DELETE mutations (gifts, withdrawals, payments)
+    const maxAttempts = upperMethod === 'GET' || upperMethod === 'HEAD' ? 2 : 1;
+
+    let response: Response | undefined;
+    let lastError: unknown;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timeoutId =
+        controller && typeof window !== 'undefined'
+          ? window.setTimeout(() => controller.abort(), 28000)
+          : null;
+      try {
+        response = await fetch(targetUrl, {
+          method: upperMethod,
+          credentials: isCrossOrigin ? 'include' : 'same-origin',
+          headers: baseHeaders,
+          ...(payloadBody !== undefined ? { body: payloadBody } : {}),
+          ...(controller ? { signal: controller.signal } : {}),
+        });
+        lastError = undefined;
+        break;
+      } catch (err) {
+        lastError = err;
+        const isAbort = err instanceof DOMException && err.name === 'AbortError';
+        if (attempt < maxAttempts && (err instanceof TypeError || isAbort)) {
+          await new Promise((resolve) => window.setTimeout(resolve, 650 * attempt));
+          continue;
+        }
+        if (isAbort) {
+          throw new Error('Request timed out. Please check your internet connection and try again.');
+        }
+        throw err;
+      } finally {
+        if (timeoutId !== null) window.clearTimeout(timeoutId);
+      }
+    }
+    if (!response) {
+      throw lastError ?? new Error('Network request failed');
+    }
+    const contentType = response.headers.get('content-type') || '';
+    let data: any = null;
+
+    if (contentType.includes('application/json')) {
+      data = await response.json().catch(() => null);
+    } else {
+      const text = await response.text().catch(() => '');
+      try {
+        data = text ? JSON.parse(text) : null;
+      } catch {
+        data = text;
+      }
+    }
+
+    if (!response.ok) {
+      const message =
+        (data && typeof data === 'object' && (data.error || data.message)) ||
+        (typeof data === 'string' && data) ||
+        `Request failed (${response.status})`;
+      throw new Error(String(message));
+    }
+
+    return { data: data as T, status: response.status };
   };
 
-  if (body !== undefined) {
-    init.body = JSON.stringify(body);
-  }
+  if (!dedupeKey) return execute();
 
-  let response: Response | undefined;
-  let lastError: unknown;
-  const maxAttempts = 2;
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    try {
-      response = await fetch(targetUrl, init);
-      lastError = undefined;
-      break;
-    } catch (err) {
-      lastError = err;
-      if (attempt < maxAttempts && err instanceof TypeError) {
-        await new Promise((resolve) => window.setTimeout(resolve, 650 * attempt));
-        continue;
-      }
-      throw err;
-    }
-  }
-  if (!response) {
-    throw lastError ?? new Error('Network request failed');
-  }
-  const contentType = response.headers.get('content-type') || '';
-  let data: any = null;
-
-  if (contentType.includes('application/json')) {
-    data = await response.json().catch(() => null);
-  } else {
-    const text = await response.text().catch(() => '');
-    try {
-      data = text ? JSON.parse(text) : null;
-    } catch {
-      data = text;
-    }
-  }
-
-  if (!response.ok) {
-    const message =
-      (data && typeof data === 'object' && (data.error || data.message)) ||
-      (typeof data === 'string' && data) ||
-      `Request failed (${response.status})`;
-    throw new Error(String(message));
-  }
-
-  return { data: data as T, status: response.status };
+  const promise = execute().finally(() => {
+    inFlightGetRequests.delete(dedupeKey);
+  });
+  inFlightGetRequests.set(dedupeKey, promise);
+  return promise;
 }
 
 export const api = {

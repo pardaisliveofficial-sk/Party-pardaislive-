@@ -17,6 +17,11 @@ import {
 } from 'lucide-react';
 import { auth } from '../firebase';
 import { api, resolveMediaUrl } from '../lib/apiClient';
+import {
+  countryCodeToFlag,
+  getCountryName,
+  resolveDisplayCountryCode,
+} from '../lib/localeCatalog';
 import { VerifiedBadge } from './VerifiedBadge';
 
 export type PublicUserSeed = {
@@ -30,6 +35,10 @@ export type PublicUserSeed = {
   coverURL?: string;
   bio?: string;
   verifiedTag?: boolean;
+  countryCode?: string;
+  countryName?: string;
+  registeredCountryCode?: string;
+  loginCountryCode?: string;
   relationship?: 'none' | 'following' | 'friends';
 };
 
@@ -48,6 +57,10 @@ type FullProfileData = {
   displayName: string;
   username: string;
   publicId: string;
+  countryCode?: string;
+  countryName?: string;
+  registeredCountryCode?: string;
+  loginCountryCode?: string;
   photoURL: string;
   coverURL: string;
   bio: string;
@@ -164,6 +177,20 @@ export function PublicProfileModal({
   const vipLabel = profile?.vipLabel ?? user.vip ?? '';
   const verifiedTag = Boolean(profile?.verifiedTag ?? user.verifiedTag);
   const bio = profile?.bio || user.bio || '';
+  const displayCountryCode = resolveDisplayCountryCode(profile || user);
+  const displayCountryFlag = countryCodeToFlag(displayCountryCode);
+  const displayCountryName = profile?.countryName || user.countryName || getCountryName(displayCountryCode);
+  const regCountryCode = profile?.registeredCountryCode || user.registeredCountryCode || '';
+  const loginCountryCode = profile?.loginCountryCode || user.loginCountryCode || '';
+  const countryTooltip = [
+    displayCountryName,
+    regCountryCode ? `Registered: ${countryCodeToFlag(regCountryCode)} ${getCountryName(regCountryCode)}` : '',
+    loginCountryCode && loginCountryCode !== regCountryCode
+      ? `Logged in: ${countryCodeToFlag(loginCountryCode)} ${getCountryName(loginCountryCode)}`
+      : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
   const relationship: 'none' | 'following' | 'friends' =
     profile?.relationship || user.relationship || 'none';
   const chatStatus = profile?.chatStatus || 'none';
@@ -370,7 +397,13 @@ export function PublicProfileModal({
               <VerifiedBadge verified={verifiedTag} size="sm" />
             </h2>
             <p className="pp-visit-handle">
-              @{username} · ID {publicId}
+              <span>@{username} · ID {publicId}</span>
+              {displayCountryFlag && (
+                <span className="pp-visit-id-flag" title={countryTooltip || displayCountryName}>
+                  <span className="pp-flag-emoji" aria-hidden="true">{displayCountryFlag}</span>
+                  <span>{displayCountryCode}</span>
+                </span>
+              )}
             </p>
 
             <div className="pp-visit-badges">

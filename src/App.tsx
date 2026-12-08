@@ -19,6 +19,18 @@ import { isSuperAdminEmail } from './lib/superAdmin';
 import { useTheme } from './lib/ThemeContext';
 import { useScreenWakeLock } from './lib/wakeLock';
 import { api, resolveMediaUrl } from './lib/apiClient';
+import {
+  COUNTRY_OPTIONS,
+  LANGUAGE_OPTIONS,
+  countryCodeToFlag,
+  getCountryName,
+  getLanguageOption,
+  getUiStrings,
+  inferCountryFromTimezoneAndLocale,
+  normalizeCountryCode,
+  normalizeLanguageCode,
+  resolveDisplayCountryCode,
+} from './lib/localeCatalog';
 import { realtimeClient } from './lib/realtimeClient';
 import { unlockAgoraAudioPlayback } from './lib/agoraClient';
 import {
@@ -56,6 +68,7 @@ import {
   Diamond,
   Headphones,
   Mic2,
+  ChevronLeft,
   ChevronRight,
   Heart,
   Send,
@@ -251,12 +264,44 @@ function VipFrameArt({ tone, large = false }: { tone: string; large?: boolean })
 }
 
 function StoreShelf({ id, icon, title, subtitle, items, onBuy, notify }: { id?: string; icon: React.ReactNode; title: string; subtitle: string; items: { name: string; price: string; art: string; kind: string }[]; onBuy: (name: string) => void; notify: (m: string) => void }) {
+  const [expanded, setExpanded] = useState(false);
   return (
     <section className="store-shelf" id={id}>
-      <div className="store-shelf-head"><div className="store-shelf-title">{icon}<div><h2>{title}</h2><p>{subtitle}</p></div></div><button onClick={() => notify('More ' + title + ' coming soon')}>See All <ChevronRight /></button></div>
+      <div className="store-shelf-head"><div className="store-shelf-title">{icon}<div><h2>{title}</h2><p>{subtitle}</p></div></div><button type="button" onClick={() => { if (items.length > 0) setExpanded(true); else notify('No items available in ' + title + ' right now'); }}>See All <ChevronRight /></button></div>
       <div className={'store-product-grid ' + (items.length === 4 ? 'four-products' : '')}>
         {items.map(item => <button className="store-product-card" key={item.name} onClick={() => onBuy(item.name)}><span className={'product-art ' + item.art}><i className="orbit orbit-one" /><i className="orbit orbit-two" /><span className="product-symbol">{item.kind === 'frame' || item.kind === 'vip' ? '♛' : item.art === 'car' ? '🏎️' : item.art === 'castle' || item.art === 'castlegift' ? '🏰' : item.art === 'dragon' ? '🐉' : item.art === 'love' ? '💖' : item.art === 'lion' ? '🦁' : item.art === 'yacht' ? '🛥️' : '✦'}</span>{item.kind === 'vip' && <b className="vip-ribbon">VIP</b>}</span><b className="product-name">{item.name}</b><span className="product-price"><Coins />{item.price}</span></button>)}
       </div>
+      {expanded && (
+        <div className="profile-modal-backdrop" onClick={() => setExpanded(false)}>
+          <section className="profile-editor-modal" onClick={(e) => e.stopPropagation()}>
+            <header>
+              <div>
+                <span className="eyebrow">PARDAIS STORE</span>
+                <h2>{title}</h2>
+              </div>
+              <button type="button" onClick={() => setExpanded(false)}><X /></button>
+            </header>
+            <p style={{ margin: '0 0 12px', opacity: 0.78, fontSize: 13 }}>{subtitle} · {items.length} items</p>
+            <div className="store-product-grid">
+              {items.map(item => (
+                <button
+                  type="button"
+                  className="store-product-card"
+                  key={`all-${item.name}`}
+                  onClick={() => { setExpanded(false); onBuy(item.name); }}
+                >
+                  <span className={'product-art ' + item.art}>
+                    <span className="product-symbol">{item.kind === 'frame' || item.kind === 'vip' ? '♛' : item.art === 'car' ? '🏎️' : item.art === 'castle' || item.art === 'castlegift' ? '🏰' : item.art === 'dragon' ? '🐉' : item.art === 'love' ? '💖' : item.art === 'lion' ? '🦁' : item.art === 'yacht' ? '🛥️' : '✦'}</span>
+                    {item.kind === 'vip' && <b className="vip-ribbon">VIP</b>}
+                  </span>
+                  <b className="product-name">{item.name}</b>
+                  <span className="product-price"><Coins />{item.price}</span>
+                </button>
+              ))}
+            </div>
+          </section>
+        </div>
+      )}
     </section>
   );
 }
@@ -367,7 +412,62 @@ function AchievementVault({
 }
 
 function AgencyCenter({ onClose }: { onClose: () => void }) {
-  const [tab, setTab] = useState('Coin Seller');
+  const [tab, setTab] = useState<'Coin Seller' | 'Host Agency'>('Coin Seller');
+  const [loading, setLoading] = useState(true);
+  const [data, setData] = useState<{
+    myAgency: any;
+    agencyCoinBalance: number;
+    hostEarningsDiamonds: number;
+    rosterHosts: any[];
+    transfers: any[];
+    officialAgencies: any[];
+  }>({
+    myAgency: null,
+    agencyCoinBalance: 0,
+    hostEarningsDiamonds: 0,
+    rosterHosts: [],
+    transfers: [],
+    officialAgencies: [],
+  });
+
+  useEffect(() => {
+    let alive = true;
+    const loadAgency = async () => {
+      setLoading(true);
+      try {
+        if (!auth.currentUser) {
+          const pub = await api.get('/api/app/public-config');
+          if (!alive) return;
+          setData((prev) => ({
+            ...prev,
+            officialAgencies: Array.isArray(pub.data?.agencies) ? pub.data.agencies : [],
+          }));
+          return;
+        }
+        const firebaseToken = await auth.currentUser.getIdToken();
+        const res = await api.post('/api/agency/me', { firebaseToken });
+        if (!alive) return;
+        setData({
+          myAgency: res.data?.myAgency || null,
+          agencyCoinBalance: Number(res.data?.agencyCoinBalance || 0),
+          hostEarningsDiamonds: Number(res.data?.hostEarningsDiamonds || 0),
+          rosterHosts: Array.isArray(res.data?.rosterHosts) ? res.data.rosterHosts : [],
+          transfers: Array.isArray(res.data?.transfers) ? res.data.transfers : [],
+          officialAgencies: Array.isArray(res.data?.officialAgencies) ? res.data.officialAgencies : [],
+        });
+      } catch {
+        // Keep empty defaults cleanly if offline
+      } finally {
+        if (alive) setLoading(false);
+      }
+    };
+    void loadAgency();
+    return () => { alive = false; };
+  }, []);
+
+  const coinAgencies = data.officialAgencies.filter((a) => !/host/i.test(String(a.type || '')));
+  const hostAgencies = data.officialAgencies.filter((a) => /host/i.test(String(a.type || '')));
+
   return (
     <div className="profile-modal-backdrop" onClick={onClose}>
       <section className="profile-editor-modal agency-center-modal" onClick={(e) => e.stopPropagation()}>
@@ -376,44 +476,103 @@ function AgencyCenter({ onClose }: { onClose: () => void }) {
             <span className="eyebrow">PARDAIS PARTY BUSINESS</span>
             <h2><Building2 /> Agency Center</h2>
           </div>
-          <button onClick={onClose}><X /></button>
+          <button type="button" onClick={onClose}><X /></button>
         </header>
         <div className="agency-tabs">
-          {['Coin Seller', 'Host Agency'].map((x) => (
-            <button className={tab === x ? 'active' : ''} onClick={() => setTab(x)} key={x}>
+          {(['Coin Seller', 'Host Agency'] as const).map((x) => (
+            <button type="button" className={tab === x ? 'active' : ''} onClick={() => setTab(x)} key={x}>
               {x === 'Coin Seller' ? <Coins /> : <Crown />}
               {x}
             </button>
           ))}
         </div>
-        {tab === 'Coin Seller' ? (
+        {loading ? (
+          <div className="agency-content">
+            <div className="agency-box"><p>Loading live agency data…</p></div>
+          </div>
+        ) : tab === 'Coin Seller' ? (
           <div className="agency-content">
             <div className="agency-balance">
               <small>AGENCY COIN BALANCE</small>
-              <b><Coins /> 0</b>
+              <b><Coins /> {data.agencyCoinBalance.toLocaleString()}</b>
             </div>
             <div className="agency-box">
-              <h3><ShieldCheck /> Official Coin Seller Account</h3>
-              <p>Your account is not registered as an official Coin Seller Agency yet. Contact Pardais Party Admin to activate an official agency ID and coin balance.</p>
+              <h3><ShieldCheck /> {data.myAgency ? `${data.myAgency.name} (${data.myAgency.id})` : 'Official Coin Seller Account'}</h3>
+              <p>
+                {data.myAgency
+                  ? `Status: ${data.myAgency.status} · Type: ${data.myAgency.type}. Your account is linked to this verified Pardais Party agency.`
+                  : 'Your account is not registered as an official Coin Seller Agency yet. Contact Pardais Party Admin to activate an official agency ID and coin balance.'}
+              </p>
             </div>
             <div className="agency-box">
-              <h3><Clock /> Transfer History</h3>
-              <p>No agency coin transfers yet.</p>
+              <h3><Building2 /> Verified Coin Agencies ({coinAgencies.length})</h3>
+              {coinAgencies.length > 0 ? (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 8 }}>
+                  {coinAgencies.slice(0, 8).map((ag: any) => (
+                    <div key={ag.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 13, paddingBottom: 6, borderBottom: '1px solid rgba(148,163,184,0.16)' }}>
+                      <div>
+                        <b>{ag.name}</b>
+                        <small style={{ display: 'block', opacity: 0.72 }}>ID: {ag.id} · {ag.status}</small>
+                      </div>
+                      <span style={{ fontSize: 11, fontWeight: 700, color: '#10b981' }}>OFFICIAL</span>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p>No active coin agencies listed yet.</p>
+              )}
+            </div>
+            <div className="agency-box">
+              <h3><Clock /> Recent Wallet &amp; Agency Activity</h3>
+              {data.transfers.length > 0 ? (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 6 }}>
+                  {data.transfers.slice(0, 6).map((t: any) => (
+                    <div key={t.id} style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12.5 }}>
+                      <span>{t.note || t.type}</span>
+                      <b>{Number(t.amount || 0).toLocaleString()} {t.currency}</b>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p>No agency coin transfers yet.</p>
+              )}
             </div>
           </div>
         ) : (
           <div className="agency-content">
             <div className="agency-balance host">
-              <small>HOST AGENCY ROSTER</small>
-              <b><Users /> 0 Hosts</b>
+              <small>HOST AGENCY ROSTER · YOUR EARNINGS</small>
+              <b><Users /> {data.rosterHosts.length} Hosts · {data.hostEarningsDiamonds.toLocaleString()} 💎</b>
             </div>
             <div className="agency-box">
-              <h3><Bell /> Incoming Host Requests</h3>
-              <p>No pending host requests.</p>
+              <h3><Users /> My Linked Hosts ({data.rosterHosts.length})</h3>
+              {data.rosterHosts.length > 0 ? (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 8 }}>
+                  {data.rosterHosts.map((h: any) => (
+                    <div key={h.uid} style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13, paddingBottom: 6, borderBottom: '1px solid rgba(148,163,184,0.16)' }}>
+                      <span><b>{h.name}</b> <small style={{ opacity: 0.7 }}>Lv.{h.level} · {h.publicId}</small></span>
+                      <b>{Number(h.earningDiamonds || 0).toLocaleString()} 💎</b>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p>No hosts linked to your agency yet.</p>
+              )}
             </div>
             <div className="agency-box">
-              <h3><Users /> My Hosts</h3>
-              <p>No hosts linked to your agency yet.</p>
+              <h3><Crown /> Official Host Agencies ({hostAgencies.length || data.officialAgencies.length})</h3>
+              {(hostAgencies.length > 0 ? hostAgencies : data.officialAgencies).length > 0 ? (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 6 }}>
+                  {(hostAgencies.length > 0 ? hostAgencies : data.officialAgencies).slice(0, 6).map((ag: any) => (
+                    <div key={`host-${ag.id}`} style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13 }}>
+                      <span><b>{ag.name}</b></span>
+                      <small style={{ opacity: 0.75 }}>{ag.id}</small>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p>Contact Pardais Party Admin to register a Host Agency.</p>
+              )}
             </div>
           </div>
         )}
@@ -431,6 +590,7 @@ function HomeStories({ notify, onJoinLive }: { notify:(message:string)=>void; on
   const [storyFile,setStoryFile]=useState<File|null>(null);
   const [uploading,setUploading]=useState(false);
   const [viewing,setViewing]=useState<any>(null);
+  const [deletingStory, setDeletingStory] = useState(false);
   const inFlightRef = useRef(false);
   const load=useCallback(async()=>{
     if(!auth.currentUser || inFlightRef.current || document.hidden)return;
@@ -450,11 +610,35 @@ function HomeStories({ notify, onJoinLive }: { notify:(message:string)=>void; on
   useEffect(()=>{void load();const t=window.setInterval(()=>void load(),30000);return()=>window.clearInterval(t);},[load]);
   const mine=feed.filter(s=>s.ownerUid===ownUid);
   const grouped=Array.from(new Map(feed.map(s=>[s.ownerUid,s])).values()).filter(s=>s.ownerUid!==ownUid);
+  const openStoryViewer = (story: any) => {
+    setViewing(story);
+    if (story?.id && story.ownerUid !== ownUid && auth.currentUser) {
+      void auth.currentUser
+        .getIdToken()
+        .then((firebaseToken) => api.post('/api/stories/view', { firebaseToken, storyId: story.id }))
+        .catch(() => undefined);
+    }
+  };
+  const deleteActiveStory = async (storyId: string) => {
+    if (!auth.currentUser || !storyId) return;
+    setDeletingStory(true);
+    try {
+      const firebaseToken = await auth.currentUser.getIdToken();
+      await api.post('/api/stories/delete', { firebaseToken, storyId });
+      setViewing(null);
+      await load();
+      notify('Story deleted.');
+    } catch (e) {
+      notify(e instanceof Error ? e.message : 'Could not delete story.');
+    } finally {
+      setDeletingStory(false);
+    }
+  };
   const publish=async()=>{if(!auth.currentUser)return notify('Please sign in to post a story');if(!storyFile&&!storyText.trim())return notify('Add a photo, video, audio or message');setUploading(true);try{const firebaseToken=await auth.currentUser.getIdToken();let key='';let type='text';if(storyFile){if(storyFile.size>35*1024*1024)throw new Error('Story media must be 35 MB or smaller');type=storyFile.type.startsWith('image/')?'image':storyFile.type.startsWith('video/')?'video':'audio';const signed=await api.post('/api/stories/upload-url',{firebaseToken,contentType:storyFile.type,size:storyFile.size});key=signed.data.key;const put=await fetch(signed.data.uploadUrl,{method:'PUT',headers:{'Content-Type':storyFile.type},body:storyFile});if(!put.ok)throw new Error('Story media upload failed ('+put.status+')');}await api.post('/api/stories/create',{firebaseToken,key,text:storyText,type});setStoryText('');setStoryFile(null);setCreateOpen(false);await load();notify('Your story is live for 24 hours');}catch(e){notify(e instanceof Error?e.message:'Could not publish story');}finally{setUploading(false);}};
   const liveFor=(uid:string)=>lives.find(l=>l.ownerUid===uid);
-  return <section className='alpha-friends'><div className='alpha-friends-head'><h2>FRIENDS <em>STORIES</em></h2><span>{lives.length} Live · {feed.length} Stories</span></div><div className='alpha-story-tray'><button className='alpha-story' onClick={()=>setCreateOpen(true)}><span><img src='/resources/pardais-party-app-icon.png' alt=''/><i>+</i></span><b>You</b><small>{mine.length?'Your story':'Add story'}</small></button>{grouped.map(s=>{const live=liveFor(s.ownerUid);return <button className='alpha-story' key={s.ownerUid} onClick={()=>live?onJoinLive(live):setViewing(s)}><span className={live?'story-live-ring':''}>{s.ownerPhoto?<img src={s.ownerPhoto} alt=''/>:<b>{(s.ownerName||'P')[0]}</b>}{live&&<i className='story-live-dot'>●</i>}</span><b>{s.ownerName}</b><small>{live?'LIVE NOW':'View story'}</small></button>;})}</div>
-  {createOpen&&<div className='profile-modal-backdrop' onClick={()=>setCreateOpen(false)}><section className='profile-editor-modal story-create-modal' onClick={e=>e.stopPropagation()}><header><div><span className='eyebrow'>24-HOUR STORY</span><h2>Create Story</h2></div><button onClick={()=>setCreateOpen(false)}><X/></button></header><label className='story-media-picker'>Add photo, video or audio<input type='file' accept='image/*,video/*,audio/*' onChange={e=>setStoryFile(e.target.files?.[0]||null)}/></label>{storyFile&&<small>{storyFile.name} · {(storyFile.size/1048576).toFixed(1)} MB</small>}<textarea value={storyText} onChange={e=>setStoryText(e.target.value)} maxLength={500} placeholder='Write a message for your story…'/><button className='profile-save-btn' disabled={uploading} onClick={()=>void publish()}>{uploading?'Uploading…':'Share Story · 24 hours'}</button></section></div>}
-  {viewing&&<div className='profile-modal-backdrop story-view-backdrop' onClick={()=>setViewing(null)}><section className='profile-editor-modal story-view-card' onClick={e=>e.stopPropagation()}><header><b>{viewing.ownerName} · Story</b><button onClick={()=>setViewing(null)}><X/></button></header>{viewing.type==='image'&&viewing.mediaUrl&&<img src={viewing.mediaUrl} alt='Story'/>}{viewing.type==='video'&&viewing.mediaUrl&&<video src={viewing.mediaUrl} controls autoPlay playsInline/>}{viewing.type==='audio'&&viewing.mediaUrl&&<audio src={viewing.mediaUrl} controls autoPlay/>}<p>{viewing.text}</p><small>Expires {viewing.expiresAt?new Date(viewing.expiresAt).toLocaleString(): 'in 24 hours'}</small></section></div>}
+  return <section className='alpha-friends'><div className='alpha-friends-head'><h2>FRIENDS <em>STORIES</em></h2><span>{lives.length} Live · {feed.length} Stories</span></div><div className='alpha-story-tray'><button className='alpha-story' onClick={()=>mine.length ? openStoryViewer(mine[0]) : setCreateOpen(true)}><span className={mine.length ? 'story-live-ring' : ''}><img src='/resources/pardais-party-app-icon.png' alt=''/><i>+</i></span><b>You</b><small>{mine.length?`View (${mine.length})`:'Add story'}</small></button>{grouped.map(s=>{const live=liveFor(s.ownerUid);return <button className='alpha-story' key={s.ownerUid} onClick={()=>live?onJoinLive(live):openStoryViewer(s)}><span className={live?'story-live-ring':''}>{s.ownerPhoto?<img src={s.ownerPhoto} alt=''/>:<b>{(s.ownerName||'P')[0]}</b>}{live&&<i className='story-live-dot'>●</i>}</span><b>{s.ownerName}</b><small>{live?'LIVE NOW':'View story'}</small></button>;})}</div>
+  {createOpen&&<div className='profile-modal-backdrop' onClick={()=>setCreateOpen(false)}><section className='profile-editor-modal story-create-modal' onClick={e=>e.stopPropagation()}><header><div><span className='eyebrow'>24-HOUR STORY</span><h2>Create Story</h2></div><button type='button' onClick={()=>setCreateOpen(false)}><X/></button></header><label className='story-media-picker'>Add photo, video or audio<input type='file' accept='image/*,video/*,audio/*' onChange={e=>setStoryFile(e.target.files?.[0]||null)}/></label>{storyFile&&<small>{storyFile.name} · {(storyFile.size/1048576).toFixed(1)} MB</small>}<textarea value={storyText} onChange={e=>setStoryText(e.target.value)} maxLength={500} placeholder='Write a message for your story…'/><button type='button' className='profile-save-btn' disabled={uploading} onClick={()=>void publish()}>{uploading?'Uploading…':'Share Story · 24 hours'}</button></section></div>}
+  {viewing&&<div className='profile-modal-backdrop story-view-backdrop' onClick={()=>setViewing(null)}><section className='profile-editor-modal story-view-card' onClick={e=>e.stopPropagation()}><header><b>{viewing.ownerName} · Story</b><button type='button' onClick={()=>setViewing(null)}><X/></button></header>{viewing.type==='image'&&viewing.mediaUrl&&<img src={viewing.mediaUrl} alt='Story'/>}{viewing.type==='video'&&viewing.mediaUrl&&<video src={viewing.mediaUrl} controls autoPlay playsInline/>}{viewing.type==='audio'&&viewing.mediaUrl&&<audio src={viewing.mediaUrl} controls autoPlay/>}<p>{viewing.text}</p><small>👁 {Number(viewing.viewsCount || 0)} views · Expires {viewing.expiresAt?new Date(viewing.expiresAt).toLocaleString(): 'in 24 hours'}</small>{viewing.ownerUid===ownUid && (<div style={{display:'flex',flexDirection:'column',gap:8,marginTop:10}}>{Array.isArray(viewing.viewers) && viewing.viewers.length > 0 && (<div style={{fontSize:12,opacity:0.85}}><b>Viewed by:</b> {viewing.viewers.slice(0,8).map((v:any)=>v.name).join(', ')}</div>)}<div style={{display:'flex',gap:8}}><button type='button' className='profile-save-btn' onClick={()=>{setViewing(null);setCreateOpen(true);}}>+ Add Story</button><button type='button' className='profile-save-btn danger' disabled={deletingStory} onClick={()=>void deleteActiveStory(viewing.id)}>{deletingStory?'Deleting…':'Delete Story'}</button></div></div>)}</section></div>}
   </section>;
 }
 
@@ -525,7 +709,7 @@ function App() {
   const [viewerHost, setViewerHost] = useState<any>({id:'',name:'Pardais Member',title:'Pardais Party Live',level:0,vip:'',dp:'P'});
   const [profileVideoTab, setProfileVideoTab] = useState<'Public' | 'Private' | 'Liked' | 'Saved'>('Public');
   const [settingsOpen,setSettingsOpen]=useState(false);
-  const [settingsSection,setSettingsSection]=useState('About App');
+  const [settingsSection,setSettingsSection]=useState('');
   const [savedGoogleAccounts,setSavedGoogleAccounts]=useState<string[]>(()=>{try{return JSON.parse(localStorage.getItem('pardaisPartyGoogleAccounts')||'[]').slice(0,5);}catch{return [];}});
   const [accountSwitchBusy,setAccountSwitchBusy]=useState(false);
   const [deleteAccountOpen,setDeleteAccountOpen]=useState(false);
@@ -555,6 +739,26 @@ function App() {
   const [profileEmail, setProfileEmail] = useState('');
   const [profileDob, setProfileDob] = useState('');
   const [profileBio, setProfileBio] = useState('');
+  const [profileCountryCode, setProfileCountryCode] = useState<string>(() => {
+    try {
+      const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || '';
+      return inferCountryFromTimezoneAndLocale(tz, navigator.language || '');
+    } catch {
+      return '';
+    }
+  });
+  const [registeredCountryCode, setRegisteredCountryCode] = useState<string>('');
+  const [loginCountryCode, setLoginCountryCode] = useState<string>('');
+  const [profileCountryAuto, setProfileCountryAuto] = useState<boolean>(true);
+  const [appLanguage, setAppLanguage] = useState<string>(() => {
+    try {
+      return normalizeLanguageCode(localStorage.getItem('pp_app_language') || 'en');
+    } catch {
+      return 'en';
+    }
+  });
+  const [localeSaveBusy, setLocaleSaveBusy] = useState(false);
+  const ui = getUiStrings(appLanguage);
   const [profileStats, setProfileStats] = useState({ followingCount: 0, followersCount: 0, friendsCount: 0, likesCount: 0 });
   const pwaInstall = usePWAInstall();
   const [editProfileOpen, setEditProfileOpen] = useState(false);
@@ -637,6 +841,8 @@ function App() {
   const [walletType, setWalletType] = useState<'Gift Coins' | 'Earning Diamonds'>('Gift Coins');
   const [paymentMethod, setPaymentMethod] = useState('Card (Safepay)');
   const [selectedPackage, setSelectedPackage] = useState('100,000 Coins');
+  const [customCoinsMode, setCustomCoinsMode] = useState(false);
+  const [customCoinsInput, setCustomCoinsInput] = useState('');
   const [safepayConfig, setSafepayConfig] = useState<{ configured: boolean; environment: string; loaded: boolean }>({
     configured: false,
     environment: 'sandbox',
@@ -688,8 +894,18 @@ function App() {
   const [cancelWithdrawBusyId, setCancelWithdrawBusyId] = useState<string | null>(null);
   const [walletHistoryOpen, setWalletHistoryOpen] = useState(false);
   const [myProfileReels, setMyProfileReels] = useState<any[]>([]);
+  const [myLikedReels, setMyLikedReels] = useState<any[]>([]);
+  const [mySavedReels, setMySavedReels] = useState<any[]>([]);
   const [profileReelsLoading, setProfileReelsLoading] = useState(false);
   const [profileReelsError, setProfileReelsError] = useState('');
+  const [deepLinkReelId, setDeepLinkReelId] = useState<string | null>(null);
+  const [connectionsModal, setConnectionsModal] = useState<{
+    type: 'followers' | 'following';
+    loading: boolean;
+    items: any[];
+  } | null>(null);
+  const [legalDocModal, setLegalDocModal] = useState<'terms' | 'privacy' | null>(null);
+  const deepLinkConsumedRef = useRef(false);
   const [activeLiveStreams, setActiveLiveStreams] = useState<any[]>([]);
   const [homeCardType, setHomeCardType] = useState('Room');
   const [superAdminOpen, setSuperAdminOpen] = useState(false);
@@ -907,6 +1123,91 @@ function App() {
     void loadSafepayConfig();
     return () => { alive = false; };
   }, []);
+
+  // Resolve shared deep links (/u/:username, ?profile=, ?reel=, ?room=, ?live=) once authenticated
+  useEffect(() => {
+    if (!firebaseUser || deepLinkConsumedRef.current || typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const pathname = String(window.location.pathname || '');
+    const userPathMatch = pathname.match(/^\/u\/([^/?#]+)/i);
+    const profileHandle = decodeURIComponent(String(params.get('profile') || userPathMatch?.[1] || '')).trim();
+    const reelParam = String(params.get('reel') || '').trim();
+    const roomParam = String(params.get('room') || '').trim();
+    const liveParam = String(params.get('live') || '').trim();
+    if (!profileHandle && !reelParam && !roomParam && !liveParam) return;
+
+    deepLinkConsumedRef.current = true;
+    // Clean deep-link params from address bar while preserving origin
+    try {
+      window.history.replaceState({}, '', '/');
+    } catch {}
+
+    let alive = true;
+    const openDeepLink = async () => {
+      try {
+        if (reelParam) {
+          setDeepLinkReelId(reelParam);
+          setActive('Reels');
+          return;
+        }
+        if (profileHandle) {
+          const token = await firebaseUser.getIdToken();
+          const res = await api.post('/api/people/resolve', { firebaseToken: token, handle: profileHandle });
+          if (alive && res.data?.user) {
+            setSelectedPublicUser(res.data.user);
+          }
+          return;
+        }
+        if (roomParam) {
+          const roomsRes = await api.get('/api/party/rooms');
+          const list = Array.isArray(roomsRes.data?.rooms) ? roomsRes.data.rooms : [];
+          const found = list.find((r: any) => r.id === roomParam);
+          if (alive && found) {
+            setActivePartyId(found.id);
+            setActivePartyTitle(found.title || 'Party Room');
+            setActivePartyLayout(Number(found.seats || 8));
+            setActivePartyIsHost(found.ownerUid === firebaseUser.uid);
+            setActivePartyCover(found.coverUrl || '');
+            setActivePartyHost({
+              uid: found.ownerUid,
+              name: found.hostName || 'Host',
+              photoURL: found.hostPhoto || '',
+              level: Number(found.hostLevel ?? 0),
+              vipLabel: found.hostVip || '',
+            });
+            setLiveExperience('party');
+          } else if (alive) {
+            setActive('Rooms');
+            notify('That party room has ended. Showing active party rooms.');
+          }
+          return;
+        }
+        if (liveParam) {
+          const livesRes = await api.get('/api/live/list');
+          const list = Array.isArray(livesRes.data?.lives) ? livesRes.data.lives : [];
+          const found = list.find((l: any) => l.id === liveParam);
+          if (alive && found) {
+            setViewerHost({
+              id: found.id,
+              name: found.hostName || 'Host',
+              title: found.title || 'Live',
+              level: Number(found.hostLevel ?? 0),
+              vip: found.hostVip || '',
+              dp: found.hostPhoto || '',
+            });
+            setLiveExperience('viewer');
+          } else if (alive) {
+            setActive('Live');
+            notify('That live broadcast has ended. Showing live streams now.');
+          }
+        }
+      } catch {
+        if (alive) notify('Could not open shared link — the item may have ended or been removed.');
+      }
+    };
+    void openDeepLink();
+    return () => { alive = false; };
+  }, [firebaseUser?.uid]);
 
   useEffect(() => {
     if (!firebaseUser) return;
@@ -1180,6 +1481,25 @@ function App() {
       if (typeof data.vipLabel === 'string' && data.vipLabel.trim()) {
         setMyVipLabel(data.vipLabel.trim());
       }
+      const syncedCountry = normalizeCountryCode(data.countryCode);
+      if (syncedCountry) {
+        setProfileCountryCode((prev) => (prev === syncedCountry ? prev : syncedCountry));
+      }
+      const syncedRegCountry = normalizeCountryCode(data.registeredCountryCode);
+      if (syncedRegCountry) {
+        setRegisteredCountryCode((prev) => (prev === syncedRegCountry ? prev : syncedRegCountry));
+      }
+      const syncedLoginCountry = normalizeCountryCode(data.loginCountryCode);
+      if (syncedLoginCountry) {
+        setLoginCountryCode((prev) => (prev === syncedLoginCountry ? prev : syncedLoginCountry));
+      }
+      if (typeof data.countryAuto === 'boolean') {
+        setProfileCountryAuto(data.countryAuto);
+      }
+      if (typeof data.language === 'string' && data.language.trim()) {
+        const syncedLang = normalizeLanguageCode(data.language);
+        setAppLanguage((prev) => (prev === syncedLang ? prev : syncedLang));
+      }
       const serverPhotoVersion = String(data.photoVersion || '').trim();
       const serverCoverVersion = String(data.coverVersion || '').trim();
       const serverPhotoUrl = String(data.photoURL || '').trim();
@@ -1190,20 +1510,31 @@ function App() {
         (serverPhotoVersion && serverPhotoVersion !== profilePhotoVersionRef.current) ||
         (serverCoverVersion && serverCoverVersion !== profileCoverVersionRef.current)
       ) {
-        const freshMedia = await loadProfileMediaFromFirestore(user.uid);
-        if (freshMedia.avatarDataUrl) {
-          profilePhotoVersionRef.current = freshMedia.avatarVersion || serverPhotoVersion;
-          setProfilePhoto(freshMedia.avatarDataUrl);
-        } else if (serverPhotoUrl && !isBrokenR2(serverPhotoUrl) && serverPhotoVersion && serverPhotoVersion !== profilePhotoVersionRef.current) {
+        const needsAvatarFallback =
+          Boolean(serverPhotoVersion && serverPhotoVersion !== profilePhotoVersionRef.current) &&
+          (!serverPhotoUrl || isBrokenR2(serverPhotoUrl));
+        const needsCoverFallback =
+          Boolean(serverCoverVersion && serverCoverVersion !== profileCoverVersionRef.current) &&
+          (!serverCoverUrl || isBrokenR2(serverCoverUrl));
+
+        if (!needsAvatarFallback && serverPhotoUrl && !isBrokenR2(serverPhotoUrl) && serverPhotoVersion && serverPhotoVersion !== profilePhotoVersionRef.current) {
           profilePhotoVersionRef.current = serverPhotoVersion;
           setProfilePhoto(serverPhotoUrl);
         }
-        if (freshMedia.coverDataUrl) {
-          profileCoverVersionRef.current = freshMedia.coverVersion || serverCoverVersion;
-          setProfileCover(freshMedia.coverDataUrl);
-        } else if (serverCoverUrl && !isBrokenR2(serverCoverUrl) && serverCoverVersion && serverCoverVersion !== profileCoverVersionRef.current) {
+        if (!needsCoverFallback && serverCoverUrl && !isBrokenR2(serverCoverUrl) && serverCoverVersion && serverCoverVersion !== profileCoverVersionRef.current) {
           profileCoverVersionRef.current = serverCoverVersion;
           setProfileCover(serverCoverUrl);
+        }
+        if (needsAvatarFallback || needsCoverFallback) {
+          const freshMedia = await loadProfileMediaFromFirestore(user.uid);
+          if (needsAvatarFallback && freshMedia.avatarDataUrl) {
+            profilePhotoVersionRef.current = freshMedia.avatarVersion || serverPhotoVersion;
+            setProfilePhoto(freshMedia.avatarDataUrl);
+          }
+          if (needsCoverFallback && freshMedia.coverDataUrl) {
+            profileCoverVersionRef.current = freshMedia.coverVersion || serverCoverVersion;
+            setProfileCover(freshMedia.coverDataUrl);
+          }
         }
       } else {
         if (serverPhotoUrl && !isBrokenR2(serverPhotoUrl)) {
@@ -1386,6 +1717,7 @@ function App() {
     pkBoostersOpen,
     superAdminOpen,
     settingsOpen,
+    settingsSection,
     editProfileOpen,
     showCreateParty,
     goLiveOpen,
@@ -1413,6 +1745,7 @@ function App() {
     pkBoostersOpen,
     superAdminOpen,
     settingsOpen,
+    settingsSection,
     editProfileOpen,
     showCreateParty,
     goLiveOpen,
@@ -1448,7 +1781,14 @@ function App() {
     if (s.shareEarnOpen) { setShareEarnOpen(false); return true; }
     if (s.checkinModalOpen) { setCheckinModalOpen(false); return true; }
     if (s.agenciesModalOpen) { setAgenciesModalOpen(false); return true; }
-    if (s.settingsOpen) { setSettingsOpen(false); return true; }
+    if (s.settingsOpen) {
+      if (s.settingsSection) {
+        setSettingsSection('');
+      } else {
+        setSettingsOpen(false);
+      }
+      return true;
+    }
     if (s.editProfileOpen) { setEditProfileOpen(false); return true; }
     if (s.showCreateParty) { setShowCreateParty(false); return true; }
     if (s.goLiveOpen) { setGoLiveOpen(false); return true; }
@@ -1717,6 +2057,28 @@ function App() {
         setProfileCover(String(profile.coverURL || ''));
         setProfileBio(String(profile.bio || ''));
         setProfileDob(String(profile.dateOfBirth || ''));
+        const hydratedCountry = resolveDisplayCountryCode(profile);
+        if (hydratedCountry) {
+          setProfileCountryCode(hydratedCountry);
+        }
+        const hydratedRegCountry = normalizeCountryCode(profile.registeredCountryCode || hydratedCountry);
+        if (hydratedRegCountry) {
+          setRegisteredCountryCode(hydratedRegCountry);
+        }
+        const hydratedLoginCountry = normalizeCountryCode(profile.loginCountryCode || hydratedCountry);
+        if (hydratedLoginCountry) {
+          setLoginCountryCode(hydratedLoginCountry);
+        }
+        if (typeof profile.countryAuto === 'boolean') {
+          setProfileCountryAuto(profile.countryAuto);
+        }
+        if (typeof profile.language === 'string' && profile.language.trim()) {
+          const hydratedLang = normalizeLanguageCode(profile.language);
+          setAppLanguage(hydratedLang);
+          try {
+            localStorage.setItem('pp_app_language', hydratedLang);
+          } catch {}
+        }
         if (typeof profile.publicId === 'string' && profile.publicId.trim()) {
           setMyPublicId(profile.publicId.trim());
         }
@@ -1785,6 +2147,27 @@ function App() {
       unsubscribe();
     };
   }, []);
+  const openConnectionsList = async (type: 'followers' | 'following') => {
+    if (!firebaseUser) return;
+    setConnectionsModal({ type, loading: true, items: [] });
+    try {
+      const token = await firebaseUser.getIdToken();
+      const res = await api.post('/api/people/connections', {
+        firebaseToken: token,
+        uid: firebaseUser.uid,
+        type,
+      });
+      setConnectionsModal({
+        type,
+        loading: false,
+        items: Array.isArray(res.data?.items) ? res.data.items : [],
+      });
+    } catch (e) {
+      setConnectionsModal({ type, loading: false, items: [] });
+      notify(e instanceof Error ? e.message : `Could not load ${type}.`);
+    }
+  };
+
   useEffect(() => {
     if (active !== 'Profile' || !firebaseUser) return;
     let alive = true;
@@ -1794,7 +2177,11 @@ function App() {
       try {
         const token = await firebaseUser.getIdToken();
         const response = await api.post('/api/reels/profile', { firebaseToken: token });
-        if (alive) setMyProfileReels(Array.isArray(response.data?.reels) ? response.data.reels : []);
+        if (alive) {
+          setMyProfileReels(Array.isArray(response.data?.reels) ? response.data.reels : []);
+          setMyLikedReels(Array.isArray(response.data?.likedReels) ? response.data.likedReels : []);
+          setMySavedReels(Array.isArray(response.data?.savedReels) ? response.data.savedReels : []);
+        }
       } catch (e) {
         if (alive) setProfileReelsError(e instanceof Error ? e.message : 'Could not load your videos.');
       } finally {
@@ -2845,6 +3232,80 @@ function App() {
       notify(message);
     }finally{setProfileImageBusy(false);}
   };
+  useEffect(() => {
+    try {
+      document.documentElement.lang = appLanguage;
+      localStorage.setItem('pp_app_language', appLanguage);
+    } catch {
+      // Non-fatal storage/DOM fallback
+    }
+  }, [appLanguage]);
+
+  const updateLocalePreferences = async (next: { language?: string; countryCode?: string }) => {
+    const nextLang = next.language !== undefined ? normalizeLanguageCode(next.language) : undefined;
+    if (nextLang !== undefined) {
+      setAppLanguage(nextLang);
+      try {
+        localStorage.setItem('pp_app_language', nextLang);
+      } catch {}
+    }
+    const rawCountry = next.countryCode;
+    if (rawCountry !== undefined && rawCountry !== 'AUTO') {
+      const clean = normalizeCountryCode(rawCountry);
+      if (clean) {
+        setProfileCountryCode(clean);
+        setProfileCountryAuto(false);
+      }
+    }
+    if (!firebaseUser) {
+      if (nextLang !== undefined) {
+        const langOpt = getLanguageOption(nextLang);
+        notify(`Language updated to ${langOpt.nativeName} (${langOpt.name})`);
+      }
+      return;
+    }
+    setLocaleSaveBusy(true);
+    try {
+      const updated = await updateUserProfile(firebaseUser, {
+        ...(nextLang !== undefined ? { language: nextLang } : {}),
+        ...(rawCountry !== undefined
+          ? {
+              countryCode: rawCountry === 'AUTO' ? 'AUTO' : normalizeCountryCode(rawCountry),
+              ...(rawCountry !== 'AUTO' ? { countryName: getCountryName(rawCountry) } : {}),
+            }
+          : {}),
+      });
+      if (updated) {
+        const resolvedCode = resolveDisplayCountryCode(updated);
+        if (resolvedCode) setProfileCountryCode(resolvedCode);
+        if (updated.registeredCountryCode) setRegisteredCountryCode(normalizeCountryCode(updated.registeredCountryCode));
+        if (updated.loginCountryCode) setLoginCountryCode(normalizeCountryCode(updated.loginCountryCode));
+        if (typeof updated.countryAuto === 'boolean') setProfileCountryAuto(updated.countryAuto);
+        if (updated.language) setAppLanguage(normalizeLanguageCode(updated.language));
+      }
+      if (rawCountry === 'AUTO') {
+        const autoCode = resolveDisplayCountryCode(updated) || loginCountryCode || registeredCountryCode;
+        notify(
+          autoCode
+            ? `Country synced to detected location: ${countryCodeToFlag(autoCode)} ${getCountryName(autoCode)}`
+            : 'Synced country to detected location'
+        );
+      } else if (rawCountry !== undefined) {
+        const clean = normalizeCountryCode(rawCountry);
+        if (clean) {
+          notify(`Country updated to ${countryCodeToFlag(clean)} ${getCountryName(clean)}`);
+        }
+      } else if (nextLang !== undefined) {
+        const langOpt = getLanguageOption(nextLang);
+        notify(`Language updated to ${langOpt.nativeName} (${langOpt.name})`);
+      }
+    } catch (error) {
+      notify(error instanceof Error ? error.message : 'Could not save language & country settings.');
+    } finally {
+      setLocaleSaveBusy(false);
+    }
+  };
+
   const saveProfileChanges = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const now = Date.now();
@@ -2856,12 +3317,21 @@ function App() {
     if (usernameWasChanged && usernameChangedAt && now - usernameChangedAt < 30 * 86400000) { notify('Username is locked for 30 days after its last change'); return; }
 
     try {
-      await updateUserProfile(firebaseUser, {
+      const cleanCountry = normalizeCountryCode(profileCountryCode);
+      const updated = await updateUserProfile(firebaseUser, {
         displayName: profileName.trim(),
         username: profileUsername.trim().replace(/^@+/, '').toLowerCase(),
         bio: profileBio,
         dateOfBirth: profileDob,
+        ...(cleanCountry ? { countryCode: cleanCountry, countryName: getCountryName(cleanCountry) } : {}),
+        language: normalizeLanguageCode(appLanguage),
       });
+      if (updated) {
+        const resolvedCode = resolveDisplayCountryCode(updated);
+        if (resolvedCode) setProfileCountryCode(resolvedCode);
+        if (updated.registeredCountryCode) setRegisteredCountryCode(normalizeCountryCode(updated.registeredCountryCode));
+        if (updated.loginCountryCode) setLoginCountryCode(normalizeCountryCode(updated.loginCountryCode));
+      }
       if (nameWasChanged) { setSavedProfileName(profileName.trim()); setNameChangedAt(now); }
       if (usernameWasChanged) { setSavedProfileUsername(profileUsername.trim().replace(/^@+/, '').toLowerCase()); setProfileUsername(profileUsername.trim().replace(/^@+/, '').toLowerCase()); setUsernameChangedAt(now); }
       setEditProfileOpen(false);
@@ -3549,16 +4019,38 @@ function App() {
       notify('Please sign in first to purchase Coins.');
       return;
     }
-    const pkg =
-      WALLET_COIN_PACKAGES.find((p) => `${p.coins} Coins` === selectedPackage) ||
-      WALLET_COIN_PACKAGES[1];
+
+    let payload: { firebaseToken?: string; packageId?: string; customCoins?: number } = {};
+    if (customCoinsMode) {
+      const cleaned = customCoinsInput.replace(/[^0-9]/g, '');
+      const parsed = cleaned ? Number(cleaned) : 0;
+      if (!Number.isSafeInteger(parsed) || parsed < 1000) {
+        notify('Minimum custom purchase is 1,000 Coins (Rs. 100).');
+        return;
+      }
+      if (parsed > 5_000_000) {
+        notify('Maximum custom purchase is 5,000,000 Coins (Rs. 500,000).');
+        return;
+      }
+      if (parsed % 10 !== 0) {
+        notify('Custom Coins must be a multiple of 10 (10 Coins = Rs. 1).');
+        return;
+      }
+      payload = { packageId: 'custom', customCoins: parsed };
+    } else {
+      const pkg =
+        WALLET_COIN_PACKAGES.find((p) => `${p.coins} Coins` === selectedPackage) ||
+        WALLET_COIN_PACKAGES[1];
+      payload = { packageId: pkg.id };
+    }
+
     setSafepayCheckoutBusy(true);
     setSafepayStatusBanner(null);
     try {
       const firebaseToken = await user.getIdToken();
       const res = await api.post('/api/payments/safepay/checkout', {
+        ...payload,
         firebaseToken,
-        packageId: pkg.id,
       });
       const checkoutUrl = String(res.data?.checkoutUrl || '').trim();
       let parsedUrl: URL | null = null;
@@ -3658,15 +4150,19 @@ function App() {
 
             <section className="wallet-section" id="wallet-packages">
               <div className="wallet-section-title">
-                <div><h2>Buy Coins</h2><p>Official PKR Coin packages</p></div>
-                <span>100,000 Coins = Rs. 10,000</span>
+                <div><h2>Buy Coins</h2><p>Official PKR packages or enter custom Coins</p></div>
+                <span>10 Coins = Rs. 1</span>
               </div>
               <div className="wallet-package-grid">
                 {WALLET_COIN_PACKAGES.map(p=>(
                   <button
                     key={p.coins}
-                    className={'wallet-package '+(selectedPackage===p.coins+' Coins'?'selected':'')}
-                    onClick={()=>setSelectedPackage(p.coins+' Coins')}
+                    type="button"
+                    className={'wallet-package '+(!customCoinsMode && selectedPackage===p.coins+' Coins'?'selected':'')}
+                    onClick={()=>{
+                      setCustomCoinsMode(false);
+                      setSelectedPackage(p.coins+' Coins');
+                    }}
                   >
                     <span><Coins/></span>
                     <b>{p.coins}</b>
@@ -3675,67 +4171,183 @@ function App() {
                   </button>
                 ))}
               </div>
-              <div className="wallet-payment-box">
-                <h3>Choose payment method</h3>
-                {safepayStatusBanner && (
-                  <div className={`pp-safepay-banner is-${safepayStatusBanner.tone}`}>
-                    <span>{safepayStatusBanner.text}</span>
-                    <button type="button" onClick={() => setSafepayStatusBanner(null)} aria-label="Dismiss payment status">
-                      ×
-                    </button>
-                  </div>
-                )}
-                <div className="wallet-payment-methods is-four-col">
-                  {['Card (Safepay)', 'Easypaisa', 'JazzCash', 'Bank Transfer'].map(m=>(
-                    <button key={m} type="button" className={paymentMethod===m?'selected':''} onClick={()=>setPaymentMethod(m)}>
-                      {m==='Card (Safepay)'?<CreditCard/>:m==='Bank Transfer'?<Building2/>:<Smartphone/>}{m}
-                    </button>
-                  ))}
-                </div>
-                {paymentMethod === 'Card (Safepay)' ? (
+              {(() => {
+                const cleanedCustom = customCoinsInput.replace(/[^0-9]/g, '');
+                const parsedCustomCoins = cleanedCustom ? Number(cleanedCustom) : 0;
+                const customTooLow = cleanedCustom.length > 0 && parsedCustomCoins < 1000;
+                const customTooHigh = parsedCustomCoins > 5_000_000;
+                const customBadStep = cleanedCustom.length > 0 && parsedCustomCoins >= 1000 && !customTooHigh && parsedCustomCoins % 10 !== 0;
+                const isCustomValid = Boolean(
+                  cleanedCustom.length > 0 &&
+                  Number.isSafeInteger(parsedCustomCoins) &&
+                  parsedCustomCoins >= 1000 &&
+                  parsedCustomCoins <= 5_000_000 &&
+                  parsedCustomCoins % 10 === 0
+                );
+                const customPricePkr = isCustomValid ? parsedCustomCoins / 10 : 0;
+                const activePreset =
+                  WALLET_COIN_PACKAGES.find((p) => `${p.coins} Coins` === selectedPackage) ||
+                  WALLET_COIN_PACKAGES[1];
+                const activeLabel = customCoinsMode
+                  ? isCustomValid
+                    ? `${parsedCustomCoins.toLocaleString()} Coins`
+                    : 'Custom Coins'
+                  : `${activePreset.coins} Coins`;
+                const activePriceLabel = customCoinsMode
+                  ? isCustomValid
+                    ? `Rs. ${customPricePkr.toLocaleString()}`
+                    : '—'
+                  : activePreset.price;
+                const customErrorText = !customCoinsMode
+                  ? ''
+                  : !cleanedCustom
+                    ? 'Enter any Coin amount (min 1,000 Coins = Rs. 100, multiple of 10).'
+                    : customTooLow
+                      ? 'Minimum custom purchase is 1,000 Coins (Rs. 100).'
+                      : customTooHigh
+                        ? 'Maximum custom purchase is 5,000,000 Coins (Rs. 500,000).'
+                        : customBadStep
+                          ? 'Please enter a multiple of 10 Coins (10 Coins = Rs. 1).'
+                          : '';
+                const buyDisabled = safepayCheckoutBusy || (customCoinsMode && !isCustomValid);
+
+                return (
                   <>
-                    <div className="pp-safepay-meta">
-                      <ShieldCheck />
-                      <div>
-                        <b>Safepay Pakistan · PKR Online Card Checkout</b>
-                        <small>
-                          Visa, Mastercard &amp; Pakistani Debit/Credit Cards · Instant automatic Coin credit
-                          {safepayConfig.loaded && safepayConfig.configured
-                            ? safepayConfig.environment === 'production'
-                              ? ' · Live'
-                              : ' · Sandbox Mode'
-                            : safepayConfig.loaded
-                              ? ' · Merchant API keys pending setup'
-                              : ''}
-                        </small>
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      className="wallet-primary-action"
-                      disabled={safepayCheckoutBusy}
-                      onClick={handleSafepayCardCheckout}
+                    <div
+                      className={`wallet-custom-coins-box ${customCoinsMode ? 'selected' : ''}`}
+                      onClick={() => setCustomCoinsMode(true)}
                     >
-                      <CreditCard/>{' '}
-                      {safepayCheckoutBusy
-                        ? 'Opening Safepay Checkout...'
-                        : `Pay ${(WALLET_COIN_PACKAGES.find(p => `${p.coins} Coins` === selectedPackage)?.price || 'Rs. 10,000')} via Card`}
-                    </button>
+                      <div className="wallet-custom-coins-head">
+                        <label htmlFor="pp-custom-coins-input">
+                          <Coins size={15} />
+                          <span>Custom Coins</span>
+                        </label>
+                        <strong>
+                          {customCoinsMode && isCustomValid
+                            ? `Rs. ${customPricePkr.toLocaleString()}`
+                            : '1,000 – 5,000,000 Coins'}
+                        </strong>
+                      </div>
+                      <div className="wallet-custom-coins-input-row">
+                        <input
+                          id="pp-custom-coins-input"
+                          type="text"
+                          inputMode="numeric"
+                          pattern="[0-9]*"
+                          value={customCoinsInput}
+                          onFocus={() => setCustomCoinsMode(true)}
+                          onChange={(e) => {
+                            const digitsOnly = e.target.value.replace(/[^0-9]/g, '').slice(0, 7);
+                            setCustomCoinsInput(digitsOnly);
+                            setCustomCoinsMode(true);
+                          }}
+                          placeholder="Type coins (e.g. 15000)"
+                          aria-label="Enter custom coins amount"
+                        />
+                        {customCoinsInput && (
+                          <button
+                            type="button"
+                            className="wallet-custom-coins-clear"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setCustomCoinsInput('');
+                              setCustomCoinsMode(false);
+                            }}
+                            aria-label="Clear custom coins"
+                          >
+                            ×
+                          </button>
+                        )}
+                      </div>
+                      {customCoinsMode && isCustomValid ? (
+                        <small className="wallet-custom-coins-preview">
+                          {parsedCustomCoins.toLocaleString()} Coins = <b>Rs. {customPricePkr.toLocaleString()}</b>
+                        </small>
+                      ) : customErrorText ? (
+                        <small className={`wallet-custom-coins-hint ${cleanedCustom ? 'is-error' : ''}`}>
+                          {customErrorText}
+                        </small>
+                      ) : (
+                        <small className="wallet-custom-coins-hint">
+                          Tap here to type any custom Coin amount (min 1,000 Coins = Rs. 100)
+                        </small>
+                      )}
+                    </div>
+
+                    <div className="wallet-payment-box">
+                      <h3>Choose payment method</h3>
+                      {safepayStatusBanner && (
+                        <div className={`pp-safepay-banner is-${safepayStatusBanner.tone}`}>
+                          <span>{safepayStatusBanner.text}</span>
+                          <button type="button" onClick={() => setSafepayStatusBanner(null)} aria-label="Dismiss payment status">
+                            ×
+                          </button>
+                        </div>
+                      )}
+                      <div className="wallet-payment-methods is-four-col">
+                        {['Card (Safepay)', 'Easypaisa', 'JazzCash', 'Bank Transfer'].map(m=>(
+                          <button key={m} type="button" className={paymentMethod===m?'selected':''} onClick={()=>setPaymentMethod(m)}>
+                            {m==='Card (Safepay)'?<CreditCard/>:m==='Bank Transfer'?<Building2/>:<Smartphone/>}{m}
+                          </button>
+                        ))}
+                      </div>
+                      {paymentMethod === 'Card (Safepay)' ? (
+                        <>
+                          <div className="pp-safepay-meta">
+                            <ShieldCheck />
+                            <div>
+                              <b>Safepay Pakistan · PKR Online Card Checkout</b>
+                              <small>
+                                Visa, Mastercard &amp; Pakistani Debit/Credit Cards · Instant automatic Coin credit
+                                {safepayConfig.loaded && safepayConfig.configured
+                                  ? safepayConfig.environment === 'production'
+                                    ? ' · Live'
+                                    : ' · Sandbox Mode'
+                                  : safepayConfig.loaded
+                                    ? ' · Merchant API keys pending setup'
+                                    : ''}
+                              </small>
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            className="wallet-primary-action"
+                            disabled={buyDisabled}
+                            onClick={handleSafepayCardCheckout}
+                          >
+                            <CreditCard/>{' '}
+                            {safepayCheckoutBusy
+                              ? 'Opening Safepay Checkout...'
+                              : customCoinsMode && !isCustomValid
+                                ? 'Enter Custom Coins to Buy'
+                                : `Pay ${activePriceLabel} (${activeLabel}) via Card`}
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          className="wallet-primary-action"
+                          disabled={customCoinsMode && !isCustomValid}
+                          onClick={()=>{
+                            if (customCoinsMode && !isCustomValid) {
+                              notify(customErrorText || 'Please enter a valid custom Coin amount.');
+                              return;
+                            }
+                            setActive('Chat');
+                            notify(`Selected ${activeLabel} (${activePriceLabel}) via ${paymentMethod}. Message an Official Coin Agency in Chat to complete recharge.`);
+                          }}
+                        >
+                          <CreditCard/>{' '}
+                          {customCoinsMode && !isCustomValid
+                            ? 'Enter Custom Coins to Order'
+                            : `Order ${activeLabel} (${activePriceLabel}) via ${paymentMethod}`}
+                        </button>
+                      )}
+                      <small>Official rate: Rs. 1 = 10 Coins · Rs. 1,000 = 10,000 Coins · Rs. 10,000 = 100,000 Coins.</small>
+                    </div>
                   </>
-                ) : (
-                  <button
-                    type="button"
-                    className="wallet-primary-action"
-                    onClick={()=>{
-                      setActive('Chat');
-                      notify(`Selected ${selectedPackage} via ${paymentMethod}. Message an Official Coin Agency in Chat to complete recharge.`);
-                    }}
-                  >
-                    <CreditCard/> Order {selectedPackage} via {paymentMethod}
-                  </button>
-                )}
-                <small>Official rate: Rs. 1,000 = 10,000 Coins · Rs. 10,000 = 100,000 Coins.</small>
-              </div>
+                );
+              })()}
             </section>
 
             <section className="wallet-section">
@@ -4096,7 +4708,7 @@ function App() {
   };
 
   const renderProfileScreen = () => (
-    <div className="profile-page">
+    <div className="profile-page profile-page--flat">
       <section className="profile-hero">
         <div className={'profile-cover '+(profileCover?'has-cover-photo':'')}>
           {profileCover ? (
@@ -4113,7 +4725,7 @@ function App() {
         </div>
         <div className="profile-top-actions">
           <button className="profile-round-action pp-bell-rel" onClick={() => { setNotificationTab('Activity'); setNotificationOpen(true); }} aria-label="Notifications"><Bell />{notifications.some(n=>!n.read)&&<i className="pp-bell-dot" />}</button>
-          <button className="profile-round-action" onClick={() => {setSettingsSection('About App');setSettingsOpen(true);}} aria-label="Settings"><Settings /></button>
+          <button className="profile-round-action" onClick={() => {setSettingsSection('');setSettingsOpen(true);}} aria-label="Settings"><Settings /></button>
         </div>
         <div className="profile-identity">
           <div className="profile-avatar-wrap">
@@ -4123,21 +4735,78 @@ function App() {
             <span className="avatar-vip-tag">{myVipLabel}</span>
           </div>
           <div className="profile-main-actions">
-            <button className="profile-edit-btn" onClick={() => setEditProfileOpen(true)}><Pencil /> Edit Profile</button>
-            <button className="profile-share-btn" onClick={() => setShareProfileOpen(true)}><Share2 /> Share</button>
+            <button className="profile-edit-btn" onClick={() => setEditProfileOpen(true)}><Pencil /> {ui.editProfile}</button>
+            <button className="profile-share-btn" onClick={() => setShareProfileOpen(true)}><Share2 /> {ui.share}</button>
           </div>
         </div>
         <div className="profile-name-block">
           <div className="profile-name-line"><h1>{profileName}</h1>{isVerifiedTag ? <VerifiedBadge verified size="md" showLabel/> : <button type="button" className="pp-verify-now-chip" onClick={()=>{setSettingsSection('KYC Verification');setSettingsOpen(true);}}><ShieldCheck size={12}/> {kycStatus==='pending'?'KYC Pending':'Verify KYC'}</button>}<button className="profile-featured-level" onClick={()=>{setSelectedLevel(myLevel);setLevelBadgesOpen(true);}} aria-label={`Open Level ${myLevel} badge and coin chart`}><LevelBadge level={myLevel}/><span><b>Level {myLevel}</b><small>{getLevelTier(myLevel).tier} Badge</small></span></button></div>
-          <div className="profile-id-line">Permanent ID: {myPublicId || (firebaseUser?.uid ? `PP${firebaseUser.uid.slice(0, 8).toUpperCase()}` : '—')} <button onClick={() => {const idVal = myPublicId || (firebaseUser?.uid ? `PP${firebaseUser.uid.slice(0, 8).toUpperCase()}` : ''); if (!idVal) return; navigator.clipboard?.writeText(idVal).then(()=>notify('Permanent ID copied: '+idVal)).catch(()=>notify('ID: '+idVal));}}><Copy /></button></div>
+          {(() => {
+            const effectiveCountryCode = resolveDisplayCountryCode({
+              countryCode: profileCountryCode,
+              loginCountryCode,
+              registeredCountryCode,
+            });
+            const effectiveFlag = countryCodeToFlag(effectiveCountryCode);
+            const effectiveCountryName = getCountryName(effectiveCountryCode);
+            const loginDiffersFromReg =
+              Boolean(registeredCountryCode && loginCountryCode && registeredCountryCode !== loginCountryCode);
+            const flagTooltip = [
+              effectiveCountryName,
+              registeredCountryCode
+                ? `${ui.registeredLocation}: ${countryCodeToFlag(registeredCountryCode)} ${getCountryName(registeredCountryCode)}`
+                : '',
+              loginCountryCode
+                ? `${ui.currentLoginLocation}: ${countryCodeToFlag(loginCountryCode)} ${getCountryName(loginCountryCode)}`
+                : '',
+            ]
+              .filter(Boolean)
+              .join(' · ');
+            return (
+              <div className="profile-id-line">
+                <span>Permanent ID: {myPublicId || (firebaseUser?.uid ? `PP${firebaseUser.uid.slice(0, 8).toUpperCase()}` : '—')}</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const idVal = myPublicId || (firebaseUser?.uid ? `PP${firebaseUser.uid.slice(0, 8).toUpperCase()}` : '');
+                    if (!idVal) return;
+                    navigator.clipboard?.writeText(idVal).then(() => notify('Permanent ID copied: ' + idVal)).catch(() => notify('ID: ' + idVal));
+                  }}
+                  aria-label="Copy Permanent ID"
+                >
+                  <Copy />
+                </button>
+                {effectiveFlag && (
+                  <button
+                    type="button"
+                    className="profile-id-flag"
+                    title={flagTooltip || effectiveCountryName}
+                    aria-label={`${effectiveCountryName} — change country or language`}
+                    onClick={() => {
+                      setSettingsSection('Language & Country');
+                      setSettingsOpen(true);
+                    }}
+                  >
+                    <span className="pp-flag-emoji" aria-hidden="true">{effectiveFlag}</span>
+                    <span>{effectiveCountryCode}</span>
+                    {loginDiffersFromReg && (
+                      <span className="profile-id-flag-sub" aria-hidden="true">
+                        · {countryCodeToFlag(loginCountryCode)}
+                      </span>
+                    )}
+                  </button>
+                )}
+              </div>
+            );
+          })()}
           {profileBio && <p className="profile-bio">{profileBio}</p>}
           <div className="profile-details-line"><span className="vip-chip"><Crown /> {myVipLabel}</span><span className="member-chip">Level {myLevel}</span></div>
-          <button className="couple-link-card" onClick={() => setCoupleOpen(true)}><span className="couple-hearts"><Heart /><Heart /></span><span><b>Couple space</b><small>{couplePartner ? `Coupled with ${couplePartner.displayName}` : 'Connect with a mutual friend'}</small></span><ChevronRight /></button>
         </div>
+        <button type="button" className="couple-link-card" onClick={() => setCoupleOpen(true)}><span className="couple-hearts"><Heart /><Heart /></span><span><b>Couple space</b><small>{couplePartner ? `Coupled with ${couplePartner.displayName}` : 'Connect with a mutual friend'}</small></span><ChevronRight /></button>
         <div className="profile-stats">
-          <div><b>{profileStats.followingCount.toLocaleString()}</b><span>Following</span></div>
-          <div><b>{profileStats.followersCount.toLocaleString()}</b><span>Followers</span></div>
-          <div><b>{profileStats.likesCount.toLocaleString()}</b><span>Likes</span></div>
+          <div role="button" tabIndex={0} style={{ cursor: 'pointer' }} onClick={() => void openConnectionsList('following')} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') void openConnectionsList('following'); }}><b>{profileStats.followingCount.toLocaleString()}</b><span>{ui.following}</span></div>
+          <div role="button" tabIndex={0} style={{ cursor: 'pointer' }} onClick={() => void openConnectionsList('followers')} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') void openConnectionsList('followers'); }}><b>{profileStats.followersCount.toLocaleString()}</b><span>{ui.followers}</span></div>
+          <div role="button" tabIndex={0} style={{ cursor: 'pointer' }} onClick={() => setProfileVideoTab('Liked')} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') setProfileVideoTab('Liked'); }}><b>{profileStats.likesCount.toLocaleString()}</b><span>{ui.likes}</span></div>
         </div>
       </section>
 
@@ -4205,16 +4874,16 @@ function App() {
       </section>
 
       <section className="profile-quick-grid">
-        <button onClick={() => setAchievementVaultOpen(true)}><span className="quick-icon achievement"><Trophy /></span><b>Top Achievements</b><small>Badges, frames & entries</small></button>
-        <button onClick={() => setActive('Wallet')}><span className="quick-icon wallet"><Wallet /></span><b>My Wallet</b><small>Coins & diamonds</small></button>
-        <button onClick={() => setAgencyCenterOpen(true)}><span className="quick-icon agency"><Building2 /></span><b>Agency Center</b><small>Coin seller & host agency</small></button>
-        <button onClick={() => {setGlobalRankType('Top Gifters');setGlobalRankingOpen(true);}}><span className="quick-icon ranking"><Medal /></span><b>Ranking</b><small>Global Top 100</small></button>
+        <button type="button" onClick={() => setAchievementVaultOpen(true)}><span className="quick-icon achievement"><Trophy /></span><b>Top Achievements</b><small>Badges, frames &amp; entries</small></button>
+        <button type="button" onClick={() => setActive('Wallet')}><span className="quick-icon wallet"><Wallet /></span><b>My Wallet</b><small>Coins &amp; diamonds</small></button>
+        <button type="button" onClick={() => setAgencyCenterOpen(true)}><span className="quick-icon agency"><Building2 /></span><b>Agency Center</b><small>Coin seller &amp; host agency</small></button>
+        <button type="button" onClick={() => {setGlobalRankType('Top Gifters');setGlobalRankingOpen(true);}}><span className="quick-icon ranking"><Medal /></span><b>Ranking</b><small>Global Top 100</small></button>
       </section>
 
       <section className="profile-progress-panel">
-        <div className="profile-section-heading"><div><span className="eyebrow">YOUR JOURNEY</span><h2>Levels & VIP</h2></div><button onClick={() => setLevelBadgesOpen(true)}>View all <ChevronRight /></button></div>
+        <div className="profile-section-heading"><div><span className="eyebrow">YOUR JOURNEY</span><h2>Levels &amp; VIP</h2></div><button type="button" onClick={() => setLevelBadgesOpen(true)}>View all <ChevronRight /></button></div>
         <div className="level-vip-row">
-          <button className="level-profile-preview" onClick={()=>{setSelectedLevel(myLevel);setLevelBadgesOpen(true);}}>
+          <button type="button" className="level-profile-preview" onClick={()=>{setSelectedLevel(myLevel);setLevelBadgesOpen(true);}}>
             <LevelBadge level={myLevel}/>
             <span>
               <b>Level {myLevel} · {getLevelTier(myLevel).tier} tier</b>
@@ -4234,18 +4903,20 @@ function App() {
           <div className="level-copy"><b>{myVipLabel}</b><small>{myLevel >= 6 ? 'VIP frames unlocked · Tap Explore Frames' : 'Reach Level 6 to unlock your first VIP frame'}</small></div>
           <span className="vip-current">{myLevel >= 6 ? 'UNLOCKED' : 'LV.0–5'}</span>
         </div>
-        <div className="badge-collection">
-          <span className="mini-badge bronze"><Medal /></span><span className="mini-badge silver"><ShieldCheck /></span><span className="mini-badge gold"><Crown /></span><span className="mini-badge ruby"><Flame /></span><span className="mini-badge more-badges">0–100</span>
+        <div className="profile-badges-row">
+          <div className="badge-collection">
+            <span className="mini-badge bronze"><Medal /></span><span className="mini-badge silver"><ShieldCheck /></span><span className="mini-badge gold"><Crown /></span><span className="mini-badge ruby"><Flame /></span><span className="mini-badge more-badges">0–100</span>
+          </div>
+          <button type="button" className="badge-list-link" onClick={() => setLevelBadgesOpen(true)}>Explore level badge collection <ChevronRight /></button>
         </div>
-        <button className="badge-list-link" onClick={() => setLevelBadgesOpen(true)}>Explore level badge collection <ChevronRight /></button>
-        <div className="vip-collection-entry"><div><span className="eyebrow">PROFILE FRAME COLLECTION</span><b>VIP & Super VIP Frames</b><small>16 VIP frames · 8 extraordinary Super VIP frames</small></div><button onClick={()=>setVipGalleryOpen(true)}>Explore Frames <ChevronRight/></button></div>
+        <div className="vip-collection-entry"><div><span className="eyebrow">PROFILE FRAME COLLECTION</span><b>VIP &amp; Super VIP Frames</b><small>16 VIP frames · 8 extraordinary Super VIP frames</small></div><button type="button" onClick={()=>setVipGalleryOpen(true)}>Explore Frames <ChevronRight/></button></div>
       </section>
 
       <section className="profile-videos-section">
-        <div className="profile-section-heading"><div><span className="eyebrow">YOUR CONTENT</span><h2>Videos</h2></div><button onClick={() => setActive('Reels')}>Video feed <ChevronRight /></button></div>
+        <div className="profile-section-heading"><div><span className="eyebrow">YOUR CONTENT</span><h2>Videos</h2></div><button type="button" onClick={() => setActive('Reels')}>Video feed <ChevronRight /></button></div>
         <div className="profile-video-tabs">
           {(['Public','Private','Liked','Saved'] as const).map((tab) => (
-            <button key={tab} className={profileVideoTab === tab ? 'video-tab active' : 'video-tab'} onClick={() => setProfileVideoTab(tab)}>
+            <button key={tab} type="button" className={profileVideoTab === tab ? 'video-tab active' : 'video-tab'} onClick={() => setProfileVideoTab(tab)}>
               {tab === 'Public' ? <Globe /> : tab === 'Liked' ? <Heart /> : tab === 'Saved' ? <Bookmark /> : <Lock />}
               {tab}
             </button>
@@ -4258,18 +4929,42 @@ function App() {
               myProfileReels.filter(reel => (reel.privacy === 'Private') === (profileVideoTab === 'Private')).length ? (
                 <div className="profile-reel-grid">
                   {myProfileReels.filter(reel => (reel.privacy === 'Private') === (profileVideoTab === 'Private')).map(reel => (
-                    <button type="button" className="profile-reel-tile" key={reel.id} onClick={() => setActive('Reels')}>
+                    <button type="button" className="profile-reel-tile" key={reel.id} onClick={() => { setDeepLinkReelId(reel.id); setActive('Reels'); }}>
                       <video src={reel.videoUrl} muted playsInline preload="metadata"/>
                       <span className="profile-reel-tile-play"><PlaySquare/></span>
                       <small>{reel.caption || 'Pardais Party Reel'}</small>
                     </button>
                   ))}
                 </div>
-              ) : <div className="video-empty-card"><Video/><b>{profileVideoTab === 'Public' ? 'No public videos uploaded' : 'No private videos yet'}</b><small>{profileVideoTab === 'Public' ? 'Your published public Reels will appear here' : 'Only you can see videos in this section'}</small><button onClick={() => setActive('Reels')}><Plus/> Upload video</button></div>
+              ) : <div className="video-empty-card"><Video/><b>{profileVideoTab === 'Public' ? 'No public videos uploaded' : 'No private videos yet'}</b><small>{profileVideoTab === 'Public' ? 'Your published public Reels will appear here' : 'Only you can see videos in this section'}</small><button type="button" onClick={() => setActive('Reels')}><Plus/> Upload video</button></div>
             ) : profileVideoTab === 'Liked' ? (
-              <div className="video-empty-card"><Heart /><b>No liked videos yet</b><small>Videos you like will be collected here</small></div>
+              myLikedReels.length ? (
+                <div className="profile-reel-grid">
+                  {myLikedReels.map(reel => (
+                    <button type="button" className="profile-reel-tile" key={`liked-${reel.id}`} onClick={() => { setDeepLinkReelId(reel.id); setActive('Reels'); }}>
+                      <video src={reel.videoUrl} muted playsInline preload="metadata"/>
+                      <span className="profile-reel-tile-play"><Heart/></span>
+                      <small>{reel.caption || 'Liked Reel'}</small>
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <div className="video-empty-card"><Heart /><b>No liked videos yet</b><small>Videos you like will be collected here</small></div>
+              )
             ) : (
-              <div className="video-empty-card"><Bookmark /><b>No saved videos</b><small>Keep your favorite videos close</small></div>
+              mySavedReels.length ? (
+                <div className="profile-reel-grid">
+                  {mySavedReels.map(reel => (
+                    <button type="button" className="profile-reel-tile" key={`saved-${reel.id}`} onClick={() => { setDeepLinkReelId(reel.id); setActive('Reels'); }}>
+                      <video src={reel.videoUrl} muted playsInline preload="metadata"/>
+                      <span className="profile-reel-tile-play"><Bookmark/></span>
+                      <small>{reel.caption || 'Saved Reel'}</small>
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <div className="video-empty-card"><Bookmark /><b>No saved videos</b><small>Keep your favorite videos close</small></div>
+              )
             )}
         </div>
       </section>
@@ -4283,7 +4978,7 @@ function App() {
       case 'Rooms': return renderRoomsScreen();
       case 'Store': return renderStoreScreen();
       case 'Wallet': return renderWalletScreen();
-      case 'Reels': return <ReelsScreen notify={notify} onBack={() => selectAppTab('Home')} onOpenGlobalSearch={() => setSearchOpen(true)} onVisitProfile={(p:any)=>{setSelectedPublicUser({id:p.id||p.uid,uid:p.uid||p.id,username:p.username||'',name:p.name||'Pardais Member',dp:p.dp||'P',level:Number(p.level??0),vip:p.vipLabel||''});}} />;
+      case 'Reels': return <ReelsScreen notify={notify} onBack={() => selectAppTab('Home')} onOpenGlobalSearch={() => setSearchOpen(true)} initialReelId={deepLinkReelId} onConsumedInitialReel={() => setDeepLinkReelId(null)} onVisitProfile={(p:any)=>{setSelectedPublicUser({id:p.id||p.uid,uid:p.uid||p.id,username:p.username||'',name:p.name||'Pardais Member',dp:p.dp||'P',level:Number(p.level??0),vip:p.vipLabel||''});}} />;
       case 'Chat': return <ChatScreenComponent notify={notify} onVisitProfile={(u)=>setSelectedPublicUser(u)} initialTarget={chatInitialTarget} onClearInitialTarget={()=>setChatInitialTarget(null)} onUnreadCountChange={setChatUnreadCount} onActiveThreadChange={setChatThreadOpen} onRegisterBackHandler={(fn)=>{ chatBackHandlerRef.current = fn; }} onStartVoiceCall={handleStartVoiceCall} activeCallPeerUid={activeVoiceCall?.peer.uid} />;
       case 'Profile': return renderProfileScreen();
       default: return renderHomeScreen();
@@ -4311,7 +5006,7 @@ function App() {
       <div className="ambient ambient-one" />
       <div className="ambient ambient-two" />
       {shareProfileOpen && <div className="profile-modal-backdrop" onClick={()=>setShareProfileOpen(false)}><section className="profile-editor-modal profile-share-modal" onClick={e=>e.stopPropagation()}><header><div><span className="eyebrow">PARDAIS PARTY</span><h2><Share2/> Share Profile</h2></div><button onClick={()=>setShareProfileOpen(false)}><X/></button></header><div className="share-profile-preview"><span>{profilePhoto?<img src={resolveMediaUrl(profilePhoto)} alt="Profile"/>:(profileName||'P').slice(0,1).toUpperCase()}</span><div><b>{profileName}</b><small>@{profileUsername} · Pardais Party</small></div></div><div className="share-link-copy"><span>{profileShareUrl}</span><button onClick={()=>{navigator.clipboard?.writeText(profileShareUrl).then(()=>notify('Profile link copied')).catch(()=>notify('Copy not available in this browser'));}}><Copy/></button></div><button className="share-external-action" onClick={async()=>{const data={title:profileName+' on Pardais Party',text:'Connect with '+profileName+' on Pardais Party',url:profileShareUrl};try{if(navigator.share)await navigator.share(data);else{await navigator.clipboard.writeText(profileShareUrl);notify('Profile link copied — paste it into WhatsApp or any app');}}catch(e){if((e as Error).name!=='AbortError')notify('Sharing is not supported here. Copy the profile link instead.');}}}><Share2/> Share to WhatsApp, Email or any app</button><h3>Send inside Pardais Inbox</h3><div className="share-inbox-list">{coupleMutualFriends.length > 0 ? coupleMutualFriends.map((friend:any)=><article key={friend.uid}><span>{friend.photoURL?<img src={resolveMediaUrl(friend.photoURL)} alt={friend.displayName} style={{width:'100%',height:'100%',objectFit:'cover',borderRadius:'50%'}}/>:(friend.displayName||'P').slice(0,2).toUpperCase()}</span><b>{friend.displayName}</b><button onClick={async()=>{try{const firebaseToken=await auth.currentUser?.getIdToken();if(!firebaseToken)return;await api.post('/api/chat/request',{firebaseToken,targetUid:friend.uid,text:`Check out my Pardais Party profile: ${profileShareUrl}`});notify('Profile link sent to '+friend.displayName);setShareProfileOpen(false);}catch(err){notify(err instanceof Error?err.message:'Could not send profile link.');}}}><Send/> Send</button></article>) : <p className="couple-preview-note">No mutual friends yet — follow members and follow back to share directly inside Pardais Inbox.</p>}</div></section></div>}
-      {globalRankingOpen && <div className="profile-modal-backdrop" onClick={()=>setGlobalRankingOpen(false)}><section className="profile-editor-modal global-ranking-modal" onClick={e=>e.stopPropagation()}><header><div><span className="eyebrow">PARDAIS PARTY · WORLDWIDE</span><h2><Trophy/> Global Ranking</h2></div><button onClick={()=>setGlobalRankingOpen(false)}><X/></button></header><div className="global-ranking-brand"><span className="rank-brand-mark"><PardaisPMark/></span><span>THE PARDAIS PARTY LEADERBOARD</span></div><div className="global-rank-type-tabs">{['Top Gifters','Top Hosts'].map(t=><button key={t} className={globalRankType===t?'active':''} onClick={()=>setGlobalRankType(t)}>{t==='Top Gifters'?<Gift/>:<Crown/>}{t}</button>)}</div><div className="global-rank-period-tabs">{['Daily','Weekly','Monthly','All-time'].map(p=><button key={p} className={globalRankPeriod===p?'active':''} onClick={()=>setGlobalRankPeriod(p)}>{p}</button>)}</div><p className="global-ranking-caption">{globalRankType==='Top Gifters'?'Ranked by total Coins spent on gifts':'Ranked by total Diamonds earned from gifts'} · {globalRankPeriod}</p>{globalLeadersLoading ? <div className="rm-empty-box"><b>Loading global leaderboard…</b></div> : globalLeaders.length > 0 ? (<><div className="rm-podium">{[globalLeaders[1], globalLeaders[0], globalLeaders[2]].filter(Boolean).map((u:any)=>{const slotClass = u.rank === 1 ? 'slot-1' : u.rank === 2 ? 'slot-2' : 'slot-3'; const medal = u.rank === 1 ? '👑 #1' : u.rank === 2 ? '🥈 #2' : '🥉 #3'; return <button type="button" key={u.uid} className={`rm-podium-slot ${slotClass}`} onClick={()=>{setGlobalRankingOpen(false); if(u.liveRoom){setActivePartyId(u.liveRoom.roomId);setActivePartyTitle(u.liveRoom.title);setActivePartyLayout(u.liveRoom.seats||8);setActivePartyIsHost(Boolean(auth.currentUser?.uid && u.uid === auth.currentUser.uid));setActivePartyCover('');setActivePartyHost({uid:u.uid,name:u.name,photoURL:u.photoURL||'',level:Number(u.level??0),vipLabel:u.vipLabel||''});setLiveExperience('party');}else{setSelectedPublicUser({id:u.id,uid:u.uid,username:u.username,name:u.name,dp:u.photoURL||u.avatar,level:Number(u.level??0),vip:u.vipLabel});}}}><span className="rm-podium-crown">{medal}</span><div className="rm-podium-dp"><span>{u.photoURL ? <img src={u.photoURL} alt={u.name} referrerPolicy="no-referrer"/> : u.avatar}</span></div><strong>{u.name}</strong><small>{Number(u.score||0).toLocaleString()} {u.unit}</small></button>;})}</div><div className="rm-leader-rows">{globalLeaders.slice(3).map((u:any)=><button type="button" className="rm-leader-row" key={u.uid} onClick={()=>{setGlobalRankingOpen(false); if(u.liveRoom){setActivePartyId(u.liveRoom.roomId);setActivePartyTitle(u.liveRoom.title);setActivePartyLayout(u.liveRoom.seats||8);setActivePartyIsHost(Boolean(auth.currentUser?.uid && u.uid === auth.currentUser.uid));setActivePartyCover('');setActivePartyHost({uid:u.uid,name:u.name,photoURL:u.photoURL||'',level:Number(u.level??0),vipLabel:u.vipLabel||''});setLiveExperience('party');}else{setSelectedPublicUser({id:u.id,uid:u.uid,username:u.username,name:u.name,dp:u.photoURL||u.avatar,level:Number(u.level??0),vip:u.vipLabel});}}}><b className="rm-leader-num">#{u.rank}</b><span className="rm-leader-dp">{u.photoURL ? <img src={u.photoURL} alt={u.name} referrerPolicy="no-referrer"/> : u.avatar}</span><span className="rm-leader-meta"><b>{u.name}{u.liveRoom && <em className="rm-live-mini-pill">LIVE</em>}</b><small>Lv.{Number(u.level??0)} · {u.vipLabel} · ID {u.id}</small></span><strong className="rm-leader-score">🎁 {Number(u.score||0).toLocaleString()}</strong></button>)}</div></>) : <div className="rm-empty-box"><b>No rankings yet</b><small>Gift activity in live rooms updates this leaderboard automatically.</small></div>}</section></div>}
+      {globalRankingOpen && <div className="profile-modal-backdrop" onClick={()=>setGlobalRankingOpen(false)}><section className="profile-editor-modal global-ranking-modal" onClick={e=>e.stopPropagation()}><header><div><span className="eyebrow">PARDAIS PARTY · WORLDWIDE</span><h2><Trophy/> Global Ranking</h2></div><button type="button" onClick={()=>setGlobalRankingOpen(false)}><X/></button></header><div className="global-ranking-brand"><span className="rank-brand-mark"><PardaisPMark/></span><span>THE PARDAIS PARTY LEADERBOARD</span></div><div className="global-rank-type-tabs">{['Top Gifters','Top Hosts','PK Rankings','Top Agencies'].map(t=><button type="button" key={t} className={globalRankType===t?'active':''} onClick={()=>setGlobalRankType(t)}>{t==='Top Gifters'?<Gift/>:t==='PK Rankings'?<Flame/>:t==='Top Agencies'?<Building2/>:<Crown/>}{t}</button>)}</div><div className="global-rank-period-tabs">{['Daily','Weekly','Monthly','All-time'].map(p=><button type="button" key={p} className={globalRankPeriod===p?'active':''} onClick={()=>setGlobalRankPeriod(p)}>{p}</button>)}</div><p className="global-ranking-caption">{globalRankType==='Top Gifters'?'Ranked by total Coins spent on gifts':globalRankType==='PK Rankings'?'Ranked by completed 1v1 PK wins':globalRankType==='Top Agencies'?'Ranked by official agency performance':'Ranked by total Diamonds earned from gifts'} · {globalRankPeriod}</p>{globalLeadersLoading ? <div className="rm-empty-box"><b>Loading global leaderboard…</b></div> : globalLeaders.length > 0 ? (<><div className="rm-podium">{[globalLeaders[1], globalLeaders[0], globalLeaders[2]].filter(Boolean).map((u:any)=>{const slotClass = u.rank === 1 ? 'slot-1' : u.rank === 2 ? 'slot-2' : 'slot-3'; const medal = u.rank === 1 ? '👑 #1' : u.rank === 2 ? '🥈 #2' : '🥉 #3'; return <button type="button" key={u.uid} className={`rm-podium-slot ${slotClass}`} onClick={()=>{if(globalRankType==='Top Agencies')return; setGlobalRankingOpen(false); if(u.liveRoom){setActivePartyId(u.liveRoom.roomId);setActivePartyTitle(u.liveRoom.title);setActivePartyLayout(u.liveRoom.seats||8);setActivePartyIsHost(Boolean(auth.currentUser?.uid && u.uid === auth.currentUser.uid));setActivePartyCover('');setActivePartyHost({uid:u.uid,name:u.name,photoURL:u.photoURL||'',level:Number(u.level??0),vipLabel:u.vipLabel||''});setLiveExperience('party');}else{setSelectedPublicUser({id:u.id,uid:u.uid,username:u.username,name:u.name,dp:u.photoURL||u.avatar,level:Number(u.level??0),vip:u.vipLabel});}}}><span className="rm-podium-crown">{medal}</span><div className="rm-podium-dp"><span>{u.photoURL ? <img src={u.photoURL} alt={u.name} referrerPolicy="no-referrer"/> : u.avatar}</span></div><strong>{u.name}</strong><small>{Number(u.score||0).toLocaleString()} {u.unit}</small></button>;})}</div><div className="rm-leader-rows">{globalLeaders.slice(3).map((u:any)=><button type="button" className="rm-leader-row" key={u.uid} onClick={()=>{if(globalRankType==='Top Agencies')return; setGlobalRankingOpen(false); if(u.liveRoom){setActivePartyId(u.liveRoom.roomId);setActivePartyTitle(u.liveRoom.title);setActivePartyLayout(u.liveRoom.seats||8);setActivePartyIsHost(Boolean(auth.currentUser?.uid && u.uid === auth.currentUser.uid));setActivePartyCover('');setActivePartyHost({uid:u.uid,name:u.name,photoURL:u.photoURL||'',level:Number(u.level??0),vipLabel:u.vipLabel||''});setLiveExperience('party');}else{setSelectedPublicUser({id:u.id,uid:u.uid,username:u.username,name:u.name,dp:u.photoURL||u.avatar,level:Number(u.level??0),vip:u.vipLabel});}}}><b className="rm-leader-num">#{u.rank}</b><span className="rm-leader-dp">{u.photoURL ? <img src={u.photoURL} alt={u.name} referrerPolicy="no-referrer"/> : u.avatar}</span><span className="rm-leader-meta"><b>{u.name}{u.liveRoom && <em className="rm-live-mini-pill">LIVE</em>}</b><small>Lv.{Number(u.level??0)} · {u.vipLabel} · ID {u.id}</small></span><strong className="rm-leader-score">🎁 {Number(u.score||0).toLocaleString()}</strong></button>)}</div></>) : <div className="rm-empty-box"><b>No rankings yet for {globalRankPeriod}</b><small>Live room gifts, PK victories, and agency activity update this leaderboard automatically.</small></div>}</section></div>}
       <GlobalSearchModal
         open={searchOpen}
         onClose={() => setSearchOpen(false)}
@@ -4524,10 +5219,758 @@ function App() {
           </section>
         </div>
       )}
-      {settingsOpen && <div className="profile-modal-backdrop" onClick={()=>setSettingsOpen(false)}><section className="profile-editor-modal settings-center-modal" onClick={e=>e.stopPropagation()}><header><div><span className="eyebrow">PARDAIS PARTY</span><h2><Settings/> Settings & Support</h2></div><button onClick={()=>setSettingsOpen(false)}><X/></button></header><div className="settings-layout"><div className="settings-brand-header"><PardaisPMark/><div><b>Pardais Party</b><small>{publicAboutApp?.tagline || 'LIVE · CONNECT · CELEBRATE'}</small></div></div>{isSuperAdmin && <button type="button" className="pp-settings-sa-btn" onClick={()=>{setSettingsOpen(false);setSuperAdminOpen(true);}}><Crown size={15}/> Open Super Admin Console <ChevronRight size={15}/></button>}{publicAppSettings?.whatsappChannelEnabled && typeof publicAppSettings?.whatsappChannelUrl === 'string' && /^https:\/\//i.test(publicAppSettings.whatsappChannelUrl) && <a href={publicAppSettings.whatsappChannelUrl} target="_blank" rel="noopener noreferrer" className="pp-whatsapp-channel-btn"><MessageCircle size={16}/><span><b>Official WhatsApp Channel</b><small>Join official announcements &amp; updates</small></span><ExternalLink size={15}/></a>}<nav>{['About App','Notifications','Official WhatsApp Channel','KYC Verification','Account Information','Moderator Management','Blocked Users','Multiple Accounts','Wallet','Appearance','Support','Legal & Safety','Log out','Delete Account'].map(s=><button key={s} className={settingsSection===s?'active':''} onClick={()=>setSettingsSection(s)}>{s}</button>)}</nav><div className="settings-content">{settingsSection==='About App'&&<div className="settings-about-copy"><p>{publicAboutApp?.description || 'Welcome to Pardais Party — connect with friends, enjoy live voice party rooms, share reels, send animated gifts, and celebrate together.'}</p>{publicAboutApp?.supportEmail && <small style={{display:'block',opacity:0.75,marginBottom:8}}>Support: {publicAboutApp.supportEmail}{publicAboutApp.supportWhatsapp ? ` · WhatsApp: ${publicAboutApp.supportWhatsapp}` : ''}</small>}<PWAInstallButton onInstalledNotice={notify}/></div>}{settingsSection==='Notifications'&&<NotificationPreferencesPanel preferences={notificationPrefs} onPreferencesChange={setNotificationPrefs} notify={notify}/>}{settingsSection==='Official WhatsApp Channel'&&<div className="settings-support-list"><p>Join the official Pardais Party WhatsApp Channel for live events, giveaway alerts, coin offers, and community updates.</p>{publicAppSettings?.whatsappChannelEnabled && typeof publicAppSettings?.whatsappChannelUrl === 'string' && /^https:\/\//i.test(publicAppSettings.whatsappChannelUrl) ? <a href={publicAppSettings.whatsappChannelUrl} target="_blank" rel="noopener noreferrer" className="pp-whatsapp-channel-btn"><MessageCircle size={16}/><span><b>Open Official WhatsApp Channel</b><small>{publicAppSettings.whatsappChannelUrl}</small></span><ExternalLink size={15}/></a> : <p className="settings-security-note">Official WhatsApp Channel link has not been enabled yet by the Pardais Party Admin team.</p>}</div>}{settingsSection==='KYC Verification'&&<KycVerificationPanel notify={notify} onStatusChange={(st, v)=>{setKycStatus(st);setIsVerifiedTag(v);}}/>}{settingsSection==='Moderator Management'&&<HostModerationManager mode="moderators" notify={notify}/>}{settingsSection==='Blocked Users'&&<HostModerationManager mode="blocks" notify={notify}/>}{settingsSection==='Account Information'&&<div className="settings-info-list">{[['Permanent User ID',myPublicId || 'Generating…'],['Display Name',profileName],['Username','@'+profileUsername],['Email',profileEmail],['Level',`Level ${myLevel} (${Number(myLevelProgress?.totalQualifyingCoinsSpent || 0).toLocaleString()} gift coins spent)`],['KYC Status',isVerifiedTag?'Verified ✓':kycStatus==='pending'?'Pending Admin Review (24h)':'Not verified'],['Date of Birth',profileDob||'Not added'],['Bio',profileBio],['Account Status',firebaseUser?'Active':'Signed out']].map(([k,v])=><div key={k}><small>{k}</small><b>{v}</b></div>)}<button onClick={()=>{setSettingsOpen(false);setEditProfileOpen(true);}}><Pencil/> Edit Account Information</button><button onClick={()=>setSettingsSection('KYC Verification')}><ShieldCheck/> Open KYC Verification</button></div>}{settingsSection==='Multiple Accounts'&&<div className="settings-multi-accounts-panel"><div className="settings-multi-accounts-heading"><span><Users/></span><div><b>Multiple Google Accounts</b><small>Up to 5 accounts on this device</small></div></div><div className="settings-current-account"><small>Currently signed in</small><b>{firebaseUser?.email||'Not signed in'}</b></div><div className="settings-saved-account-list">{savedGoogleAccounts.map(email=><article key={email} className={firebaseUser?.email===email?'current':''}><span className="settings-account-avatar"><UserRound/></span><div><b>{email}</b><small>{firebaseUser?.email===email?'Active account':'Saved account · Google sign-in required'}</small></div>{firebaseUser?.email===email?<em>ACTIVE</em>:<button disabled={accountSwitchBusy} onClick={async()=>{setAccountSwitchBusy(true);try{await signOutUnified();await signInWithGoogle();}catch(e){notify(e instanceof Error?e.message:'Could not open Google account picker.');}finally{setAccountSwitchBusy(false);}}}>Switch</button>}</article>)}{!savedGoogleAccounts.length&&<p className="settings-security-note">No saved accounts yet. Add another Google account below.</p>}</div><button className="settings-add-account-btn" disabled={accountSwitchBusy||savedGoogleAccounts.length>=5} onClick={async()=>{setAccountSwitchBusy(true);try{await signInWithGoogle();}catch(e){notify(e instanceof Error?e.message:'Could not open Google sign-in.');}finally{setAccountSwitchBusy(false);}}}><UserPlus/>{accountSwitchBusy?'Opening Google…':'Add Account'}</button><small className="settings-multi-account-note">Google securely verifies every account. Passwords and refresh tokens are never stored by this feature.</small></div>}{settingsSection==='Log out'&&<div className="settings-logout-panel"><span><ExternalLink/></span><h3>Log out of this account?</h3><p>{firebaseUser?.email||'Current account'} will be signed out. Your saved account list remains on this device.</p><button className="settings-security-action" onClick={async()=>{try{await signOutUnified();setSettingsOpen(false);setEntryStage('welcome');notify('You have been logged out.');}catch(e){notify(e instanceof Error?e.message:'Could not log out.');}}}><ExternalLink/> Log out now</button></div>}{settingsSection==='Delete Account'&&<div className="settings-delete-entry"><span><Ban/></span><h3>Delete current account</h3><p>This requests a 30-day hold for the currently signed-in account only.</p><button className="settings-security-action danger" onClick={()=>{setDeleteAccountConfirm('');setDeleteAccountOpen(true);}}><Ban/> Continue to Delete Account</button></div>}{settingsSection==='Wallet'&&<div className="settings-wallet-preview"><article><Coins/><span><small>Gifting Wallet</small><b>{sharedCoinBalance.toLocaleString()} Coins</b></span></article><article><Diamond/><span><small>Earning Wallet</small><b>{sharedDiamondBalance.toLocaleString()} Diamonds</b></span></article><button onClick={()=>{setSettingsOpen(false);setActive('Wallet');}}>Open Full Wallet <ChevronRight/></button></div>}{settingsSection==='Appearance'&&<div className="settings-appearance"><h3>App Theme</h3><p>Choose how Pardais Party looks on this device (saved automatically).</p><div><button className={!lightTheme?'selected':''} onClick={()=>setLightTheme(false)}><Moon/> Dark Mode</button><button className={lightTheme?'selected':''} onClick={()=>setLightTheme(true)}><Sun/> Light Mode</button></div></div>}{settingsSection==='Support'&&<div className="settings-support-list"><p>Contact the Pardais Party team or open in-app help.</p><button onClick={()=>{setSettingsOpen(false);setActive('Chat');notify('Opened Pardais Party Inbox');}}><MessageCircle/> In-App Support Inbox</button><button onClick={()=>setSettingsSection('KYC Verification')}><ShieldCheck/> KYC & Payout Verification Help</button>{publicAppSettings?.whatsappChannelEnabled && typeof publicAppSettings?.whatsappChannelUrl === 'string' && /^https:\/\//i.test(publicAppSettings.whatsappChannelUrl) && <a href={publicAppSettings.whatsappChannelUrl} target="_blank" rel="noopener noreferrer" className="pp-whatsapp-channel-btn"><MessageCircle size={16}/><span><b>Official WhatsApp Channel</b><small>Open official channel</small></span><ExternalLink size={15}/></a>}</div>}{settingsSection==='Legal & Safety'&&<div className="settings-legal-list"><button onClick={()=>setSettingsSection('KYC Verification')}>KYC & Payout Policy <ChevronRight/></button><button onClick={()=>setSettingsSection('Blocked Users')}>Blocked & Restricted Users <ChevronRight/></button><button onClick={()=>setSettingsSection('Moderator Management')}>Host Moderator Management <ChevronRight/></button></div>}</div><div className="settings-version-footer">App version {publicAboutApp?.version || '1.5.0'} · Mobile PWA{publicAboutApp?.copyright ? ` · ${publicAboutApp.copyright}` : ''}</div></div></section></div>}
+      {settingsOpen && (() => {
+        const activeCountryCode = resolveDisplayCountryCode({
+          countryCode: profileCountryCode,
+          loginCountryCode,
+          registeredCountryCode,
+        });
+        const activeCountryFlag = countryCodeToFlag(activeCountryCode);
+        const activeCountryName = getCountryName(activeCountryCode) || 'Auto-detecting';
+        const activeLangOpt = getLanguageOption(appLanguage);
+        const settingsMenuItems = [
+          {
+            id: 'Account Information',
+            label: 'Account Information',
+            subtitle: `${myPublicId || 'Member'} · @${profileUsername}`,
+            icon: UserRound,
+            tone: 'default',
+          },
+          {
+            id: 'Language & Country',
+            label: ui.languageAndCountry,
+            subtitle: `${activeCountryFlag ? `${activeCountryFlag} ${activeCountryName}` : activeCountryName} · ${activeLangOpt.nativeName}`,
+            icon: Globe,
+            tone: 'default',
+          },
+          {
+            id: 'KYC Verification',
+            label: 'KYC Verification',
+            subtitle: isVerifiedTag ? 'Verified account' : kycStatus === 'pending' ? 'Pending review (24h)' : 'Verify identity & payouts',
+            icon: ShieldCheck,
+            tone: 'default',
+          },
+          {
+            id: 'Wallet',
+            label: 'Wallet',
+            subtitle: `${sharedCoinBalance.toLocaleString()} Coins · ${sharedDiamondBalance.toLocaleString()} Diamonds`,
+            icon: Wallet,
+            tone: 'default',
+          },
+          {
+            id: 'Notifications',
+            label: 'Notifications',
+            subtitle: 'Live, chat, gifts & push alerts',
+            icon: Bell,
+            tone: 'default',
+          },
+          {
+            id: 'Appearance',
+            label: 'Appearance',
+            subtitle: lightTheme ? 'Light Mode' : 'Dark Mode',
+            icon: lightTheme ? Sun : Moon,
+            tone: 'default',
+          },
+          {
+            id: 'Multiple Accounts',
+            label: 'Multiple Accounts',
+            subtitle: savedGoogleAccounts.length ? `${savedGoogleAccounts.length} saved Google account${savedGoogleAccounts.length > 1 ? 's' : ''}` : 'Switch or add Google accounts',
+            icon: Users,
+            tone: 'default',
+          },
+          {
+            id: 'Moderator Management',
+            label: 'Moderator Management',
+            subtitle: 'Permanent party & live room mods',
+            icon: Crown,
+            tone: 'default',
+          },
+          {
+            id: 'Blocked Users',
+            label: 'Blocked Users',
+            subtitle: 'Manage blocked & banned members',
+            icon: Ban,
+            tone: 'default',
+          },
+          {
+            id: 'Official WhatsApp Channel',
+            label: 'Official WhatsApp Channel',
+            subtitle: 'Announcements, giveaways & offers',
+            icon: MessageCircle,
+            tone: 'default',
+          },
+          {
+            id: 'Support',
+            label: 'Support',
+            subtitle: 'In-app help & payout assistance',
+            icon: Headphones,
+            tone: 'default',
+          },
+          {
+            id: 'Legal & Safety',
+            label: 'Legal & Safety',
+            subtitle: 'Policies, safety & moderation tools',
+            icon: Flag,
+            tone: 'default',
+          },
+          {
+            id: 'About App',
+            label: 'About App',
+            subtitle: `Version ${publicAboutApp?.version || '1.5.0'} · Install PWA`,
+            icon: Smartphone,
+            tone: 'default',
+          },
+          {
+            id: 'Log out',
+            label: 'Log out',
+            subtitle: firebaseUser?.email || 'Sign out of this account',
+            icon: ExternalLink,
+            tone: 'warn',
+          },
+          {
+            id: 'Delete Account',
+            label: 'Delete Account',
+            subtitle: 'Request 30-day account hold',
+            icon: Ban,
+            tone: 'danger',
+          },
+        ];
+
+        const activeMenuItem = settingsMenuItems.find((item) => item.id === settingsSection) || null;
+        const regFlag = countryCodeToFlag(registeredCountryCode);
+        const loginFlag = countryCodeToFlag(loginCountryCode);
+
+        return (
+          <div className="profile-modal-backdrop" onClick={() => setSettingsOpen(false)}>
+            <section className="profile-editor-modal settings-center-modal pp-settings-modal" onClick={(e) => e.stopPropagation()}>
+              <header className="pp-settings-header">
+                <div className="pp-settings-header-left">
+                  {activeMenuItem ? (
+                    <button
+                      type="button"
+                      className="pp-settings-back-btn"
+                      aria-label="Back to Settings list"
+                      onClick={() => setSettingsSection('')}
+                    >
+                      <ChevronLeft size={20} />
+                    </button>
+                  ) : null}
+                  <div>
+                    <span className="eyebrow">{activeMenuItem ? ui.settings.toUpperCase() : 'PARDAIS PARTY'}</span>
+                    <h2>
+                      {activeMenuItem ? (
+                        activeMenuItem.label
+                      ) : (
+                        <>
+                          <Settings /> {ui.settings} &amp; Support
+                        </>
+                      )}
+                    </h2>
+                  </div>
+                </div>
+                <button type="button" className="pp-settings-close-btn" aria-label="Close Settings" onClick={() => setSettingsOpen(false)}>
+                  <X />
+                </button>
+              </header>
+
+              <div className="pp-settings-body">
+                {!activeMenuItem ? (
+                  <>
+                    <div className="settings-brand-header pp-settings-brand-compact">
+                      <PardaisPMark />
+                      <div>
+                        <b>Pardais Party</b>
+                        <small>{publicAboutApp?.tagline || 'LIVE · CONNECT · CELEBRATE'}</small>
+                      </div>
+                    </div>
+
+                    {isSuperAdmin && (
+                      <button
+                        type="button"
+                        className="pp-settings-sa-btn"
+                        onClick={() => {
+                          setSettingsOpen(false);
+                          setSuperAdminOpen(true);
+                        }}
+                      >
+                        <Crown size={15} /> Open Super Admin Console <ChevronRight size={15} />
+                      </button>
+                    )}
+
+                    <div className="pp-settings-list" role="list">
+                      {settingsMenuItems.map((item) => {
+                        const RowIcon = item.icon;
+                        return (
+                          <button
+                            key={item.id}
+                            type="button"
+                            role="listitem"
+                            className={`pp-settings-row ${item.tone === 'danger' ? 'is-danger' : item.tone === 'warn' ? 'is-warn' : ''}`}
+                            onClick={() => setSettingsSection(item.id)}
+                          >
+                            <span className="pp-settings-row-icon">
+                              <RowIcon size={17} />
+                            </span>
+                            <span className="pp-settings-row-text">
+                              <b>{item.label}</b>
+                              <small>{item.subtitle}</small>
+                            </span>
+                            <ChevronRight size={16} className="pp-settings-row-arrow" />
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div className="settings-version-footer">
+                      App version {publicAboutApp?.version || '1.5.0'} · Mobile PWA
+                      {publicAboutApp?.copyright ? ` · ${publicAboutApp.copyright}` : ''}
+                    </div>
+                  </>
+                ) : (
+                  <div className="pp-settings-detail">
+                    {settingsSection === 'About App' && (
+                      <div className="settings-about-copy">
+                        <p>
+                          {publicAboutApp?.description ||
+                            'Welcome to Pardais Party — connect with friends, enjoy live voice party rooms, share reels, send animated gifts, and celebrate together.'}
+                        </p>
+                        {publicAboutApp?.supportEmail && (
+                          <small style={{ display: 'block', opacity: 0.75, marginBottom: 8 }}>
+                            Support: {publicAboutApp.supportEmail}
+                            {publicAboutApp.supportWhatsapp ? ` · WhatsApp: ${publicAboutApp.supportWhatsapp}` : ''}
+                          </small>
+                        )}
+                        <PWAInstallButton onInstalledNotice={notify} />
+                      </div>
+                    )}
+
+                    {settingsSection === 'Language & Country' && (
+                      <div className="settings-locale-panel">
+                        <div className="settings-locale-preview">
+                          <div>
+                            <small>Profile ID Flag Preview</small>
+                            <b>
+                              {myPublicId || (firebaseUser?.uid ? `PP${firebaseUser.uid.slice(0, 8).toUpperCase()}` : 'PP00000000')}{' '}
+                              {activeCountryFlag && (
+                                <span className="settings-locale-flag-chip">
+                                  {activeCountryFlag} {activeCountryCode}
+                                </span>
+                              )}
+                            </b>
+                            <span>
+                              {activeCountryName}
+                              {profileCountryAuto ? ' · Auto-detected from location' : ' · Selected manually'}
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="settings-locale-locations">
+                          <div>
+                            <small>{ui.registeredLocation}</small>
+                            <b>{regFlag ? `${regFlag} ${getCountryName(registeredCountryCode)}` : 'Detected on sign-up'}</b>
+                          </div>
+                          <div>
+                            <small>{ui.currentLoginLocation}</small>
+                            <b>{loginFlag ? `${loginFlag} ${getCountryName(loginCountryCode)}` : 'Detected on login'}</b>
+                          </div>
+                        </div>
+
+                        <div className="settings-locale-field">
+                          <label htmlFor="settings-country-select">
+                            <Globe size={14} /> {ui.country}
+                          </label>
+                          <select
+                            id="settings-country-select"
+                            disabled={localeSaveBusy}
+                            value={activeCountryCode}
+                            onChange={(e) => void updateLocalePreferences({ countryCode: e.target.value })}
+                          >
+                            <option value="" disabled>Select country…</option>
+                            {COUNTRY_OPTIONS.map((c) => (
+                              <option key={c.code} value={c.code}>
+                                {countryCodeToFlag(c.code)} {c.name} ({c.code})
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            type="button"
+                            className="settings-locale-auto-btn"
+                            disabled={localeSaveBusy}
+                            onClick={() => void updateLocalePreferences({ countryCode: 'AUTO' })}
+                          >
+                            {localeSaveBusy ? 'Updating…' : ui.useDetectedLocation}
+                          </button>
+                        </div>
+
+                        <div className="settings-locale-field">
+                          <label>
+                            <Globe size={14} /> {ui.language}
+                          </label>
+                          <div className="settings-lang-grid">
+                            {LANGUAGE_OPTIONS.map((lang) => (
+                              <button
+                                key={lang.code}
+                                type="button"
+                                disabled={localeSaveBusy}
+                                className={`settings-lang-option ${appLanguage === lang.code ? 'selected' : ''}`}
+                                onClick={() => void updateLocalePreferences({ language: lang.code })}
+                              >
+                                <b>{lang.nativeName}</b>
+                                <small>{lang.name}</small>
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    {settingsSection === 'Notifications' && (
+                      <NotificationPreferencesPanel
+                        preferences={notificationPrefs}
+                        onPreferencesChange={setNotificationPrefs}
+                        notify={notify}
+                      />
+                    )}
+
+                    {settingsSection === 'Official WhatsApp Channel' && (
+                      <div className="settings-support-list">
+                        <p>
+                          Join the official Pardais Party WhatsApp Channel for live events, giveaway alerts, coin offers, and community updates.
+                        </p>
+                        {publicAppSettings?.whatsappChannelEnabled &&
+                        typeof publicAppSettings?.whatsappChannelUrl === 'string' &&
+                        /^https:\/\//i.test(publicAppSettings.whatsappChannelUrl) ? (
+                          <a
+                            href={publicAppSettings.whatsappChannelUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="pp-whatsapp-channel-btn"
+                          >
+                            <MessageCircle size={16} />
+                            <span>
+                              <b>Open Official WhatsApp Channel</b>
+                              <small>{publicAppSettings.whatsappChannelUrl}</small>
+                            </span>
+                            <ExternalLink size={15} />
+                          </a>
+                        ) : (
+                          <p className="settings-security-note">
+                            Official WhatsApp Channel link has not been enabled yet by the Pardais Party Admin team.
+                          </p>
+                        )}
+                      </div>
+                    )}
+
+                    {settingsSection === 'KYC Verification' && (
+                      <KycVerificationPanel
+                        notify={notify}
+                        onStatusChange={(st, v) => {
+                          setKycStatus(st);
+                          setIsVerifiedTag(v);
+                        }}
+                      />
+                    )}
+
+                    {settingsSection === 'Moderator Management' && (
+                      <HostModerationManager mode="moderators" notify={notify} />
+                    )}
+
+                    {settingsSection === 'Blocked Users' && (
+                      <HostModerationManager mode="blocks" notify={notify} />
+                    )}
+
+                    {settingsSection === 'Account Information' && (
+                      <div className="settings-info-list">
+                        {[
+                          ['Permanent User ID', myPublicId || 'Generating…'],
+                          ['Country', activeCountryCode ? `${activeCountryFlag} ${activeCountryName} (${activeCountryCode})` : 'Auto-detecting'],
+                          [
+                            'Registered / Login Location',
+                            `${registeredCountryCode ? `${regFlag} ${getCountryName(registeredCountryCode)}` : '—'} / ${loginCountryCode ? `${loginFlag} ${getCountryName(loginCountryCode)}` : '—'}`,
+                          ],
+                          ['Language', `${activeLangOpt.nativeName} (${activeLangOpt.name})`],
+                          ['Display Name', profileName],
+                          ['Username', '@' + profileUsername],
+                          ['Email', profileEmail],
+                          ['Level', `Level ${myLevel} (${Number(myLevelProgress?.totalQualifyingCoinsSpent || 0).toLocaleString()} gift coins spent)`],
+                          ['KYC Status', isVerifiedTag ? 'Verified ✓' : kycStatus === 'pending' ? 'Pending Admin Review (24h)' : 'Not verified'],
+                          ['Date of Birth', profileDob || 'Not added'],
+                          ['Bio', profileBio],
+                          ['Account Status', firebaseUser ? 'Active' : 'Signed out'],
+                        ].map(([k, v]) => (
+                          <div key={k}>
+                            <small>{k}</small>
+                            <b>{v}</b>
+                          </div>
+                        ))}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSettingsOpen(false);
+                            setEditProfileOpen(true);
+                          }}
+                        >
+                          <Pencil /> Edit Account Information
+                        </button>
+                        <button type="button" onClick={() => setSettingsSection('Language & Country')}>
+                          <Globe /> {ui.languageAndCountry}
+                        </button>
+                        <button type="button" onClick={() => setSettingsSection('KYC Verification')}>
+                          <ShieldCheck /> Open KYC Verification
+                        </button>
+                      </div>
+                    )}
+
+                    {settingsSection === 'Multiple Accounts' && (
+                      <div className="settings-multi-accounts-panel">
+                        <div className="settings-multi-accounts-heading">
+                          <span>
+                            <Users />
+                          </span>
+                          <div>
+                            <b>Multiple Google Accounts</b>
+                            <small>Up to 5 accounts on this device</small>
+                          </div>
+                        </div>
+                        <div className="settings-current-account">
+                          <small>Currently signed in</small>
+                          <b>{firebaseUser?.email || 'Not signed in'}</b>
+                        </div>
+                        <div className="settings-saved-account-list">
+                          {savedGoogleAccounts.map((email) => (
+                            <article key={email} className={firebaseUser?.email === email ? 'current' : ''}>
+                              <span className="settings-account-avatar">
+                                <UserRound />
+                              </span>
+                              <div>
+                                <b>{email}</b>
+                                <small>{firebaseUser?.email === email ? 'Active account' : 'Saved account · Google sign-in required'}</small>
+                              </div>
+                              {firebaseUser?.email === email ? (
+                                <em>ACTIVE</em>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={accountSwitchBusy}
+                                  onClick={async () => {
+                                    setAccountSwitchBusy(true);
+                                    try {
+                                      await signOutUnified();
+                                      await signInWithGoogle();
+                                    } catch (e) {
+                                      notify(e instanceof Error ? e.message : 'Could not open Google account picker.');
+                                    } finally {
+                                      setAccountSwitchBusy(false);
+                                    }
+                                  }}
+                                >
+                                  Switch
+                                </button>
+                              )}
+                            </article>
+                          ))}
+                          {!savedGoogleAccounts.length && (
+                            <p className="settings-security-note">No saved accounts yet. Add another Google account below.</p>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          className="settings-add-account-btn"
+                          disabled={accountSwitchBusy || savedGoogleAccounts.length >= 5}
+                          onClick={async () => {
+                            setAccountSwitchBusy(true);
+                            try {
+                              await signInWithGoogle();
+                            } catch (e) {
+                              notify(e instanceof Error ? e.message : 'Could not open Google sign-in.');
+                            } finally {
+                              setAccountSwitchBusy(false);
+                            }
+                          }}
+                        >
+                          <UserPlus />
+                          {accountSwitchBusy ? 'Opening Google…' : 'Add Account'}
+                        </button>
+                        <small className="settings-multi-account-note">
+                          Google securely verifies every account. Passwords and refresh tokens are never stored by this feature.
+                        </small>
+                      </div>
+                    )}
+
+                    {settingsSection === 'Log out' && (
+                      <div className="settings-logout-panel">
+                        <span>
+                          <ExternalLink />
+                        </span>
+                        <h3>Log out of this account?</h3>
+                        <p>{firebaseUser?.email || 'Current account'} will be signed out. Your saved account list remains on this device.</p>
+                        <button
+                          type="button"
+                          className="settings-security-action"
+                          onClick={async () => {
+                            try {
+                              await signOutUnified();
+                              setSettingsOpen(false);
+                              setEntryStage('welcome');
+                              notify('You have been logged out.');
+                            } catch (e) {
+                              notify(e instanceof Error ? e.message : 'Could not log out.');
+                            }
+                          }}
+                        >
+                          <ExternalLink /> Log out now
+                        </button>
+                      </div>
+                    )}
+
+                    {settingsSection === 'Delete Account' && (
+                      <div className="settings-delete-entry">
+                        <span>
+                          <Ban />
+                        </span>
+                        <h3>Delete current account</h3>
+                        <p>This requests a 30-day hold for the currently signed-in account only.</p>
+                        <button
+                          type="button"
+                          className="settings-security-action danger"
+                          onClick={() => {
+                            setDeleteAccountConfirm('');
+                            setDeleteAccountOpen(true);
+                          }}
+                        >
+                          <Ban /> Continue to Delete Account
+                        </button>
+                      </div>
+                    )}
+
+                    {settingsSection === 'Wallet' && (
+                      <div className="settings-wallet-preview">
+                        <article>
+                          <Coins />
+                          <span>
+                            <small>Gifting Wallet</small>
+                            <b>{sharedCoinBalance.toLocaleString()} Coins</b>
+                          </span>
+                        </article>
+                        <article>
+                          <Diamond />
+                          <span>
+                            <small>Earning Wallet</small>
+                            <b>{sharedDiamondBalance.toLocaleString()} Diamonds</b>
+                          </span>
+                        </article>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSettingsOpen(false);
+                            setActive('Wallet');
+                          }}
+                        >
+                          Open Full Wallet <ChevronRight />
+                        </button>
+                      </div>
+                    )}
+
+                    {settingsSection === 'Appearance' && (
+                      <div className="settings-appearance">
+                        <h3>App Theme</h3>
+                        <p>Choose how Pardais Party looks on this device (saved automatically).</p>
+                        <div>
+                          <button type="button" className={!lightTheme ? 'selected' : ''} onClick={() => setLightTheme(false)}>
+                            <Moon /> Dark Mode
+                          </button>
+                          <button type="button" className={lightTheme ? 'selected' : ''} onClick={() => setLightTheme(true)}>
+                            <Sun /> Light Mode
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {settingsSection === 'Support' && (
+                      <div className="settings-support-list">
+                        <p>Contact the Pardais Party team or open in-app help.</p>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSettingsOpen(false);
+                            setActive('Chat');
+                            notify('Opened Pardais Party Inbox');
+                          }}
+                        >
+                          <MessageCircle /> In-App Support Inbox
+                        </button>
+                        <button type="button" onClick={() => setSettingsSection('KYC Verification')}>
+                          <ShieldCheck /> KYC &amp; Payout Verification Help
+                        </button>
+                        {publicAppSettings?.whatsappChannelEnabled &&
+                          typeof publicAppSettings?.whatsappChannelUrl === 'string' &&
+                          /^https:\/\//i.test(publicAppSettings.whatsappChannelUrl) && (
+                            <a
+                              href={publicAppSettings.whatsappChannelUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="pp-whatsapp-channel-btn"
+                            >
+                              <MessageCircle size={16} />
+                              <span>
+                                <b>Official WhatsApp Channel</b>
+                                <small>Open official channel</small>
+                              </span>
+                              <ExternalLink size={15} />
+                            </a>
+                          )}
+                      </div>
+                    )}
+
+                    {settingsSection === 'Legal & Safety' && (
+                      <div className="settings-legal-list">
+                        <button type="button" onClick={() => setSettingsSection('KYC Verification')}>
+                          KYC &amp; Payout Policy <ChevronRight />
+                        </button>
+                        <button type="button" onClick={() => setSettingsSection('Blocked Users')}>
+                          Blocked &amp; Restricted Users <ChevronRight />
+                        </button>
+                        <button type="button" onClick={() => setSettingsSection('Moderator Management')}>
+                          Host Moderator Management <ChevronRight />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            </section>
+          </div>
+        );
+      })()}
       {deleteAccountOpen && <div className="profile-modal-backdrop" onClick={()=>setDeleteAccountOpen(false)}><section className="profile-editor-modal settings-delete-modal" onClick={e=>e.stopPropagation()}><header><div><span className="eyebrow">ACCOUNT SECURITY</span><h2><Ban/> Delete account</h2></div><button onClick={()=>setDeleteAccountOpen(false)}><X/></button></header><p>Your account will be put on hold for 30 days. It will not be permanently deleted immediately.</p><ul><li>You can recover it within 30 days by signing in again with the same Google account.</li><li>After verification, the hold can be cancelled.</li><li>After 30 days, the account becomes eligible for permanent deletion.</li></ul><label>Type DELETE to confirm<input value={deleteAccountConfirm} onChange={e=>setDeleteAccountConfirm(e.target.value)} placeholder="DELETE"/></label><button className="profile-save-btn danger" disabled={deleteAccountConfirm!=='DELETE'||deleteAccountBusy||!firebaseUser} onClick={async()=>{setDeleteAccountBusy(true);try{const token=await firebaseUser!.getIdToken();await api.post('/api/account/request-deletion',{firebaseToken:token});await signOutUnified();setDeleteAccountOpen(false);setSettingsOpen(false);setEntryStage('welcome');notify('Account placed on a 30-day hold. Sign in again within 30 days to recover.');}catch(e){notify(e instanceof Error?e.message:'Could not request account deletion.');}finally{setDeleteAccountBusy(false);}}}>{deleteAccountBusy?'Processing…':'Confirm 30-day hold'}</button></section></div>}
       {achievementVaultOpen && <AchievementVault onClose={()=>setAchievementVaultOpen(false)} notify={notify} level={myLevel} vipLabel={myVipLabel} spentCoins={Number(myLevelProgress?.totalQualifyingCoinsSpent || 0)}/>}
       {agencyCenterOpen && <AgencyCenter onClose={()=>setAgencyCenterOpen(false)}/>}
+      {connectionsModal && (
+        <div className="profile-modal-backdrop" onClick={() => setConnectionsModal(null)}>
+          <section className="profile-editor-modal" onClick={(e) => e.stopPropagation()}>
+            <header>
+              <div>
+                <span className="eyebrow">PARDAIS CONNECTIONS</span>
+                <h2><Users /> {connectionsModal.type === 'followers' ? ui.followers : ui.following}</h2>
+              </div>
+              <button type="button" onClick={() => setConnectionsModal(null)}><X /></button>
+            </header>
+            <div style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
+              <button
+                type="button"
+                className={connectionsModal.type === 'followers' ? 'video-tab active' : 'video-tab'}
+                onClick={() => void openConnectionsList('followers')}
+              >
+                {ui.followers} ({profileStats.followersCount})
+              </button>
+              <button
+                type="button"
+                className={connectionsModal.type === 'following' ? 'video-tab active' : 'video-tab'}
+                onClick={() => void openConnectionsList('following')}
+              >
+                {ui.following} ({profileStats.followingCount})
+              </button>
+            </div>
+            {connectionsModal.loading ? (
+              <div className="video-empty-card"><Users /><b>Loading {connectionsModal.type}…</b></div>
+            ) : connectionsModal.items.length === 0 ? (
+              <div className="video-empty-card">
+                <Users />
+                <b>No {connectionsModal.type} yet</b>
+                <small>{connectionsModal.type === 'followers' ? 'People who follow your profile will appear here.' : 'Creators and hosts you follow will appear here.'}</small>
+              </div>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: '60vh', overflowY: 'auto' }}>
+                {connectionsModal.items.map((person: any) => {
+                  const flag = countryCodeToFlag(person.countryCode);
+                  return (
+                    <div
+                      key={person.uid}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 10,
+                        padding: '8px 4px',
+                        borderBottom: '1px solid rgba(148,163,184,0.16)',
+                      }}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setConnectionsModal(null);
+                          setSelectedPublicUser({
+                            id: person.id,
+                            uid: person.uid,
+                            username: person.username,
+                            name: person.displayName,
+                            dp: person.photoURL || person.displayName.slice(0, 1).toUpperCase(),
+                            level: Number(person.level ?? 0),
+                            vip: person.vipLabel || 'Member',
+                            countryCode: person.countryCode || '',
+                          });
+                        }}
+                        style={{ display: 'flex', alignItems: 'center', gap: 10, background: 'none', border: 'none', textAlign: 'left', flex: 1, cursor: 'pointer', color: 'inherit', padding: 0 }}
+                      >
+                        <span style={{ width: 40, height: 40, borderRadius: '50%', overflow: 'hidden', background: 'rgba(139,92,246,0.2)', display: 'grid', placeItems: 'center', fontWeight: 700, flexShrink: 0 }}>
+                          {person.photoURL ? (
+                            <img src={resolveMediaUrl(person.photoURL)} alt={person.displayName} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                          ) : (
+                            (person.displayName || 'P').slice(0, 1).toUpperCase()
+                          )}
+                        </span>
+                        <span style={{ minWidth: 0 }}>
+                          <b style={{ display: 'block', fontSize: 14 }}>
+                            {person.displayName} {flag ? <span aria-hidden="true">{flag}</span> : null}
+                          </b>
+                          <small style={{ opacity: 0.72, fontSize: 12 }}>
+                            Lv.{Number(person.level ?? 0)} · ID {person.id}{person.isFriend ? ' · Friend' : ''}
+                          </small>
+                        </span>
+                      </button>
+                      {!person.isSelf && (
+                        <button
+                          type="button"
+                          className={person.isFollowing ? 'profile-share-btn' : 'profile-edit-btn'}
+                          style={{ padding: '6px 12px', fontSize: 12 }}
+                          onClick={async () => {
+                            try {
+                              const token = await firebaseUser?.getIdToken();
+                              if (!token) return;
+                              const res = await api.post('/api/reels/follow', { firebaseToken: token, ownerUid: person.uid });
+                              const nextFollowing = Boolean(res.data?.following);
+                              setConnectionsModal((prev) =>
+                                prev
+                                  ? {
+                                      ...prev,
+                                      items: prev.items.map((it) =>
+                                        it.uid === person.uid
+                                          ? { ...it, isFollowing: nextFollowing, isFriend: Boolean(res.data?.isFriend) }
+                                          : it,
+                                      ),
+                                    }
+                                  : prev,
+                              );
+                              setProfileStats((prev) => ({
+                                ...prev,
+                                followingCount: Math.max(0, prev.followingCount + (nextFollowing ? 1 : -1)),
+                              }));
+                            } catch (err) {
+                              notify(err instanceof Error ? err.message : 'Could not update follow.');
+                            }
+                          }}
+                        >
+                          {person.isFollowing ? 'Following' : 'Follow'}
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        </div>
+      )}
       {shareEarnOpen && (
         <ShareEarnModal
           summary={{ ...referralSummary, earningDiamonds: Math.max(sharedDiamondBalance, referralSummary.earningDiamonds) }}
@@ -4659,6 +6102,37 @@ function App() {
         <label>Username<input value={profileUsername} maxLength={24} onChange={e=>setProfileUsername(e.target.value.replace(/\s/g,''))} placeholder="username"/><small>Username can be changed once every 30 days</small></label>
         <label>Email address<input value={profileEmail} readOnly disabled/><small>Email is permanent and cannot be changed</small></label>
         <label>Date of birth<input type="date" value={profileDob} onChange={e=>setProfileDob(e.target.value)}/></label>
+        <label>
+          {ui.country}
+          <select
+            value={resolveDisplayCountryCode({ countryCode: profileCountryCode, loginCountryCode, registeredCountryCode })}
+            onChange={(e) => {
+              setProfileCountryCode(e.target.value);
+              setProfileCountryAuto(false);
+            }}
+          >
+            <option value="" disabled>Select country…</option>
+            {COUNTRY_OPTIONS.map((c) => (
+              <option key={c.code} value={c.code}>
+                {countryCodeToFlag(c.code)} {c.name} ({c.code})
+              </option>
+            ))}
+          </select>
+          <small>Flag appears next to your Permanent ID · Auto-detected from registration/login location</small>
+        </label>
+        <label>
+          {ui.language}
+          <select
+            value={appLanguage}
+            onChange={(e) => setAppLanguage(normalizeLanguageCode(e.target.value))}
+          >
+            {LANGUAGE_OPTIONS.map((lang) => (
+              <option key={lang.code} value={lang.code}>
+                {lang.nativeName} ({lang.name})
+              </option>
+            ))}
+          </select>
+        </label>
         <label>Description<textarea value={profileBio} maxLength={160} onChange={e=>setProfileBio(e.target.value)} placeholder="Tell people about yourself"/></label>
         <div className="profile-password-box">
           <b><Lock/> Change password</b>
@@ -5172,10 +6646,48 @@ function App() {
                 : 'Already have an account? Log In'}
             </button>
             <div className="auth-consents">
-              <label><input type="checkbox" checked={acceptTerms} onChange={e=>setAcceptTerms(e.target.checked)}/><span>I agree to the <button type="button" onClick={()=>notify('Terms & Conditions page will open when legal pages are connected')}>Terms & Conditions</button></span></label>
-              <label><input type="checkbox" checked={acceptPrivacy} onChange={e=>setAcceptPrivacy(e.target.checked)}/><span>I agree to the <button type="button" onClick={()=>notify('Privacy Policy page will open when legal pages are connected')}>Privacy Policy</button></span></label>
+              <label><input type="checkbox" checked={acceptTerms} onChange={e=>setAcceptTerms(e.target.checked)}/><span>I agree to the <button type="button" onClick={()=>setLegalDocModal('terms')}>Terms &amp; Conditions</button></span></label>
+              <label><input type="checkbox" checked={acceptPrivacy} onChange={e=>setAcceptPrivacy(e.target.checked)}/><span>I agree to the <button type="button" onClick={()=>setLegalDocModal('privacy')}>Privacy Policy</button></span></label>
             </div>
             <p className="auth-legal-note">By continuing, you agree to keep Pardais Party safe and respectful.</p>
+            {legalDocModal && (
+              <div className="profile-modal-backdrop" onClick={() => setLegalDocModal(null)}>
+                <section className="profile-editor-modal" onClick={(e) => e.stopPropagation()}>
+                  <header>
+                    <div>
+                      <span className="eyebrow">PARDAIS PARTY LEGAL</span>
+                      <h2>{legalDocModal === 'terms' ? 'Terms & Conditions' : 'Privacy Policy'}</h2>
+                    </div>
+                    <button type="button" onClick={() => setLegalDocModal(null)}><X /></button>
+                  </header>
+                  {legalDocModal === 'terms' ? (
+                    <div style={{ fontSize: 13.5, lineHeight: 1.6, display: 'flex', flexDirection: 'column', gap: 10 }}>
+                      <p><b>1. Community Conduct:</b> Pardais Party is a safe live social community. Harassment, hate speech, nudity, fraud, or spam results in immediate moderation or permanent suspension.</p>
+                      <p><b>2. Virtual Economy:</b> Coins purchased in-app are virtual items used for gifts and store goods. Host Diamonds earned from gifts follow Pardais Party&apos;s official conversion and KYC payout rules.</p>
+                      <p><b>3. Account Security:</b> You are responsible for keeping your Google or Email login credentials private. Accounts are tied to one permanent Pardais Party ID.</p>
+                    </div>
+                  ) : (
+                    <div style={{ fontSize: 13.5, lineHeight: 1.6, display: 'flex', flexDirection: 'column', gap: 10 }}>
+                      <p><b>1. Data We Protect:</b> We store your profile details, country/language preferences, uploaded media, wallet ledger, and social connections securely using encrypted cloud storage.</p>
+                      <p><b>2. Camera &amp; Microphone:</b> Audio and video permissions are used strictly when you broadcast live, join a voice party seat, make a call, or upload a reel/story.</p>
+                      <p><b>3. Your Controls:</b> You can update your privacy settings, block users, manage notifications, or request a 30-day account deletion hold anytime inside Settings.</p>
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    className="profile-save-btn"
+                    style={{ marginTop: 14 }}
+                    onClick={() => {
+                      if (legalDocModal === 'terms') setAcceptTerms(true);
+                      else setAcceptPrivacy(true);
+                      setLegalDocModal(null);
+                    }}
+                  >
+                    Accept &amp; Close
+                  </button>
+                </section>
+              </div>
+            )}
           </div>}
         </section>
       ) : (
@@ -5204,7 +6716,19 @@ function App() {
                   <em className="pp-nav-unread-badge">{chatUnreadCount > 99 ? '99+' : chatUnreadCount}</em>
                 )}
               </span>
-              <span>{label}</span>
+              <span>
+                {label === 'Home'
+                  ? ui.home
+                  : label === 'Reels'
+                    ? ui.videos
+                    : label === 'Rooms'
+                      ? ui.party
+                      : label === 'Chat'
+                        ? ui.inbox
+                        : label === 'Profile'
+                          ? ui.profile
+                          : label}
+              </span>
             </button>
           ))}
         </nav>

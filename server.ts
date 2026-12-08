@@ -6,6 +6,8 @@ import {
   uploadReelViaServerProxy,
   uploadGiftMediaAsAdmin,
   fetchGiftMediaByParam,
+  uploadEntryEffectMediaAsAdmin,
+  fetchEntryEffectMediaByParam,
   uploadChatMediaViaServerProxy,
   fetchChatMediaById,
   verifyRealtimeAuthToken,
@@ -142,10 +144,14 @@ async function startServer() {
   app.disable('x-powered-by');
 
   // Baseline security & media permission headers
-  app.use((_req, res, next) => {
+  app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
     res.setHeader('Permissions-Policy', 'microphone=*, camera=*, autoplay=*');
+    if (isProduction && (req.secure || req.headers['x-forwarded-proto'] === 'https')) {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
     next();
   });
 
@@ -157,7 +163,7 @@ async function startServer() {
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Credentials', 'true');
       res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization,X-Device-Id,X-Requested-With,X-Reel-Key,X-Gift-Kind,X-Gift-Filename,X-Chat-Kind,X-Chat-Filename');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization,X-Device-Id,X-Requested-With,X-Reel-Key,X-Gift-Kind,X-Gift-Filename,X-Entry-Kind,X-Entry-Filename,X-Chat-Kind,X-Chat-Filename');
       if (req.method === 'OPTIONS') {
         res.status(204).end();
         return;
@@ -338,6 +344,129 @@ async function startServer() {
     } catch (err) {
       console.error('[GiftMedia GET error]:', err);
       res.status(500).json({ error: 'Could not load gift media.' });
+    }
+  });
+
+  // Super Admin raw binary upload for Entry Effect thumbnails (PNG/WebP/JPG) and animations (WebM / SVGA / PNG)
+  app.post(
+    '/api/super-admin/entry-effects/upload-media',
+    express.raw({
+      type: ['image/png', 'image/webp', 'image/jpeg', 'video/webm', 'application/octet-stream', '*/*'],
+      limit: '22mb',
+    }),
+    async (req: Request, res: Response) => {
+      try {
+        const bodyBuf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+        if (await shouldBridgeToRailwayPreview(req)) {
+          const upstreamHeaders: Record<string, string> = {
+            'x-pardais-preview-proxy': '1',
+            'content-type': String(req.headers['content-type'] || 'application/octet-stream'),
+          };
+          for (const h of ['authorization', 'x-device-id', 'x-entry-kind', 'x-entry-filename']) {
+            const val = req.headers[h];
+            if (typeof val === 'string' && val.trim()) upstreamHeaders[h] = val;
+          }
+          const upstream = await fetch(`${PREVIEW_UPSTREAM_API_BASE}${req.originalUrl}`, {
+            method: 'POST',
+            headers: upstreamHeaders,
+            body: new Uint8Array(bodyBuf),
+            signal: AbortSignal.timeout(45000),
+          });
+          if (upstream.status !== 404) {
+            const respBuf = Buffer.from(await upstream.arrayBuffer());
+            const ct = upstream.headers.get('content-type');
+            if (ct) res.setHeader('Content-Type', ct);
+            res.setHeader('X-Pardais-Data-Source', 'railway-live');
+            res.setHeader('Content-Length', String(respBuf.length));
+            res.status(upstream.status).end(respBuf);
+            return;
+          }
+        }
+        const authHeader = String(req.headers.authorization || '');
+        const kind = String(req.headers['x-entry-kind'] || req.query?.kind || 'animation').trim();
+        const rawFileName = String(req.headers['x-entry-filename'] || req.query?.filename || '').trim();
+        let fileName = rawFileName;
+        try { fileName = decodeURIComponent(rawFileName); } catch { /* ignore */ }
+        const contentType = String(req.headers['content-type'] || 'application/octet-stream');
+        const result = await uploadEntryEffectMediaAsAdmin({
+          authorizationHeader: authHeader,
+          kind,
+          fileName,
+          contentType,
+          buffer: bodyBuf,
+        });
+        res.status(200).json(result);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Could not upload entry effect media.';
+        const status = /sign in/i.test(msg) ? 401 : /super admin/i.test(msg) ? 403 : /must be|empty|too large/i.test(msg) ? 400 : 500;
+        res.status(status).json({ error: msg });
+      }
+    },
+  );
+
+  // Public streaming endpoint for Entry Effect thumbnails and WebM / SVGA / PNG animations (with Range support)
+  app.get('/api/entry-effects/media/:mediaId', async (req: Request, res: Response) => {
+    try {
+      if (await shouldBridgeToRailwayPreview(req)) {
+        const upstreamHeaders: Record<string, string> = { 'x-pardais-preview-proxy': '1' };
+        if (typeof req.headers.range === 'string' && req.headers.range) {
+          upstreamHeaders.range = req.headers.range;
+        }
+        const upstream = await fetch(`${PREVIEW_UPSTREAM_API_BASE}${req.originalUrl}`, {
+          method: 'GET',
+          headers: upstreamHeaders,
+          signal: AbortSignal.timeout(15000),
+        });
+        if (upstream.ok || upstream.status === 206) {
+          const buf = Buffer.from(await upstream.arrayBuffer());
+          const ct = upstream.headers.get('content-type');
+          const cr = upstream.headers.get('content-range');
+          const cc = upstream.headers.get('cache-control');
+          if (ct) res.setHeader('Content-Type', ct);
+          if (cr) res.setHeader('Content-Range', cr);
+          if (cc) res.setHeader('Cache-Control', cc);
+          res.setHeader('Accept-Ranges', 'bytes');
+          res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+          res.setHeader('Content-Length', String(buf.length));
+          res.status(upstream.status).end(buf);
+          return;
+        }
+      }
+      const media = await fetchEntryEffectMediaByParam(String(req.params.mediaId || ''));
+      if (!media) {
+        res.status(404).json({ error: 'Entry effect media not found.' });
+        return;
+      }
+      const total = media.buffer.length;
+      res.setHeader('Content-Type', media.contentType);
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+      res.setHeader('Access-Control-Allow-Origin', '*');
+
+      const rangeHeader = String(req.headers.range || '');
+      if (rangeHeader && rangeHeader.startsWith('bytes=')) {
+        const [startStr, endStr] = rangeHeader.replace(/^bytes=/, '').split('-');
+        const start = startStr ? Math.max(0, parseInt(startStr, 10)) : 0;
+        const end = endStr ? Math.min(total - 1, parseInt(endStr, 10)) : total - 1;
+        if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= total) {
+          res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
+          return;
+        }
+        const chunk = media.buffer.subarray(start, end + 1);
+        res.status(206);
+        res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+        res.setHeader('Content-Length', String(chunk.length));
+        res.end(chunk);
+        return;
+      }
+
+      res.status(200);
+      res.setHeader('Content-Length', String(total));
+      res.end(media.buffer);
+    } catch (err) {
+      console.error('[EntryEffectMedia GET error]:', err);
+      res.status(500).json({ error: 'Could not load entry effect media.' });
     }
   });
 
