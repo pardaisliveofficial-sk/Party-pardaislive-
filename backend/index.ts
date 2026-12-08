@@ -64,6 +64,12 @@ import {
   storeEntryEffectMedia,
 } from './entryEffectCatalog.ts';
 import {
+  ensureDefaultFunnySoundsSeeded,
+  normalizeFunnySoundDoc,
+  readFunnySoundAudio,
+  storeFunnySoundAudio,
+} from './funnySoundCatalog.ts';
+import {
   dispatchNotification,
   emitToUser,
   getOrCreateVapidKeys,
@@ -1942,6 +1948,38 @@ export async function uploadEntryEffectMediaAsAdmin(params: {
 export async function fetchEntryEffectMediaByParam(mediaParam: string) {
   const { db } = await services();
   return readEntryEffectMedia(db, mediaParam, r2);
+}
+export async function uploadFunnySoundAudioAsAdmin(params: {
+  authorizationHeader: string;
+  fileName: string;
+  contentType: string;
+  buffer: Buffer;
+}) {
+  const user = await verifiedUser({
+    body: {},
+    event: { headers: { authorization: params.authorizationHeader } },
+  });
+  const { db } = await services();
+  let isAdmin = isSuperAdminEmail(user.email);
+  if (!isAdmin) {
+    const uSnap = await db.collection('ppUsers').doc(user.uid).get();
+    const uData = uSnap.exists ? uSnap.data() || {} : {};
+    isAdmin = Boolean(uData.isSuperAdmin === true || String(uData.role || '').toLowerCase() === 'super_admin');
+  }
+  if (!isAdmin) {
+    throw new Error('Super Admin access required.');
+  }
+  return storeFunnySoundAudio(db, {
+    contentType: params.contentType,
+    fileName: params.fileName,
+    buffer: params.buffer,
+    uploadedByUid: user.uid,
+    getR2: r2,
+  });
+}
+export async function fetchFunnySoundAudioByParam(mediaParam: string) {
+  const { db } = await services();
+  return readFunnySoundAudio(db, mediaParam, r2);
 }
 export async function uploadChatMediaViaServerProxy(params: {
   authorizationHeader: string;
@@ -4269,7 +4307,7 @@ export const handler = router({
       }
       const [events, roomEventsSnap, recvInvSnap, sentInvSnap, viewersSnap, modUids, callerBlock] = await Promise.all([
         snap.ref.collection('joinEvents').orderBy('createdAt', 'desc').limit(1).get(),
-        snap.ref.collection('roomEvents').orderBy('createdAtMs', 'desc').limit(5).get().catch(() => ({ docs: [] as any[] })),
+        snap.ref.collection('roomEvents').orderBy('createdAtMs', 'desc').limit(16).get().catch(() => ({ docs: [] as any[] })),
         db.collection('ppLiveCohostInvites').where('toLiveId', '==', liveId).limit(15).get().catch(() => ({ docs: [] as any[] })),
         db.collection('ppLiveCohostInvites').where('fromLiveId', '==', liveId).limit(15).get().catch(() => ({ docs: [] as any[] })),
         snap.ref.collection('viewers').orderBy('joinedAt', 'desc').limit(80).get().catch(() => ({ docs: [] as any[] })),
@@ -4310,13 +4348,16 @@ export const handler = router({
             ...events.docs[0].data(),
             isModerator: modUids.has(String(events.docs[0].data()?.uid || '')),
           };
-      const recentLevelUps = (roomEventsSnap.docs || [])
-        .map((d: any) => ({
-          id: d.id,
-          ...d.data(),
-          createdAt: d.data().createdAt?.toDate?.()?.toISOString?.() || null,
-        }))
-        .filter((ev: any) => ev.type === 'level_up');
+      const mappedRoomEvents = (roomEventsSnap.docs || []).map((d: any) => ({
+        id: d.id,
+        ...d.data(),
+        createdAt: d.data().createdAt?.toDate?.()?.toISOString?.() || null,
+      }));
+      const recentLevelUps = mappedRoomEvents.filter((ev: any) => ev.type === 'level_up');
+      const nowReactionCutoff = Date.now() - 14000;
+      const recentReactions = mappedRoomEvents
+        .filter((ev: any) => ev.type === 'reaction' && Number(ev.createdAtMs || 0) >= nowReactionCutoff)
+        .slice(0, 10);
 
       const kickedUids = Array.isArray(live.kickedUids) ? live.kickedUids.map(String) : [];
       const viewersList = (presence.activeViewerDocs || [])
@@ -4396,6 +4437,7 @@ export const handler = router({
         outgoingInvite: outgoingInvites[0] || null,
         latestEntry,
         recentLevelUps,
+        recentReactions,
         recentGifts: recentLiveGifts,
         music: live.music || null,
       });
@@ -5376,6 +5418,99 @@ export const handler = router({
       });
       return json({ sent: true, heartCount });
     } catch (e) { return error(e instanceof Error ? e.message : 'Could not send heart.', 400); }
+  }],
+  'POST /api/live/reaction': [async (ctx) => {
+    try {
+      const user = await verifiedUser(ctx);
+      const body = (ctx.body || {}) as {
+        liveId?: string;
+        reactionType?: 'emoji' | 'sound';
+        emoji?: string;
+        emojiId?: string;
+        emojiLabel?: string;
+        emojiAnim?: string;
+        soundId?: string;
+      };
+      const liveId = String(body.liveId || '').trim();
+      const reactionType = body.reactionType === 'sound' ? 'sound' : 'emoji';
+      if (!liveId) return error('Live session ID is required.', 400);
+      const { db } = await services();
+      const liveRef = db.collection('ppLiveStreams').doc(liveId);
+      const [liveSnap, userSnap] = await Promise.all([
+        liveRef.get(),
+        db.collection('ppUsers').doc(user.uid).get(),
+      ]);
+      if (!liveSnap.exists || liveSnap.data()?.status !== 'live') {
+        return error('This live broadcast is no longer active.', 404);
+      }
+      const live = liveSnap.data() || {};
+      const profile = userSnap.data() || {};
+      const now = new Date();
+      const nowMs = now.getTime();
+
+      let payload: Record<string, any> = {
+        type: 'reaction',
+        reactionType,
+        uid: user.uid,
+        name: String(profile.displayName || user.name || 'Member'),
+        photoURL: String(profile.photoURL || ''),
+        isHost: String(live.hostUid || live.ownerUid || '') === user.uid,
+        createdAt: now,
+        createdAtMs: nowMs,
+      };
+
+      if (reactionType === 'sound') {
+        await ensureDefaultFunnySoundsSeeded(db);
+        const soundId = String(body.soundId || '').trim();
+        const soundSnap = soundId ? await db.collection('ppFunnySounds').doc(soundId).get() : null;
+        if (!soundSnap?.exists) return error('Funny sound not found.', 404);
+        const sound = normalizeFunnySoundDoc(soundSnap.id, soundSnap.data());
+        if (!sound.active) return error('This sound is disabled.', 400);
+        payload = {
+          ...payload,
+          soundId: sound.id,
+          soundName: sound.name,
+          emoji: sound.emoji,
+          audioUrl: sound.audioUrl,
+          synthPreset: sound.synthPreset,
+          volume: sound.volume,
+        };
+      } else {
+        const emoji = String(body.emoji || '😂').trim().slice(0, 12);
+        payload = {
+          ...payload,
+          emoji,
+          emojiId: String(body.emojiId || 'laugh').trim().slice(0, 32),
+          emojiLabel: String(body.emojiLabel || '').trim().slice(0, 32),
+          emojiAnim: String(body.emojiAnim || 'bounce').trim().slice(0, 24),
+        };
+      }
+
+      const eventId = `rx_${nowMs}_${randomUUID().slice(0, 6)}`;
+      const writes: Array<Promise<any>> = [
+        liveRef.collection('roomEvents').doc(eventId).set(payload),
+      ];
+      // Mirror to opponent live stream during 1v1 PK / Co-Host so both hosts & all viewers share emojis & funny sounds!
+      if (live.cohostSessionId) {
+        const pkSnap = await db.collection('ppLivePkSessions').doc(String(live.cohostSessionId)).get().catch(() => null);
+        const pk = pkSnap?.exists ? pkSnap.data() || {} : null;
+        if (pk && pk.status !== 'ended') {
+          const partnerLiveId =
+            String(pk.leftLiveId || '') === liveId
+              ? String(pk.rightLiveId || '')
+              : String(pk.leftLiveId || '');
+          if (partnerLiveId && partnerLiveId !== liveId) {
+            writes.push(
+              db.collection('ppLiveStreams').doc(partnerLiveId).collection('roomEvents').doc(eventId).set(payload).catch(() => undefined),
+            );
+          }
+        }
+      }
+      await Promise.all(writes);
+      return json({ ok: true, reaction: { id: eventId, ...payload, createdAt: now.toISOString() } });
+    } catch (e) {
+      return error(e instanceof Error ? e.message : 'Could not send live reaction.', 400);
+    }
   }],
   'POST /api/live/comment': [async (ctx) => {
     try {
@@ -6740,7 +6875,7 @@ export const handler = router({
         db.collection('ppUsers').doc(ownerUid).get(),
         getHostModeratorUidSet(db, ownerUid),
         callerUid && callerUid !== ownerUid ? getActiveHostBlock(db, ownerUid, callerUid) : Promise.resolve(null),
-        ref.collection('roomEvents').orderBy('createdAtMs', 'desc').limit(5).get().catch(() => ({ docs: [] as any[] })),
+        ref.collection('roomEvents').orderBy('createdAtMs', 'desc').limit(14).get().catch(() => ({ docs: [] as any[] })),
       ]);
       const latestEntry = events.empty
         ? null
@@ -6750,13 +6885,16 @@ export const handler = router({
             isModerator: modUids.has(String(events.docs[0].data()?.uid || '')),
           };
       const latestGifts = gifts.docs.map(d => ({ id:d.id, ...d.data(), createdAt:d.data().createdAt?.toDate?.()?.toISOString?.() || null }));
-      const recentLevelUps = (roomEventsSnap.docs || [])
-        .map((d: any) => ({
-          id: d.id,
-          ...d.data(),
-          createdAt: d.data().createdAt?.toDate?.()?.toISOString?.() || null,
-        }))
-        .filter((ev: any) => ev.type === 'level_up');
+      const mappedPartyRoomEvents = (roomEventsSnap.docs || []).map((d: any) => ({
+        id: d.id,
+        ...d.data(),
+        createdAt: d.data().createdAt?.toDate?.()?.toISOString?.() || null,
+      }));
+      const recentLevelUps = mappedPartyRoomEvents.filter((ev: any) => ev.type === 'level_up');
+      const partyReactionCutoff = Date.now() - 14000;
+      const recentReactions = mappedPartyRoomEvents
+        .filter((ev: any) => ev.type === 'reaction' && Number(ev.createdAtMs || 0) >= partyReactionCutoff)
+        .slice(0, 12);
       const hostProfile = hostSnap.data() || {};
       const members = presence.members;
       const hostMember = members.find((m: any) => m.isHost || m.uid === ownerUid);
@@ -6792,6 +6930,7 @@ export const handler = router({
         latestEntry,
         latestGifts,
         recentLevelUps,
+        recentReactions,
         latestNotice: room.latestNotice || null,
         moderatorUids: [...modUids],
         kickedUids,
@@ -7488,6 +7627,83 @@ export const handler = router({
       });
       return json({ sent: true, heartCount });
     } catch (e) { return error(e instanceof Error ? e.message : 'Could not send heart.', 500); }
+  }],
+  'POST /api/party/room/reaction': [async (ctx) => {
+    try {
+      const user = await verifiedUser(ctx);
+      const body = (ctx.body || {}) as {
+        roomId?: string;
+        reactionType?: 'emoji' | 'sound';
+        emoji?: string;
+        emojiId?: string;
+        emojiLabel?: string;
+        emojiAnim?: string;
+        soundId?: string;
+      };
+      const roomId = String(body.roomId || '').trim();
+      const reactionType = body.reactionType === 'sound' ? 'sound' : 'emoji';
+      if (!roomId) return error('Party room is required.', 400);
+      const { db } = await services();
+      const roomRef = db.collection('ppPartyRooms').doc(roomId);
+      const [roomSnap, userSnap] = await Promise.all([
+        roomRef.get(),
+        db.collection('ppUsers').doc(user.uid).get(),
+      ]);
+      if (!roomSnap.exists || roomSnap.data()?.status !== 'active') {
+        return error('Party room is not active.', 404);
+      }
+      const room = roomSnap.data() || {};
+      const profile = userSnap.data() || {};
+      const members = Array.isArray(room.members) ? room.members : [];
+      const me = members.find((m: any) => String(m?.uid || '') === user.uid);
+      const isHost = String(room.ownerUid || room.hostUid || '') === user.uid;
+      const now = new Date();
+      const nowMs = now.getTime();
+
+      let payload: Record<string, any> = {
+        type: 'reaction',
+        reactionType,
+        uid: user.uid,
+        name: String(profile.displayName || me?.name || user.name || 'Member'),
+        photoURL: String(profile.photoURL || me?.photoURL || ''),
+        isHost,
+        seat: isHost ? 'host' : typeof me?.seat === 'number' ? me.seat : null,
+        createdAt: now,
+        createdAtMs: nowMs,
+      };
+
+      if (reactionType === 'sound') {
+        await ensureDefaultFunnySoundsSeeded(db);
+        const soundId = String(body.soundId || '').trim();
+        const soundSnap = soundId ? await db.collection('ppFunnySounds').doc(soundId).get() : null;
+        if (!soundSnap?.exists) return error('Funny sound not found.', 404);
+        const sound = normalizeFunnySoundDoc(soundSnap.id, soundSnap.data());
+        if (!sound.active) return error('This sound is disabled.', 400);
+        payload = {
+          ...payload,
+          soundId: sound.id,
+          soundName: sound.name,
+          emoji: sound.emoji,
+          audioUrl: sound.audioUrl,
+          synthPreset: sound.synthPreset,
+          volume: sound.volume,
+        };
+      } else {
+        payload = {
+          ...payload,
+          emoji: String(body.emoji || '😂').trim().slice(0, 12),
+          emojiId: String(body.emojiId || 'laugh').trim().slice(0, 32),
+          emojiLabel: String(body.emojiLabel || '').trim().slice(0, 32),
+          emojiAnim: String(body.emojiAnim || 'bounce').trim().slice(0, 24),
+        };
+      }
+
+      const eventId = `prx_${nowMs}_${randomUUID().slice(0, 6)}`;
+      await roomRef.collection('roomEvents').doc(eventId).set(payload);
+      return json({ ok: true, reaction: { id: eventId, ...payload, createdAt: now.toISOString() } });
+    } catch (e) {
+      return error(e instanceof Error ? e.message : 'Could not send room reaction.', 400);
+    }
   }],
   'POST /api/party/wallet': [async (ctx) => {
     try {

@@ -54,6 +54,13 @@ import {
   syncDevicePushSubscriptionSilently,
 } from './lib/pushManager';
 import {
+  requestSystemPictureInPicture,
+  stopSyntheticPip,
+  syncAndroidLivePipState,
+} from './lib/pipManager';
+import LiveMiniPlayerDock from './components/LiveMiniPlayerDock';
+import GlobalKeyboardDock from './components/GlobalKeyboardDock';
+import {
   Home,
   Radio,
   ShoppingBag,
@@ -706,6 +713,8 @@ function App() {
   const [goLiveOpen, setGoLiveOpen] = useState(false);
   const [soloLiveTitle, setSoloLiveTitle] = useState('');
   const [liveExperience, setLiveExperience] = useState<'solo' | 'party' | 'viewer' | null>(null);
+  const [liveMinimized, setLiveMinimized] = useState(false);
+  const isLiveFullscreen = Boolean(liveExperience && !liveMinimized);
   const [viewerHost, setViewerHost] = useState<any>({id:'',name:'Pardais Member',title:'Pardais Party Live',level:0,vip:'',dp:'P'});
   const [profileVideoTab, setProfileVideoTab] = useState<'Public' | 'Private' | 'Liked' | 'Saved'>('Public');
   const [settingsOpen,setSettingsOpen]=useState(false);
@@ -1713,6 +1722,7 @@ function App() {
   const navBackRef = useRef({
     entryStage,
     liveExperience,
+    liveMinimized,
     deleteAccountOpen,
     pkBoostersOpen,
     superAdminOpen,
@@ -1741,6 +1751,7 @@ function App() {
   navBackRef.current = {
     entryStage,
     liveExperience,
+    liveMinimized,
     deleteAccountOpen,
     pkBoostersOpen,
     superAdminOpen,
@@ -1803,7 +1814,7 @@ function App() {
     if (s.achievementVaultOpen) { setAchievementVaultOpen(false); return true; }
     if (s.agencyCenterOpen) { setAgencyCenterOpen(false); return true; }
     if (s.coupleOpen) { setCoupleOpen(false); return true; }
-    if (s.liveExperience) { setLiveExperience(null); return true; }
+    if (s.liveExperience && !s.liveMinimized) { setLiveMinimized(true); return true; }
 
     if (s.active === 'Chat' && chatBackHandlerRef.current && chatBackHandlerRef.current()) {
       return true;
@@ -1824,7 +1835,7 @@ function App() {
     (entryStage === 'app' &&
       (active !== 'Home' ||
         chatThreadOpen ||
-        Boolean(liveExperience) ||
+        Boolean(isLiveFullscreen) ||
         deleteAccountOpen ||
         pkBoostersOpen ||
         superAdminOpen ||
@@ -1873,38 +1884,38 @@ function App() {
 
   // Brief peek on initial app entry, then auto-hide for full-screen immersion
   useEffect(() => {
-    if (entryStage !== 'app' || liveExperience) {
+    if (entryStage !== 'app' || isLiveFullscreen) {
       hideNavNow();
       return;
     }
     showNavTemporarily(2600);
-  }, [entryStage, liveExperience, hideNavNow, showNavTemporarily]);
+  }, [entryStage, isLiveFullscreen, hideNavNow, showNavTemporarily]);
 
   // Immediately hide navigation bar whenever any modal, settings, or chat thread opens
   useEffect(() => {
-    if (entryStage === 'app' && !liveExperience && hasModalOrSubUiOpen) {
+    if (entryStage === 'app' && !isLiveFullscreen && hasModalOrSubUiOpen) {
       hideNavNow();
     }
-  }, [entryStage, liveExperience, hasModalOrSubUiOpen, hideNavNow]);
+  }, [entryStage, isLiveFullscreen, hasModalOrSubUiOpen, hideNavNow]);
 
   const handleAppShellPointerDown = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
-    if (entryStage !== 'app' || liveExperience) return;
+    if (entryStage !== 'app' || isLiveFullscreen) return;
     navTapStartRef.current = {
       x: e.clientX,
       y: e.clientY,
       t: Date.now(),
       target: e.target,
     };
-  }, [entryStage, liveExperience]);
+  }, [entryStage, isLiveFullscreen]);
 
   const handleAppShellPointerUp = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
-    if (entryStage !== 'app' || liveExperience) return;
+    if (entryStage !== 'app' || isLiveFullscreen) return;
     const start = navTapStartRef.current;
     navTapStartRef.current = null;
     if (!start) return;
 
     const el = start.target instanceof Element ? start.target : null;
-    if (el?.closest('.bottom-nav')) {
+    if (el?.closest('.bottom-nav') || el?.closest('.pp-mini-player-dock')) {
       scheduleNavAutoHide(3600);
       return;
     }
@@ -1932,7 +1943,7 @@ function App() {
     // Light tap detection (< 12px movement, < 420ms)
     if (elapsed < 420) {
       const interactiveTarget = el?.closest(
-        'button, a, input, textarea, select, label, [role="button"], [contenteditable="true"], video, audio, .chat-composer, .pp-voice-rec-bar, .tt-action-rail, .tt-upload-btn'
+        'button, a, input, textarea, select, label, [role="button"], [contenteditable="true"], video, audio, .chat-composer, .pp-voice-rec-bar, .tt-action-rail, .tt-upload-btn, .pp-mini-player-dock'
       );
       if (!interactiveTarget) {
         if (navVisibleRef.current) {
@@ -1945,23 +1956,60 @@ function App() {
         hideNavNow();
       }
     }
-  }, [entryStage, liveExperience, hideNavNow, scheduleNavAutoHide, showNavTemporarily]);
+  }, [entryStage, isLiveFullscreen, hideNavNow, scheduleNavAutoHide, showNavTemporarily]);
 
   const handleAppShellFocusCapture = useCallback((e: React.FocusEvent<HTMLDivElement>) => {
-    if (entryStage !== 'app' || liveExperience) return;
+    if (entryStage !== 'app' || isLiveFullscreen) return;
     const target = e.target as Element | null;
     if (!target || target.closest('.bottom-nav') || target.closest('.pp-nav-reveal-zone')) return;
     if (target.matches('input, textarea, select, [contenteditable="true"]')) {
       if (navVisibleRef.current) hideNavNow();
     }
-  }, [entryStage, liveExperience, hideNavNow]);
+  }, [entryStage, isLiveFullscreen, hideNavNow]);
 
   const handleAppShellScrollCapture = useCallback((e: React.UIEvent<HTMLDivElement>) => {
-    if (entryStage !== 'app' || liveExperience) return;
+    if (entryStage !== 'app' || isLiveFullscreen) return;
     const target = e.target as Element | null;
     if (target?.closest('.bottom-nav')) return;
     if (navVisibleRef.current) hideNavNow();
-  }, [entryStage, liveExperience, hideNavNow]);
+  }, [entryStage, isLiveFullscreen, hideNavNow]);
+
+  // Keep Android APK Picture-in-Picture state synchronized with active Live/PK/Party session
+  useEffect(() => {
+    if (!liveExperience) {
+      setLiveMinimized(false);
+      syncAndroidLivePipState(false, '');
+      stopSyntheticPip();
+      return;
+    }
+    setLiveMinimized(false);
+    const activeTitle =
+      liveExperience === 'party'
+        ? activePartyTitle || 'Pardais Party Room'
+        : liveExperience === 'solo'
+          ? soloLiveTitle || 'Pardais Party Live'
+          : viewerHost?.title || viewerHost?.name || 'Pardais Party Live';
+    syncAndroidLivePipState(true, activeTitle);
+  }, [liveExperience, activePartyId, activePartyTitle, soloLiveTitle, viewerHost?.id, viewerHost?.title, viewerHost?.name]);
+
+  // Listen for Android APK PiP return events so expanding from OS mini-window restores full broadcast
+  useEffect(() => {
+    const onPipChange = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ active?: boolean }>).detail;
+      if (detail && detail.active === false && liveExperience) {
+        setLiveMinimized(false);
+      }
+    };
+    window.addEventListener('pardais:pip-change', onPipChange);
+    return () => window.removeEventListener('pardais:pip-change', onPipChange);
+  }, [liveExperience]);
+
+  const closeLiveExperience = useCallback(() => {
+    setLiveMinimized(false);
+    setLiveExperience(null);
+    syncAndroidLivePipState(false, '');
+    stopSyntheticPip();
+  }, []);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -3011,6 +3059,37 @@ function App() {
       noticeTimerRef.current = null;
     }, 2600);
   }, []);
+
+  const handlePopOutSystemPip = useCallback(async () => {
+    if (!liveExperience) return;
+    const activeTitle =
+      liveExperience === 'party'
+        ? activePartyTitle || 'Pardais Party Room'
+        : liveExperience === 'solo'
+          ? soloLiveTitle || 'Pardais Party Live'
+          : viewerHost?.title || viewerHost?.name || 'Pardais Party Live';
+    const activeSub =
+      liveExperience === 'party'
+        ? `Host: ${activePartyHost?.name || 'Party Host'} · Audio Live`
+        : liveExperience === 'solo'
+          ? 'Your broadcast is LIVE · Tap to return'
+          : `Watching ${viewerHost?.name || 'Host'} · Live`;
+    const res = await requestSystemPictureInPicture({
+      title: activeTitle,
+      subtitle: activeSub,
+      mode: liveExperience,
+      onReturnToApp: () => setLiveMinimized(false),
+    });
+    if (res.ok) {
+      notify(
+        res.method === 'android-pip'
+          ? 'Mini-window active! Switch apps freely & tap mini-window to return.'
+          : 'Floating Picture-in-Picture mini-window opened!',
+      );
+    } else {
+      notify('Broadcast minimized in-app! Audio stays live while you browse.');
+    }
+  }, [liveExperience, activePartyTitle, soloLiveTitle, viewerHost, activePartyHost, notify]);
 
   const handleGrantInitialMediaAccess = useCallback(async () => {
     setMediaOnboardingBusy(true);
@@ -4994,9 +5073,9 @@ function App() {
         (entryStage === 'app' ? ' in-app-shell' : '') +
         (lightTheme ? ' theme-light' : '') +
         (active === 'Reels' ? ' reels-mode' : '') +
-        (liveExperience ? ' live-active' : '') +
+        (isLiveFullscreen ? ' live-active' : '') +
         (active === 'Chat' && chatThreadOpen ? ' chat-thread-active' : '') +
-        (entryStage === 'app' && !liveExperience ? (navVisible ? ' nav-is-visible' : ' nav-is-hidden') : '')
+        (entryStage === 'app' && !isLiveFullscreen ? (navVisible ? ' nav-is-visible' : ' nav-is-hidden') : '')
       }
       onPointerDownCapture={handleAppShellPointerDown}
       onPointerUpCapture={handleAppShellPointerUp}
@@ -6821,12 +6900,113 @@ function App() {
           </section>
         </div>
       )}
-      {liveExperience && <div className="live-experience-backdrop">{liveExperience==='solo' ? <LiveBroadcast title={soloLiveTitle || 'Pardais Party Live'} onClose={()=>setLiveExperience(null)} onVisitProfile={(u)=>setSelectedPublicUser(u)} onOpenChat={()=>{setLiveExperience(null);setActive('Chat');}} notify={notify}/> : liveExperience==='viewer' ? <LiveViewerConnected live={viewerHost} onClose={()=>setLiveExperience(null)} onOpenWallet={()=>{setLiveExperience(null);setActive('Wallet');}} onVisitProfile={(u)=>setSelectedPublicUser(u)} onOpenChat={()=>{setLiveExperience(null);setActive('Chat');}} notify={notify}/> : <PartyRoomConnected roomId={activePartyId} roomTitle={activePartyTitle} layout={activePartyLayout} initialIsHost={activePartyIsHost} initialCoverUrl={activePartyCover} initialHost={activePartyHost} onClose={()=>setLiveExperience(null)} onOpenWallet={()=>{setLiveExperience(null);setActive('Wallet');}} onVisitProfile={(u)=>setSelectedPublicUser(u)} onOpenChat={()=>{setLiveExperience(null);setActive('Chat');}} notify={notify}/>}</div>}
+      {liveExperience && (
+        <div className={`live-experience-backdrop${liveMinimized ? ' is-minimized' : ''}`}>
+          {liveExperience === 'solo' ? (
+            <LiveBroadcast
+              title={soloLiveTitle || 'Pardais Party Live'}
+              onMinimize={() => {
+                setLiveMinimized(true);
+                notify('Live broadcast minimized — audio & stream stay active!');
+              }}
+              onClose={closeLiveExperience}
+              onVisitProfile={(u) => {
+                setLiveMinimized(true);
+                setSelectedPublicUser(u);
+              }}
+              onOpenChat={() => {
+                setLiveMinimized(true);
+                setActive('Chat');
+              }}
+              notify={notify}
+            />
+          ) : liveExperience === 'viewer' ? (
+            <LiveViewerConnected
+              live={viewerHost}
+              onMinimize={() => {
+                setLiveMinimized(true);
+                notify('Live stream minimized — audio stays active!');
+              }}
+              onClose={closeLiveExperience}
+              onOpenWallet={() => {
+                setLiveMinimized(true);
+                setActive('Wallet');
+              }}
+              onVisitProfile={(u) => {
+                setLiveMinimized(true);
+                setSelectedPublicUser(u);
+              }}
+              onOpenChat={() => {
+                setLiveMinimized(true);
+                setActive('Chat');
+              }}
+              notify={notify}
+            />
+          ) : (
+            <PartyRoomConnected
+              roomId={activePartyId}
+              roomTitle={activePartyTitle}
+              layout={activePartyLayout}
+              initialIsHost={activePartyIsHost}
+              initialCoverUrl={activePartyCover}
+              initialHost={activePartyHost}
+              onMinimize={() => {
+                setLiveMinimized(true);
+                notify('Party Room minimized — voice stays active!');
+              }}
+              onClose={closeLiveExperience}
+              onOpenWallet={() => {
+                setLiveMinimized(true);
+                setActive('Wallet');
+              }}
+              onVisitProfile={(u) => {
+                setLiveMinimized(true);
+                setSelectedPublicUser(u);
+              }}
+              onOpenChat={() => {
+                setLiveMinimized(true);
+                setActive('Chat');
+              }}
+              notify={notify}
+            />
+          )}
+        </div>
+      )}
+      {liveExperience && liveMinimized && (
+        <LiveMiniPlayerDock
+          mode={liveExperience}
+          title={
+            liveExperience === 'party'
+              ? activePartyTitle || 'Party Room'
+              : liveExperience === 'solo'
+                ? soloLiveTitle || 'My Live Broadcast'
+                : viewerHost?.title || viewerHost?.name || 'Live Broadcast'
+          }
+          subtitle={
+            liveExperience === 'party'
+              ? `Host: ${activePartyHost?.name || 'Party Host'} · Tap to expand`
+              : liveExperience === 'solo'
+                ? 'Broadcasting live · Tap to return'
+                : `Host: ${viewerHost?.name || 'Live Host'} · Tap to expand`
+          }
+          avatarUrl={
+            liveExperience === 'party'
+              ? activePartyHost?.photoURL || activePartyCover || ''
+              : liveExperience === 'solo'
+                ? profilePhoto || ''
+                : viewerHost?.host?.photoURL || viewerHost?.dp || ''
+          }
+          onExpand={() => setLiveMinimized(false)}
+          onPopOutPip={() => void handlePopOutSystemPip()}
+          onClose={closeLiveExperience}
+        />
+      )}
       <VoiceCallOverlay
         activeCall={activeVoiceCall}
         onUpdateCall={setActiveVoiceCall}
         notify={notify}
       />
+      <GlobalKeyboardDock />
       {entryStage === 'app' && !liveExperience && mediaOnboardingOpen && (
         <div
           className="pp-media-access-backdrop"

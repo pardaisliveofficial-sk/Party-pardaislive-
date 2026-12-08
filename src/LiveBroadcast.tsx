@@ -43,6 +43,9 @@ import {
   VideoOff,
   X,
   Zap,
+  Minimize2,
+  Smile,
+  Laugh,
 } from 'lucide-react';
 import { api, resolveMediaUrl } from './lib/apiClient';
 import { auth } from './firebase';
@@ -61,9 +64,16 @@ import RoomMusicDrawer, {
   type MusicPlaybackMode,
   type SharedMusicTrack,
 } from './components/RoomMusicDrawer';
+import RoomReactionDock, { type ReactionDockTab } from './components/RoomReactionDock';
+import {
+  playFunnySoundReaction,
+  type FunnySoundRecord,
+  type LiveDpEmojiItem,
+} from './lib/funnySoundPlayer';
 
 type Props = {
   title: string;
+  onMinimize?: () => void;
   onClose: () => void;
   notify: (message: string) => void;
   onVisitProfile?: (user: { uid: string; displayName?: string; photoURL?: string; username?: string }) => void;
@@ -95,7 +105,7 @@ type CohostInvite = {
   status: string;
 };
 
-export default function LiveBroadcast({ title, onClose, notify, onVisitProfile, onOpenChat }: Props) {
+export default function LiveBroadcast({ title, onMinimize, onClose, notify, onVisitProfile, onOpenChat }: Props) {
   useScreenWakeLock(true);
   const { keyboardOffset, stableHeight } = useKeyboardOffset(true);
   const commentInputRef = useRef<HTMLInputElement>(null);
@@ -133,6 +143,90 @@ export default function LiveBroadcast({ title, onClose, notify, onVisitProfile, 
   const [heartCount, setHeartCount] = useState(0);
   const [hearts, setHearts] = useState<number[]>([]);
   const [comments, setComments] = useState<any[]>([]);
+  const [reactionDockOpen, setReactionDockOpen] = useState(false);
+  const [reactionDockTab, setReactionDockTab] = useState<ReactionDockTab>('emoji');
+  const [hostLiveEmoji, setHostLiveEmoji] = useState<{ id: string; emoji: string; anim: string } | null>(null);
+  const [liveEmojiBurst, setLiveEmojiBurst] = useState<{ id: string; emoji: string; anim: string; senderName: string; senderPhoto?: string } | null>(null);
+  const [funnySoundToast, setFunnySoundToast] = useState<{ id: string; emoji: string; soundName: string; senderName: string } | null>(null);
+  const seenReactionIdsRef = useRef<Set<string>>(new Set());
+  const hostEmojiTimerRef = useRef<number | null>(null);
+  const burstEmojiTimerRef = useRef<number | null>(null);
+  const soundToastTimerRef = useRef<number | null>(null);
+
+  const showLiveEmojiLocal = (id: string, emoji: string, anim: string, senderUid: string, senderName: string, senderPhoto?: string) => {
+    const isHostSender = Boolean(senderUid && currentUidRef.current && senderUid === currentUidRef.current);
+    if (isHostSender) {
+      if (hostEmojiTimerRef.current) window.clearTimeout(hostEmojiTimerRef.current);
+      setHostLiveEmoji({ id, emoji, anim });
+      hostEmojiTimerRef.current = window.setTimeout(() => {
+        setHostLiveEmoji((curr) => (curr?.id === id ? null : curr));
+      }, 4600);
+    }
+    if (burstEmojiTimerRef.current) window.clearTimeout(burstEmojiTimerRef.current);
+    setLiveEmojiBurst({ id, emoji, anim, senderName, senderPhoto });
+    burstEmojiTimerRef.current = window.setTimeout(() => {
+      setLiveEmojiBurst((curr) => (curr?.id === id ? null : curr));
+    }, 4200);
+  };
+
+  const showLiveSoundLocal = (id: string, emoji: string, soundName: string, senderName: string, audioUrl?: string, synthPreset?: string, volume?: number, playAudio = true) => {
+    if (playAudio) {
+      playFunnySoundReaction({ audioUrl, synthPreset, volume });
+    }
+    if (soundToastTimerRef.current) window.clearTimeout(soundToastTimerRef.current);
+    setFunnySoundToast({ id, emoji, soundName, senderName });
+    soundToastTimerRef.current = window.setTimeout(() => {
+      setFunnySoundToast((curr) => (curr?.id === id ? null : curr));
+    }, 3400);
+  };
+
+  const sendLiveEmoji = async (item: LiveDpEmojiItem) => {
+    const uid = currentUidRef.current || auth.currentUser?.uid || '';
+    const senderName = profile?.displayName || profile?.username || 'Host';
+    const senderPhoto = profile?.photoURL || '';
+    const tempId = `local-lem-${Date.now()}`;
+    showLiveEmojiLocal(tempId, item.emoji, item.anim, uid, senderName, senderPhoto);
+    if (!liveIdRef.current) return;
+    try {
+      const firebaseToken = await auth.currentUser?.getIdToken();
+      if (!firebaseToken) return;
+      const res = await api.post('/api/live/reaction', {
+        firebaseToken,
+        liveId: liveIdRef.current,
+        reactionType: 'emoji',
+        emoji: item.emoji,
+        emojiAnim: item.anim,
+      });
+      if (res.data?.reaction?.id) seenReactionIdsRef.current.add(String(res.data.reaction.id));
+    } catch {
+      // keep optimistic display
+    }
+  };
+
+  const sendLiveFunnySound = async (sound: FunnySoundRecord) => {
+    const senderName = profile?.displayName || profile?.username || 'Host';
+    const tempId = `local-lsnd-${Date.now()}`;
+    showLiveSoundLocal(tempId, sound.emoji || '😂', sound.name, senderName, sound.audioUrl, sound.synthPreset, sound.volume, true);
+    if (!liveIdRef.current) return;
+    try {
+      const firebaseToken = await auth.currentUser?.getIdToken();
+      if (!firebaseToken) return;
+      const res = await api.post('/api/live/reaction', {
+        firebaseToken,
+        liveId: liveIdRef.current,
+        reactionType: 'sound',
+        soundId: sound.id,
+        soundName: sound.name,
+        emoji: sound.emoji || '😂',
+        audioUrl: sound.audioUrl || '',
+        synthPreset: sound.synthPreset || 'laugh',
+        volume: sound.volume ?? 0.9,
+      });
+      if (res.data?.reaction?.id) seenReactionIdsRef.current.add(String(res.data.reaction.id));
+    } catch {
+      // keep optimistic audio
+    }
+  };
   const [comment, setComment] = useState('');
   const [replyTo, setReplyTo] = useState<any>(null);
   const [editing, setEditing] = useState<any>(null);
@@ -808,6 +902,39 @@ export default function LiveBroadcast({ title, onClose, notify, onVisitProfile, 
             setLevelUpBanner(ev);
             window.setTimeout(() => setLevelUpBanner((curr: any) => (curr?.id === ev.id ? null : curr)), 6000);
             break;
+          }
+        }
+
+        const rxEvents = Array.isArray(d.recentReactions) ? d.recentReactions : [];
+        for (const rx of [...rxEvents].reverse()) {
+          const rxId = String(rx?.id || '');
+          if (!rxId || seenReactionIdsRef.current.has(rxId)) continue;
+          seenReactionIdsRef.current.add(rxId);
+          const createdMs = Number(rx.createdAtMs || 0);
+          if (createdMs > 0 && (createdMs < joinedAtMsRef.current - 2500 || Date.now() - createdMs > 12_000)) {
+            continue;
+          }
+          if (rx.reactionType === 'emoji') {
+            showLiveEmojiLocal(
+              rxId,
+              String(rx.emoji || '😂'),
+              String(rx.emojiAnim || 'pop'),
+              String(rx.senderUid || ''),
+              String(rx.senderName || 'Member'),
+              String(rx.senderPhoto || ''),
+            );
+          } else if (rx.reactionType === 'sound') {
+            const isSelf = currentUidRef.current && String(rx.senderUid || '') === currentUidRef.current;
+            showLiveSoundLocal(
+              rxId,
+              String(rx.emoji || '😂'),
+              String(rx.soundName || 'Funny Sound'),
+              String(rx.senderName || 'Member'),
+              String(rx.audioUrl || ''),
+              String(rx.synthPreset || 'laugh'),
+              Number(rx.volume ?? 0.9),
+              !isSelf,
+            );
           }
         }
       } catch {
@@ -1830,7 +1957,14 @@ export default function LiveBroadcast({ title, onClose, notify, onVisitProfile, 
       <header className="experience-top solo-host-top">
         <div className="pp-live-top-left">
           <div className="solo-host-identity pp-live-host">
-            <img src={resolveMediaUrl(profile.photoURL || '') || '/resources/pardais-party-app-icon.png'} alt="" referrerPolicy="no-referrer" />
+            <span className="pp-live-host-dp-wrap">
+              <img src={resolveMediaUrl(profile.photoURL || '') || '/resources/pardais-party-app-icon.png'} alt="" referrerPolicy="no-referrer" />
+              {hostLiveEmoji && (
+                <span className={`pp-seat-live-emoji is-${hostLiveEmoji.anim || 'pop'}`}>
+                  <span>{hostLiveEmoji.emoji}</span>
+                </span>
+              )}
+            </span>
             <div>
               <b>{profile.displayName || profile.username || 'Host'} <i>VIP {profile.vipLabel || profile.vipLevel || '—'}</i></b>
               <small>ID: {profile.publicId || profile.username || '—'} · Lv.{Number(profile.level ?? 0)}</small>
@@ -1858,6 +1992,17 @@ export default function LiveBroadcast({ title, onClose, notify, onVisitProfile, 
           >
             <Music2 size={17} />
           </button>
+          {onMinimize && (
+            <button
+              type="button"
+              className="solo-minimize-button"
+              onClick={onMinimize}
+              aria-label="Minimize live broadcast"
+              title="Minimize (broadcast stays live)"
+            >
+              <Minimize2 size={16} />
+            </button>
+          )}
           <button className="solo-exit-button" onClick={handleExitButtonTap} aria-label="Exit">
             <X />
           </button>
@@ -2409,6 +2554,30 @@ export default function LiveBroadcast({ title, onClose, notify, onVisitProfile, 
           <button
             type="button"
             className="pp-live-icon-btn"
+            onClick={() => {
+              setReactionDockTab('emoji');
+              setReactionDockOpen(true);
+            }}
+            aria-label="Live DP Emojis"
+            title="Live DP Emojis"
+          >
+            <Smile size={18} />
+          </button>
+          <button
+            type="button"
+            className="pp-live-icon-btn is-funny"
+            onClick={() => {
+              setReactionDockTab('sound');
+              setReactionDockOpen(true);
+            }}
+            aria-label="Funny Sound Reactions"
+            title="Funny Sounds"
+          >
+            <Laugh size={18} />
+          </button>
+          <button
+            type="button"
+            className="pp-live-icon-btn"
             onClick={() => void rotateCamera()}
             aria-label="Flip camera"
             title="Flip Camera"
@@ -2419,6 +2588,39 @@ export default function LiveBroadcast({ title, onClose, notify, onVisitProfile, 
           )}
         </div>
       </div>
+
+      {funnySoundToast && (
+        <div className="pp-funny-sound-toast" role="status" aria-live="polite">
+          <span className="pp-fst-emoji">{funnySoundToast.emoji}</span>
+          <span className="pp-fst-text">
+            <b>{funnySoundToast.senderName}</b> played <em>{funnySoundToast.soundName}</em>
+          </span>
+        </div>
+      )}
+      {liveEmojiBurst && (
+        <div className="pp-live-emoji-burst" role="status" aria-live="polite">
+          <span className="pp-leb-avatar">
+            {liveEmojiBurst.senderPhoto ? (
+              <img src={resolveMediaUrl(liveEmojiBurst.senderPhoto)} alt="" referrerPolicy="no-referrer" />
+            ) : (
+              liveEmojiBurst.senderName.slice(0, 1).toUpperCase()
+            )}
+            <span className={`pp-seat-live-emoji is-${liveEmojiBurst.anim || 'pop'}`}>
+              <span>{liveEmojiBurst.emoji}</span>
+            </span>
+          </span>
+          <b>{liveEmojiBurst.senderName}</b>
+        </div>
+      )}
+
+      <RoomReactionDock
+        open={reactionDockOpen}
+        initialTab={reactionDockTab}
+        onClose={() => setReactionDockOpen(false)}
+        onPickEmoji={(item) => void sendLiveEmoji(item)}
+        onPickSound={(sound) => void sendLiveFunnySound(sound)}
+        dpHint="Animates live over your Host DP & for all viewers!"
+      />
 
       {/* Solo Live Host Full-Song Music Drawer */}
       <RoomMusicDrawer

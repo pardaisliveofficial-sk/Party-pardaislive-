@@ -46,6 +46,12 @@ import RoomMusicDrawer, {
   type MusicPlaybackMode,
   type SharedMusicTrack,
 } from './components/RoomMusicDrawer';
+import RoomReactionDock, { type ReactionDockTab } from './components/RoomReactionDock';
+import {
+  playFunnySoundReaction,
+  type FunnySoundRecord,
+  type LiveDpEmojiItem,
+} from './lib/funnySoundPlayer';
 import {
   Mic,
   MicOff,
@@ -88,6 +94,9 @@ import {
   ExternalLink,
   Eraser,
   Sparkles,
+  Minimize2,
+  Smile,
+  Laugh,
 } from 'lucide-react';
 
 import bgMoonlightImg from './assets/images/party_bg_moonlight_1796032284245.jpg';
@@ -110,6 +119,7 @@ type Props = {
     level?: number;
     vipLabel?: string;
   };
+  onMinimize?: () => void;
   onClose: () => void;
   onOpenWallet: () => void;
   onVisitProfile?: (user: {
@@ -321,6 +331,7 @@ function SeatAvatarFrame({
   isModBadge,
   micMuted,
   isSpeaking,
+  liveEmoji,
 }: {
   frame: SeatFrameId;
   size: 'host' | 'seat' | 'preview';
@@ -330,6 +341,7 @@ function SeatAvatarFrame({
   isModBadge?: boolean;
   micMuted?: boolean;
   isSpeaking?: boolean;
+  liveEmoji?: { emoji: string; anim: string } | null;
 }) {
   const initial = (name || 'M').trim().slice(0, 1).toUpperCase() || 'M';
   return (
@@ -347,6 +359,14 @@ function SeatAvatarFrame({
           <img src={photoURL} alt={name || 'Participant'} referrerPolicy="no-referrer" />
         ) : (
           initial
+        )}
+        {liveEmoji && (
+          <span
+            className={`pp-seat-live-emoji is-${liveEmoji.anim || 'pop'}`}
+            aria-label={`Live emoji ${liveEmoji.emoji}`}
+          >
+            <span>{liveEmoji.emoji}</span>
+          </span>
         )}
       </span>
 
@@ -502,6 +522,7 @@ export default function PartyRoomConnected({
   initialIsHost,
   initialCoverUrl,
   initialHost,
+  onMinimize,
   onClose,
   onOpenWallet,
   onVisitProfile,
@@ -563,6 +584,111 @@ export default function PartyRoomConnected({
   const [liveRoomTitle, setLiveRoomTitle] = useState(roomTitle);
   const [roomCoverUrl, setRoomCoverUrl] = useState(initialCoverUrl || '');
   const [myProfile, setMyProfile] = useState<any>({});
+  const [reactionDockOpen, setReactionDockOpen] = useState(false);
+  const [reactionDockTab, setReactionDockTab] = useState<ReactionDockTab>('emoji');
+  const [activeSeatEmojis, setActiveSeatEmojis] = useState<Record<string, { id: string; emoji: string; anim: string }>>({});
+  const [floatingEmojiBurst, setFloatingEmojiBurst] = useState<{ id: string; emoji: string; anim: string; senderName: string; senderPhoto?: string } | null>(null);
+  const [funnySoundToast, setFunnySoundToast] = useState<{ id: string; emoji: string; soundName: string; senderName: string } | null>(null);
+  const seenReactionIdsRef = useRef<Set<string>>(new Set());
+  const seatEmojiTimersRef = useRef<Record<string, number>>({});
+  const soundToastTimerRef = useRef<number | null>(null);
+  const floatingEmojiTimerRef = useRef<number | null>(null);
+
+  const showSeatEmojiLocal = (uid: string, id: string, emoji: string, anim: string, senderName: string, senderPhoto?: string, isSeatedOrHost = true) => {
+    if (uid) {
+      if (seatEmojiTimersRef.current[uid]) {
+        window.clearTimeout(seatEmojiTimersRef.current[uid]);
+      }
+      setActiveSeatEmojis((prev) => ({ ...prev, [uid]: { id, emoji, anim } }));
+      seatEmojiTimersRef.current[uid] = window.setTimeout(() => {
+        setActiveSeatEmojis((prev) => {
+          if (prev[uid]?.id !== id) return prev;
+          const next = { ...prev };
+          delete next[uid];
+          return next;
+        });
+      }, 4600);
+    }
+    if (!isSeatedOrHost) {
+      if (floatingEmojiTimerRef.current) window.clearTimeout(floatingEmojiTimerRef.current);
+      setFloatingEmojiBurst({ id, emoji, anim, senderName, senderPhoto });
+      floatingEmojiTimerRef.current = window.setTimeout(() => {
+        setFloatingEmojiBurst((curr) => (curr?.id === id ? null : curr));
+      }, 4200);
+    }
+  };
+
+  const showFunnySoundLocal = (id: string, emoji: string, soundName: string, senderName: string, audioUrl?: string, synthPreset?: string, volume?: number, playAudio = true) => {
+    if (playAudio && speakerOnRef.current) {
+      playFunnySoundReaction({ audioUrl, synthPreset, volume });
+    }
+    if (soundToastTimerRef.current) window.clearTimeout(soundToastTimerRef.current);
+    setFunnySoundToast({ id, emoji, soundName, senderName });
+    soundToastTimerRef.current = window.setTimeout(() => {
+      setFunnySoundToast((curr) => (curr?.id === id ? null : curr));
+    }, 3400);
+  };
+
+  const sendRoomEmoji = async (item: LiveDpEmojiItem) => {
+    const uid = auth.currentUser?.uid || '';
+    const senderName = myProfile?.name || myProfile?.displayName || 'You';
+    const senderPhoto = myProfile?.photoURL || '';
+    const tempId = `local-em-${Date.now()}`;
+    const seatVal: 'host' | number | null = isHost ? 'host' : mySeat;
+    showSeatEmojiLocal(uid, tempId, item.emoji, item.anim, senderName, senderPhoto, seatVal !== null);
+    try {
+      const ft = await auth.currentUser?.getIdToken();
+      if (!ft) return;
+      const res = await api.post('/api/party/room/reaction', {
+        firebaseToken: ft,
+        roomId,
+        reactionType: 'emoji',
+        emoji: item.emoji,
+        emojiAnim: item.anim,
+        seat: seatVal,
+      });
+      if (res.data?.reaction?.id) {
+        seenReactionIdsRef.current.add(String(res.data.reaction.id));
+      }
+    } catch {
+      // keep optimistic animation
+    }
+  };
+
+  const sendRoomFunnySound = async (sound: FunnySoundRecord) => {
+    const senderName = myProfile?.name || myProfile?.displayName || 'You';
+    const tempId = `local-snd-${Date.now()}`;
+    showFunnySoundLocal(
+      tempId,
+      sound.emoji || '😂',
+      sound.name,
+      senderName,
+      sound.audioUrl,
+      sound.synthPreset,
+      sound.volume,
+      true,
+    );
+    try {
+      const ft = await auth.currentUser?.getIdToken();
+      if (!ft) return;
+      const res = await api.post('/api/party/room/reaction', {
+        firebaseToken: ft,
+        roomId,
+        reactionType: 'sound',
+        soundId: sound.id,
+        soundName: sound.name,
+        emoji: sound.emoji || '😂',
+        audioUrl: sound.audioUrl || '',
+        synthPreset: sound.synthPreset || 'laugh',
+        volume: sound.volume ?? 0.9,
+      });
+      if (res.data?.reaction?.id) {
+        seenReactionIdsRef.current.add(String(res.data.reaction.id));
+      }
+    } catch {
+      // keep optimistic audio playback
+    }
+  };
   const [hostProfile, setHostProfile] = useState<any>(() => initialHost || {});
   const [errorText, setErrorText] = useState('');
 
@@ -2029,6 +2155,47 @@ export default function PartyRoomConnected({
           }
         }
 
+        // Deduplicated live DP Emojis & Funny Sound Reactions across all room participants
+        const recentReactions = Array.isArray(state.data.recentReactions) ? state.data.recentReactions : [];
+        for (const rx of [...recentReactions].reverse()) {
+          const rxId = String(rx?.id || '');
+          if (!rxId || seenReactionIdsRef.current.has(rxId)) continue;
+          seenReactionIdsRef.current.add(rxId);
+          const createdMs = Number(rx.createdAtMs || 0);
+          if (createdMs > 0 && (createdMs < enteredRoomAtMsRef.current - 2500 || Date.now() - createdMs > 12_000)) {
+            continue;
+          }
+          if (rx.reactionType === 'emoji') {
+            const sUid = String(rx.senderUid || '');
+            const isHostOrSeat =
+              rx.seat === 'host' ||
+              typeof rx.seat === 'number' ||
+              (state.data.host?.uid && String(state.data.host.uid) === sUid) ||
+              serverMembers.some((m: any) => String(m.uid) === sUid && m.seat);
+            showSeatEmojiLocal(
+              sUid,
+              rxId,
+              String(rx.emoji || '😂'),
+              String(rx.emojiAnim || 'pop'),
+              String(rx.senderName || 'Member'),
+              String(rx.senderPhoto || ''),
+              isHostOrSeat,
+            );
+          } else if (rx.reactionType === 'sound') {
+            const isSelf = currentUid && String(rx.senderUid || '') === currentUid;
+            showFunnySoundLocal(
+              rxId,
+              String(rx.emoji || '😂'),
+              String(rx.soundName || 'Funny Sound'),
+              String(rx.senderName || 'Member'),
+              String(rx.audioUrl || ''),
+              String(rx.synthPreset || 'laugh'),
+              Number(rx.volume ?? 0.9),
+              !isSelf,
+            );
+          }
+        }
+
         // Deduplicated room moderation notice
         if (state.data.latestNotice?.id && !seenNoticeIds.current.has(state.data.latestNotice.id)) {
           const notice = state.data.latestNotice;
@@ -2915,6 +3082,17 @@ export default function PartyRoomConnected({
             <Eye />
             <span>{viewerCount}</span>
           </button>
+          {onMinimize && (
+            <button
+              type="button"
+              className="pr-minimize-btn"
+              aria-label="Minimize party room"
+              title="Minimize room (audio stays live)"
+              onClick={onMinimize}
+            >
+              <Minimize2 size={16} />
+            </button>
+          )}
           <button
             type="button"
             className="pr-close-btn"
@@ -3004,6 +3182,7 @@ export default function PartyRoomConnected({
             isHostBadge
             micMuted={resolvedHostMicMuted}
             isSpeaking={isHostSpeaking}
+            liveEmoji={rawHost.uid ? activeSeatEmojis[String(rawHost.uid)] || null : null}
           />
           <div className="pr-host-name-row">
             <b>{resolvedHostName}</b>
@@ -3060,6 +3239,7 @@ export default function PartyRoomConnected({
                       isModBadge={occIsMod}
                       micMuted={isMe ? !micOn : occupant.micOn === false}
                       isSpeaking={occSpeaking}
+                      liveEmoji={occupant.uid ? activeSeatEmojis[String(occupant.uid)] || null : null}
                     />
                     <div className={'pr-guest-box' + (isMe ? ' is-me' : '')}>
                       <b className="pr-guest-name">
@@ -3386,17 +3566,77 @@ export default function PartyRoomConnected({
             <Send size={16} />
           </button>
           {!commentFocused && (
-            <button
-              type="button"
-              className="pr-comment-heart-btn"
-              aria-label="Send heart"
-              onClick={(e) => spawnHeartAt(e.clientX, e.clientY)}
-            >
-              <Heart size={16} />
-            </button>
+            <>
+              <button
+                type="button"
+                className="pr-comment-react-btn"
+                aria-label="Live DP Emojis"
+                title="Live DP Emojis"
+                onClick={() => {
+                  setReactionDockTab('emoji');
+                  setReactionDockOpen(true);
+                }}
+              >
+                <Smile size={16} />
+              </button>
+              <button
+                type="button"
+                className="pr-comment-react-btn is-funny"
+                aria-label="Funny Sound Reactions"
+                title="Funny Sounds"
+                onClick={() => {
+                  setReactionDockTab('sound');
+                  setReactionDockOpen(true);
+                }}
+              >
+                <Laugh size={16} />
+              </button>
+              <button
+                type="button"
+                className="pr-comment-heart-btn"
+                aria-label="Send heart"
+                onClick={(e) => spawnHeartAt(e.clientX, e.clientY)}
+              >
+                <Heart size={16} />
+              </button>
+            </>
           )}
         </form>
       </div>
+
+      {/* Live Funny Sound Toast & Unseated Viewer DP Emoji Burst */}
+      {funnySoundToast && (
+        <div className="pp-funny-sound-toast" role="status" aria-live="polite">
+          <span className="pp-fst-emoji">{funnySoundToast.emoji}</span>
+          <span className="pp-fst-text">
+            <b>{funnySoundToast.senderName}</b> played <em>{funnySoundToast.soundName}</em>
+          </span>
+        </div>
+      )}
+      {floatingEmojiBurst && (
+        <div className="pp-live-emoji-burst" role="status" aria-live="polite">
+          <span className="pp-leb-avatar">
+            {floatingEmojiBurst.senderPhoto ? (
+              <img src={resolveMediaUrl(floatingEmojiBurst.senderPhoto)} alt="" referrerPolicy="no-referrer" />
+            ) : (
+              floatingEmojiBurst.senderName.slice(0, 1).toUpperCase()
+            )}
+            <span className={`pp-seat-live-emoji is-${floatingEmojiBurst.anim || 'pop'}`}>
+              <span>{floatingEmojiBurst.emoji}</span>
+            </span>
+          </span>
+          <b>{floatingEmojiBurst.senderName}</b>
+        </div>
+      )}
+
+      <RoomReactionDock
+        open={reactionDockOpen}
+        initialTab={reactionDockTab}
+        onClose={() => setReactionDockOpen(false)}
+        onPickEmoji={(item) => void sendRoomEmoji(item)}
+        onPickSound={(sound) => void sendRoomFunnySound(sound)}
+        dpHint={isHost || mySeat !== null ? 'Animates full-size right on your Seat DP!' : 'Animates live with your DP for everyone in room!'}
+      />
 
       {/* FIRST-TIME / REVOKED MICROPHONE PERMISSION DIALOG */}
       {permPromptOpen && (

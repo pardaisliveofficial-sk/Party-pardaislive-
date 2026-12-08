@@ -30,6 +30,7 @@ import { api, resolveMediaUrl } from './lib/apiClient';
 import { auth } from './firebase';
 import { VerifiedBadge } from './components/VerifiedBadge';
 import { realtimeClient } from './lib/realtimeClient';
+import { useKeyboardOffset } from './lib/useKeyboardOffset';
 import {
   ChatCameraModal,
   ChatLinkShareModal,
@@ -238,6 +239,10 @@ export default function ChatScreen({
   } | null>(null);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const composerInputRef = useRef<HTMLInputElement>(null);
+  const composerBlurTimerRef = useRef<number | null>(null);
+  const [composerFocused, setComposerFocused] = useState(false);
+  const { keyboardOffset: chatKbOffset } = useKeyboardOffset(Boolean(active));
   const galleryInputRef = useRef<HTMLInputElement>(null);
   const videoInputRef = useRef<HTMLInputElement>(null);
   const threadBodyRef = useRef<HTMLDivElement>(null);
@@ -917,6 +922,9 @@ export default function ChatScreen({
   const send = async () => {
     const trimmed = draft.trim();
     if (!active || !trimmed) return;
+    if (composerBlurTimerRef.current) window.clearTimeout(composerBlurTimerRef.current);
+    composerInputRef.current?.blur();
+    setComposerFocused(false);
     stopOwnTyping();
     setDraft('');
     setAttachOpen(false);
@@ -1788,60 +1796,76 @@ export default function ChatScreen({
             </button>
           </div>
         ) : (
-          <div className="chat-composer">
-            <button
-              type="button"
-              className={`pp-composer-icon-btn ${attachOpen ? 'active' : ''}`}
-              aria-label="Attachments"
-              onClick={() => setAttachOpen((o) => !o)}
+          <>
+            {composerFocused && chatKbOffset > 0 && <div className="pp-chat-composer-spacer" aria-hidden="true" />}
+            <div
+              className={`chat-composer ${composerFocused && chatKbOffset > 0 ? 'is-kb-floating' : ''}`}
+              style={composerFocused && chatKbOffset > 0 ? { bottom: `${chatKbOffset}px` } : undefined}
             >
-              <Paperclip size={18} />
-            </button>
-            <input
-              value={draft}
-              onChange={(e) => handleDraftChange(e.target.value)}
-              onFocus={() => setAttachOpen(false)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  e.preventDefault();
-                  void send();
-                }
-              }}
-              placeholder="Message, link, or voice note…"
-            />
-            {!draft.trim() && (
               <button
                 type="button"
-                className="pp-composer-icon-btn"
-                aria-label="Take photo with camera"
-                onClick={() => {
+                className={`pp-composer-icon-btn ${attachOpen ? 'active' : ''}`}
+                aria-label="Attachments"
+                onClick={() => setAttachOpen((o) => !o)}
+              >
+                <Paperclip size={18} />
+              </button>
+              <input
+                ref={composerInputRef}
+                value={draft}
+                onChange={(e) => handleDraftChange(e.target.value)}
+                onFocus={() => {
+                  if (composerBlurTimerRef.current) window.clearTimeout(composerBlurTimerRef.current);
                   setAttachOpen(false);
-                  setCameraOpen(true);
+                  setComposerFocused(true);
                 }}
-              >
-                <Camera size={18} />
-              </button>
-            )}
-            {draft.trim() ? (
-              <button
-                type="button"
-                className="chat-send-btn"
-                aria-label="Send message"
-                onClick={() => void send()}
-              >
-                <Send size={16} />
-              </button>
-            ) : (
-              <button
-                type="button"
-                className="chat-send-btn pp-mic-btn"
-                aria-label="Record voice note"
-                onClick={() => void startVoiceRecording()}
-              >
-                <Mic size={17} />
-              </button>
-            )}
-          </div>
+                onBlur={() => {
+                  if (composerBlurTimerRef.current) window.clearTimeout(composerBlurTimerRef.current);
+                  composerBlurTimerRef.current = window.setTimeout(() => setComposerFocused(false), 120);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    void send();
+                  }
+                }}
+                placeholder="Message, link, or voice note…"
+              />
+              {!draft.trim() && (
+                <button
+                  type="button"
+                  className="pp-composer-icon-btn"
+                  aria-label="Take photo with camera"
+                  onClick={() => {
+                    setAttachOpen(false);
+                    setCameraOpen(true);
+                  }}
+                >
+                  <Camera size={18} />
+                </button>
+              )}
+              {draft.trim() ? (
+                <button
+                  type="button"
+                  className="chat-send-btn"
+                  aria-label="Send message"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => void send()}
+                >
+                  <Send size={16} />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="chat-send-btn pp-mic-btn"
+                  aria-label="Record voice note"
+                  onClick={() => void startVoiceRecording()}
+                >
+                  <Mic size={16} />
+                </button>
+              )}
+            </div>
+          </>
         )}
       </section>
     );

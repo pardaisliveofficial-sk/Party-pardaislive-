@@ -26,6 +26,7 @@ import {
 } from 'lucide-react';
 import { api } from './lib/apiClient';
 import { auth } from './firebase';
+import { useKeyboardOffset } from './lib/useKeyboardOffset';
 
 type Reel = {
   id: string;
@@ -152,6 +153,11 @@ export default function ReelsScreen({
   const [commentText, setCommentText] = useState('');
   const [replyTo, setReplyTo] = useState<ReelComment | null>(null);
   const [commentsLoading, setCommentsLoading] = useState(false);
+
+  const reelCommentInputRef = useRef<HTMLInputElement>(null);
+  const reelCommentBlurRef = useRef<number | null>(null);
+  const [reelCommentFocused, setReelCommentFocused] = useState(false);
+  const { keyboardOffset: reelKbOffset } = useKeyboardOffset(Boolean(commentReel));
 
   const loadFeed = async (mode: FeedTab = feedMode) => {
     setLoadingFeed(true);
@@ -669,19 +675,24 @@ export default function ReelsScreen({
 
   const postComment = async () => {
     if (!commentReel || !commentText.trim()) return;
+    const textToPost = commentText.trim();
+    const activeReplyId = replyTo?.id || '';
+    if (reelCommentBlurRef.current) window.clearTimeout(reelCommentBlurRef.current);
+    reelCommentInputRef.current?.blur();
+    setReelCommentFocused(false);
+    setCommentText('');
+    setReplyTo(null);
     try {
-      const mentions = Array.from(commentText.matchAll(/@([a-zA-Z0-9_.]+)/g))
+      const mentions = Array.from(textToPost.matchAll(/@([a-zA-Z0-9_.]+)/g))
         .map((m) => m[1])
         .slice(0, 10);
       await api.post('/api/reels/comment', {
         ...(await tokenBody()),
         reelId: commentReel.id,
-        text: commentText,
-        replyTo: replyTo?.id || '',
+        text: textToPost,
+        replyTo: activeReplyId,
         mentions,
       });
-      setCommentText('');
-      setReplyTo(null);
       await openComments(commentReel);
       setReels((v) =>
         v.map((item) =>
@@ -1592,16 +1603,27 @@ export default function ReelsScreen({
               </div>
             )}
 
+            {reelCommentFocused && reelKbOffset > 0 && <div className="pp-reel-comment-spacer" aria-hidden="true" />}
             <form
-              className="tt-comment-form"
+              className={`tt-comment-form ${reelCommentFocused && reelKbOffset > 0 ? 'is-kb-floating' : ''}`}
+              style={reelCommentFocused && reelKbOffset > 0 ? { bottom: `${reelKbOffset}px` } : undefined}
               onSubmit={(e) => {
                 e.preventDefault();
                 void postComment();
               }}
             >
               <input
+                ref={reelCommentInputRef}
                 value={commentText}
                 onChange={(e) => setCommentText(e.target.value)}
+                onFocus={() => {
+                  if (reelCommentBlurRef.current) window.clearTimeout(reelCommentBlurRef.current);
+                  setReelCommentFocused(true);
+                }}
+                onBlur={() => {
+                  if (reelCommentBlurRef.current) window.clearTimeout(reelCommentBlurRef.current);
+                  reelCommentBlurRef.current = window.setTimeout(() => setReelCommentFocused(false), 120);
+                }}
                 placeholder={
                   replyTo
                     ? `Reply to ${replyTo.name || 'member'}…`
@@ -1614,6 +1636,7 @@ export default function ReelsScreen({
                 className="tt-comment-send"
                 disabled={!commentText.trim()}
                 aria-label="Post comment"
+                onMouseDown={(e) => e.preventDefault()}
               >
                 <Send size={17} />
               </button>

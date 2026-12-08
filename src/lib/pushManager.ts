@@ -261,13 +261,36 @@ export function showNativeBrowserNotification(
   body: string,
   tagOrMeta?: string | NativeNotificationMeta,
 ) {
-  if (typeof window === 'undefined' || !('Notification' in window)) return;
-  if (Notification.permission !== 'granted') return;
+  if (typeof window === 'undefined') return;
 
   const meta: NativeNotificationMeta =
     typeof tagOrMeta === 'string' ? { tag: tagOrMeta } : tagOrMeta || {};
 
-  // Show real OS notification tray banner whenever app is hidden OR explicitly requested (e.g. Android outside banner)
+  // 1. Native Android APK / Play Store OS Notification Tray (works outside app & over other apps!)
+  try {
+    const bridge = (window as unknown as {
+      PardaisAndroidBridge?: {
+        showSystemNotification?: (t: string, b: string, tag?: string, at?: string, atg?: string) => boolean;
+      };
+    }).PardaisAndroidBridge;
+    if (bridge && typeof bridge.showSystemNotification === 'function') {
+      const delivered = bridge.showSystemNotification(
+        title || 'Pardais Party',
+        body || '',
+        meta.tag || 'pardais-realtime',
+        meta.actionType || 'notifications',
+        meta.actionTarget || '',
+      );
+      if (delivered) return;
+    }
+  } catch {
+    // continue to Web/PWA OS notification
+  }
+
+  if (!('Notification' in window)) return;
+  if (Notification.permission !== 'granted') return;
+
+  // Show real OS notification tray banner whenever app is hidden OR explicitly requested (e.g. out-of-app / device push active)
   if (!document.hidden && !meta.allowWhileVisible) return;
 
   const actionType = String(meta.actionType || 'notifications').toLowerCase();

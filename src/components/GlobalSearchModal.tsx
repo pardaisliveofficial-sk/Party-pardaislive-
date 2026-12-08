@@ -200,8 +200,15 @@ export function GlobalSearchModal({
           <input
             autoFocus
             type="search"
+            enterKeyHint="search"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                (e.currentTarget as HTMLInputElement).blur();
+              }
+            }}
             placeholder="Search by name, @username, or ID…"
           />
           {query && (

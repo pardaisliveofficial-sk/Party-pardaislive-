@@ -27,6 +27,11 @@ for (const permission of [
   'android.permission.MODIFY_AUDIO_SETTINGS',
   'android.permission.BLUETOOTH_CONNECT',
   'android.permission.BLUETOOTH',
+  'android.permission.POST_NOTIFICATIONS',
+  'android.permission.VIBRATE',
+  'android.permission.WAKE_LOCK',
+  'android.permission.FOREGROUND_SERVICE',
+  'android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK',
 ]) {
   if (!manifest.includes(`android:name="${permission}"`)) {
     manifest = manifest.replace(/<manifest\b[^>]*>/, match => `${match}\n    <uses-permission android:name="${permission}" />`);
@@ -40,21 +45,63 @@ for (const feature of [
     manifest = manifest.replace(/<manifest\b[^>]*>/, match => `${match}\n    <uses-feature android:name="${feature}" android:required="false" />`);
   }
 }
+// Enable Android Picture-in-Picture (PiP) on MainActivity so broadcasts stay alive in a mini-window when opening another app/notification
+manifest = manifest.replace(/<activity\b([^>]*android:name="[^"]*MainActivity"[^>]*)>/, (fullTag, attrs) => {
+  let updated = fullTag;
+  if (!attrs.includes('android:supportsPictureInPicture')) {
+    updated = updated.replace('<activity', '<activity android:supportsPictureInPicture="true"');
+  }
+  if (!attrs.includes('android:resizeableActivity')) {
+    updated = updated.replace('<activity', '<activity android:resizeableActivity="true"');
+  }
+  if (attrs.includes('android:configChanges=')) {
+    updated = updated.replace(/android:configChanges="([^"]*)"/, (_m, existing) => {
+      const parts = new Set(String(existing).split('|').map(s => s.trim()).filter(Boolean));
+      for (const req of ['orientation', 'keyboardHidden', 'keyboard', 'screenSize', 'smallestScreenSize', 'screenLayout', 'locale']) {
+        parts.add(req);
+      }
+      return `android:configChanges="${Array.from(parts).join('|')}"`;
+    });
+  } else {
+    updated = updated.replace('<activity', '<activity android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|screenLayout|locale"');
+  }
+  if (!attrs.includes('android:windowSoftInputMode')) {
+    updated = updated.replace('<activity', '<activity android:windowSoftInputMode="adjustNothing"');
+  } else {
+    updated = updated.replace(/android:windowSoftInputMode="[^"]*"/, 'android:windowSoftInputMode="adjustNothing"');
+  }
+  return updated;
+});
 fs.writeFileSync(manifestPath, manifest);
 
 // Ensure Android MainActivity:
-// 1) Explicitly registers FirebaseAuthenticationPlugin BEFORE super.onCreate so Android APK & Play Store AAB
-//    NEVER fail with "FirebaseAuthentication is not implemented on android".
-// 2) Proactively requests runtime RECORD_AUDIO / CAMERA permissions for Agora voice & live streaming.
+// 1) Registers FirebaseAuthenticationPlugin BEFORE super.onCreate.
+// 2) Requests runtime RECORD_AUDIO, CAMERA, and Android 13+ POST_NOTIFICATIONS permissions.
+// 3) Exposes window.PardaisAndroidBridge for native OS Device Notifications + Picture-in-Picture mini-window!
 const mainActivityPath = path.resolve('android/app/src/main/java/com/pardaisparty/app/MainActivity.java');
 if (fs.existsSync(mainActivityPath)) {
   const mainActivitySource = `package com.pardaisparty.app;
 
 import android.Manifest;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.PictureInPictureParams;
+import android.content.Context;
+import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.content.res.Configuration;
+import android.graphics.Rect;
+import android.os.Build;
 import android.os.Bundle;
+import android.util.Rational;
+import android.view.View;
+import android.webkit.JavascriptInterface;
 import androidx.core.app.ActivityCompat;
+import androidx.core.app.NotificationCompat;
 import androidx.core.content.ContextCompat;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowInsetsCompat;
 import com.getcapacitor.BridgeActivity;
 import io.capawesome.capacitorjs.plugins.firebase.authentication.FirebaseAuthenticationPlugin;
 import java.util.ArrayList;
@@ -62,12 +109,73 @@ import java.util.List;
 
 public class MainActivity extends BridgeActivity {
     private static final int MEDIA_PERMISSION_REQ_CODE = 1042;
+    private static final String NOTIF_CHANNEL_ID = "pardais_party_alerts";
+    private volatile boolean liveSessionActive = false;
+    private volatile String liveSessionTitle = "Pardais Party Live";
+    private int lastReportedKbDp = -1;
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(FirebaseAuthenticationPlugin.class);
         super.onCreate(savedInstanceState);
+        createAlertNotificationChannel();
         ensureRuntimeMediaPermissions();
+        if (this.bridge != null && this.bridge.getWebView() != null) {
+            this.bridge.getWebView().addJavascriptInterface(new PardaisAndroidBridge(), "PardaisAndroidBridge");
+        }
+        setupKeyboardHeightObserver();
+    }
+
+    private void emitKeyboardHeightToWeb(int kbPx) {
+        final float density = getResources().getDisplayMetrics().density;
+        final int kbDp = kbPx > 0 && density > 0f ? Math.round(kbPx / density) : 0;
+        if (kbDp == lastReportedKbDp) return;
+        lastReportedKbDp = kbDp;
+        if (this.bridge != null && this.bridge.getWebView() != null) {
+            final String js = "window.__PP_NATIVE_KB_HEIGHT__=" + kbDp
+                + ";document.documentElement.style.setProperty('--pp-kb-offset','" + kbDp + "px');"
+                + "window.dispatchEvent(new CustomEvent('pardais:keyboard-height',{detail:{height:" + kbDp + "}}));";
+            runOnUiThread(() -> this.bridge.getWebView().evaluateJavascript(js, null));
+        }
+    }
+
+    private void setupKeyboardHeightObserver() {
+        final View decor = getWindow() != null ? getWindow().getDecorView() : null;
+        if (decor == null) return;
+        ViewCompat.setOnApplyWindowInsetsListener(decor, (v, insets) -> {
+            int imeBottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom;
+            int navBottom = insets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom;
+            int effective = Math.max(0, imeBottom - navBottom);
+            emitKeyboardHeightToWeb(effective > 80 ? effective : 0);
+            return ViewCompat.onApplyWindowInsets(v, insets);
+        });
+        decor.getViewTreeObserver().addOnGlobalLayoutListener(() -> {
+            Rect r = new Rect();
+            decor.getWindowVisibleDisplayFrame(r);
+            int totalH = decor.getRootView().getHeight();
+            int diff = totalH - r.bottom;
+            if (diff > totalH * 0.16) {
+                emitKeyboardHeightToWeb(diff);
+            } else if (lastReportedKbDp > 0 && diff < totalH * 0.1) {
+                emitKeyboardHeightToWeb(0);
+            }
+        });
+    }
+
+    private void createAlertNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            NotificationChannel channel = new NotificationChannel(
+                NOTIF_CHANNEL_ID,
+                "Pardais Party Alerts",
+                NotificationManager.IMPORTANCE_HIGH
+            );
+            channel.setDescription("Live broadcasts, Party rooms, messages, gifts and account alerts.");
+            channel.enableVibration(true);
+            NotificationManager manager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (manager != null) {
+                manager.createNotificationChannel(channel);
+            }
+        }
     }
 
     private void ensureRuntimeMediaPermissions() {
@@ -78,8 +186,92 @@ public class MainActivity extends BridgeActivity {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             needed.add(Manifest.permission.CAMERA);
         }
+        if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            needed.add(Manifest.permission.POST_NOTIFICATIONS);
+        }
         if (!needed.isEmpty()) {
             ActivityCompat.requestPermissions(this, needed.toArray(new String[0]), MEDIA_PERMISSION_REQ_CODE);
+        }
+    }
+
+    private boolean triggerNativePictureInPicture() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && getPackageManager().hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
+            try {
+                PictureInPictureParams.Builder builder = new PictureInPictureParams.Builder()
+                    .setAspectRatio(new Rational(9, 16));
+                enterPictureInPictureMode(builder.build());
+                return true;
+            } catch (Exception ignored) {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    @Override
+    protected void onUserLeaveHint() {
+        super.onUserLeaveHint();
+        if (liveSessionActive) {
+            triggerNativePictureInPicture();
+        }
+    }
+
+    @Override
+    public void onPictureInPictureModeChanged(boolean isInPictureInPictureMode, Configuration newConfig) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig);
+        if (this.bridge != null && this.bridge.getWebView() != null) {
+            final String js = "window.dispatchEvent(new CustomEvent('pardais:pip-change',{detail:{inPip:" + (isInPictureInPictureMode ? "true" : "false") + "}}));";
+            runOnUiThread(() -> this.bridge.getWebView().evaluateJavascript(js, null));
+        }
+    }
+
+    private class PardaisAndroidBridge {
+        @JavascriptInterface
+        public void setLiveSessionActive(boolean active, String title) {
+            liveSessionActive = active;
+            if (title != null && !title.trim().isEmpty()) {
+                liveSessionTitle = title.trim();
+            }
+        }
+
+        @JavascriptInterface
+        public boolean enterPictureInPicture() {
+            final boolean[] ok = new boolean[]{false};
+            runOnUiThread(() -> ok[0] = triggerNativePictureInPicture());
+            return true;
+        }
+
+        @JavascriptInterface
+        public boolean showSystemNotification(String title, String body, String tag, String actionType, String actionTarget) {
+            try {
+                if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                    return false;
+                }
+                Intent intent = new Intent(MainActivity.this, MainActivity.class);
+                intent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                PendingIntent pi = PendingIntent.getActivity(
+                    MainActivity.this,
+                    (int) (System.currentTimeMillis() & 0xffff),
+                    intent,
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE : PendingIntent.FLAG_UPDATE_CURRENT
+                );
+                NotificationCompat.Builder builder = new NotificationCompat.Builder(MainActivity.this, NOTIF_CHANNEL_ID)
+                    .setSmallIcon(getApplicationInfo().icon)
+                    .setContentTitle(title != null && !title.isEmpty() ? title : "Pardais Party")
+                    .setContentText(body != null ? body : "")
+                    .setPriority(NotificationCompat.PRIORITY_HIGH)
+                    .setAutoCancel(true)
+                    .setDefaults(NotificationCompat.DEFAULT_ALL)
+                    .setContentIntent(pi);
+                NotificationManager manager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                if (manager != null) {
+                    manager.notify((tag != null ? tag.hashCode() : (int) System.currentTimeMillis()), builder.build());
+                    return true;
+                }
+            } catch (Exception ignored) {
+                return false;
+            }
+            return false;
         }
     }
 }

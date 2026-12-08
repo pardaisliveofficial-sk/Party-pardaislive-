@@ -36,6 +36,7 @@ import {
   Unlock,
   Users,
   Video,
+  Volume2,
   Wallet,
   X,
   Zap,
@@ -45,6 +46,8 @@ import { api } from '../lib/apiClient';
 import { isSuperAdminEmail } from '../lib/superAdmin';
 import GiftManagementStudio from './GiftManagementStudio';
 import EntryEffectStudio, { type AdminEntryEffectRecord } from './EntryEffectStudio';
+import FunnySoundStudio from './FunnySoundStudio';
+import type { FunnySoundRecord } from '../lib/funnySoundPlayer';
 import { COUNTRY_OPTIONS, LANGUAGE_OPTIONS, countryCodeToFlag } from '../lib/localeCatalog';
 
 type AdminTab =
@@ -59,6 +62,7 @@ type AdminTab =
   | 'agencies'
   | 'gifts'
   | 'entry_effects'
+  | 'funny_sounds'
   | 'levels'
   | 'ads'
   | 'kyc_payouts'
@@ -86,6 +90,7 @@ const TABS: { id: AdminTab; label: string; icon: typeof LayoutDashboard }[] = [
   { id: 'agencies', label: 'Agencies', icon: Building2 },
   { id: 'gifts', label: 'Gifts', icon: Gift },
   { id: 'entry_effects', label: 'Entry Effects', icon: Crown },
+  { id: 'funny_sounds', label: 'Funny Sounds', icon: Volume2 },
   { id: 'kyc_payouts', label: 'KYC & Payouts', icon: ShieldCheck },
   { id: 'settings', label: 'App Settings', icon: Settings },
   { id: 'apis', label: 'APIs', icon: KeyRound },
@@ -186,9 +191,10 @@ export function SuperAdminPanel({ onClose, onConfigUpdated, notify }: Props) {
   const [agencies, setAgencies] = useState<any[]>([]);
   const [newAgency, setNewAgency] = useState({ name: '', code: '', initials: '', type: 'Coin Seller', whatsapp: '' });
 
-  // Gifts & Entry Effects
+  // Gifts, Entry Effects & Funny Sounds
   const [gifts, setGifts] = useState<any[]>([]);
   const [entryEffects, setEntryEffects] = useState<AdminEntryEffectRecord[]>([]);
+  const [funnySounds, setFunnySounds] = useState<FunnySoundRecord[]>([]);
 
   // Stories & Moderation Reports
   const [storiesList, setStoriesList] = useState<any[]>([]);
@@ -353,6 +359,9 @@ export function SuperAdminPanel({ onClose, onConfigUpdated, notify }: Props) {
         } else if (targetTab === 'entry_effects') {
           const res = await adminPost('/api/super-admin/entry-effects/list');
           setEntryEffects(Array.isArray(res.data?.effects) ? res.data.effects : []);
+        } else if (targetTab === 'funny_sounds') {
+          const res = await adminPost('/api/super-admin/funny-sounds/list');
+          setFunnySounds(Array.isArray(res.data?.sounds) ? res.data.sounds : []);
         } else if (targetTab === 'stories_reports') {
           const [sRes, rRes] = await Promise.all([
             adminPost('/api/super-admin/stories/list'),
@@ -1977,6 +1986,16 @@ export function SuperAdminPanel({ onClose, onConfigUpdated, notify }: Props) {
               effects={entryEffects}
               adminPost={adminPost}
               onReload={() => loadTab('entry_effects')}
+              notify={notify}
+            />
+          )}
+
+          {/* ==================== 7B2. FUNNY SOUNDS STUDIO ==================== */}
+          {tab === 'funny_sounds' && (
+            <FunnySoundStudio
+              sounds={funnySounds}
+              adminPost={adminPost}
+              onReload={() => loadTab('funny_sounds')}
               notify={notify}
             />
           )}

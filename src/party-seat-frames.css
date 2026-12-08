@@ -18,9 +18,9 @@
   position: relative !important;
   width: 100% !important;
   max-width: 560px !important;
-  height: 100dvh !important;
-  min-height: 100dvh !important;
-  max-height: 100dvh !important;
+  height: var(--pp-stable-h, 100svh) !important;
+  min-height: var(--pp-stable-h, 100svh) !important;
+  max-height: var(--pp-stable-h, 100svh) !important;
   margin: 0 auto !important;
   display: flex !important;
   flex-direction: column !important;
@@ -1060,14 +1060,15 @@
   position: fixed !important;
   left: 0 !important;
   right: 0 !important;
-  z-index: 1150 !important;
+  z-index: 1350 !important;
   max-width: 560px !important;
   margin: 0 auto !important;
   padding: 8px 10px !important;
-  background: rgba(10, 12, 26, 0.96) !important;
-  border-top: 1px solid rgba(255, 255, 255, 0.2) !important;
-  box-shadow: 0 -8px 28px rgba(0, 0, 0, 0.68) !important;
-  transition: bottom 120ms ease-out !important;
+  background: rgba(10, 12, 26, 0.98) !important;
+  border-top: 1px solid rgba(250, 204, 21, 0.45) !important;
+  box-shadow: 0 -10px 30px rgba(0, 0, 0, 0.72) !important;
+  will-change: bottom;
+  transition: bottom 90ms ease-out !important;
 }
 
 .pr-comment-reply-bar {

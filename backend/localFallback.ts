@@ -261,6 +261,8 @@ const CRITICAL_TOP_COLLECTIONS = new Set([
   'ppGiftMedia',
   'ppEntryEffects',
   'ppEntryEffectMedia',
+  'ppFunnySounds',
+  'ppFunnySoundMedia',
   'ppStoreCatalog',
   'ppAgencies',
   'ppAds',

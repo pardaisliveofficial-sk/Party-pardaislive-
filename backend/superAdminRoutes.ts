@@ -36,6 +36,11 @@ import {
   ensureDefaultEntryEffectsSeeded,
   normalizeEntryEffectDoc,
 } from './entryEffectCatalog.ts';
+import {
+  clampSoundVolume,
+  ensureDefaultFunnySoundsSeeded,
+  normalizeFunnySoundDoc,
+} from './funnySoundCatalog.ts';
 
 export const SUPER_ADMIN_EMAILS = new Set<string>([
   'saifkhokhar657@gmail.com',
@@ -322,6 +327,21 @@ export function createSuperAdminRoutes({ verifiedUser, services, databaseId }: D
         return json({ effects });
       } catch (e) {
         return error(e instanceof Error ? e.message : 'Could not load entry effects.', 500);
+      }
+    }],
+
+    'GET /api/funny-sounds/catalog': [async () => {
+      try {
+        const { db } = await services();
+        await ensureDefaultFunnySoundsSeeded(db);
+        const snap = await db.collection('ppFunnySounds').limit(120).get();
+        const sounds = snap.docs
+          .map((d: any) => normalizeFunnySoundDoc(d.id, d.data()))
+          .filter((item: any) => item.active !== false)
+          .sort((a: any, b: any) => a.displayOrder - b.displayOrder || a.name.localeCompare(b.name));
+        return json({ sounds });
+      } catch (e) {
+        return error(e instanceof Error ? e.message : 'Could not load funny sounds.', 500);
       }
     }],
 
@@ -1663,6 +1683,82 @@ export function createSuperAdminRoutes({ verifiedUser, services, databaseId }: D
         const { db } = await services();
         await db.collection('ppEntryEffects').doc(id).delete();
         await logAudit(db, admin, 'entry_effect_delete', id, `Deleted entry effect ${id}`);
+        return json({ ok: true, id });
+      } catch (e) {
+        return handleAdminError(e);
+      }
+    }],
+
+    // ==================== FUNNY SOUND REACTIONS STUDIO (EDITABLE AUDIO) ====================
+    'POST /api/super-admin/funny-sounds/list': [async (ctx) => {
+      try {
+        await requireSuperAdmin(ctx);
+        const { db } = await services();
+        await ensureDefaultFunnySoundsSeeded(db);
+        const snap = await db.collection('ppFunnySounds').limit(150).get();
+        const sounds = snap.docs
+          .map((d: any) => normalizeFunnySoundDoc(d.id, d.data()))
+          .sort((a: any, b: any) => a.displayOrder - b.displayOrder || a.name.localeCompare(b.name));
+        return json({ sounds });
+      } catch (e) {
+        return handleAdminError(e);
+      }
+    }],
+
+    'POST /api/super-admin/funny-sounds/save': [async (ctx) => {
+      try {
+        const admin = await requireSuperAdmin(ctx);
+        const body = (ctx.body || {}) as Record<string, any>;
+        const name = String(body.name || '').trim().slice(0, 48);
+        if (!name) return error('Sound name is required.', 400);
+        const { db } = await services();
+        const existingId = String(body.id || '').trim().replace(/[^a-zA-Z0-9_-]/g, '');
+        const id =
+          existingId ||
+          `sound-${name.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 24)}-${randomUUID().slice(0, 4)}`;
+        const rawAudio = String(body.audioUrl ?? '').trim().slice(0, 500);
+        const safeAudio = !rawAudio || rawAudio.startsWith('/') || rawAudio.startsWith('https://') ? rawAudio : '';
+        const rawCat = String(body.category || 'Comedy').trim();
+        const category = ['Comedy', 'Applause', 'Drama', 'Vibe'].includes(rawCat) ? rawCat : 'Comedy';
+        const now = new Date();
+        const payload: Record<string, any> = {
+          id,
+          name,
+          emoji: String(body.emoji || '😂').trim().slice(0, 8) || '😂',
+          category,
+          synthPreset: String(body.synthPreset || 'laugh').trim().replace(/[^a-z0-9_]/gi, '').slice(0, 32) || 'laugh',
+          volume: clampSoundVolume(body.volume, 0.9),
+          displayOrder: Math.max(1, Math.floor(Number(body.displayOrder || 20))),
+          active: body.active !== false,
+          updatedAt: now,
+        };
+        if (body.audioUrl !== undefined) payload.audioUrl = safeAudio;
+        if (!existingId) payload.createdAt = now;
+
+        await db.collection('ppFunnySounds').doc(id).set(payload, { merge: true });
+        const savedSnap = await db.collection('ppFunnySounds').doc(id).get();
+        const sound = normalizeFunnySoundDoc(id, savedSnap.data());
+        await logAudit(
+          db,
+          admin,
+          'funny_sound_save',
+          id,
+          `Saved funny sound ${sound.emoji} ${sound.name} (${sound.audioUrl ? 'custom audio' : `preset:${sound.synthPreset}`}, active=${sound.active})`,
+        );
+        return json({ ok: true, sound });
+      } catch (e) {
+        return handleAdminError(e);
+      }
+    }],
+
+    'POST /api/super-admin/funny-sounds/delete': [async (ctx) => {
+      try {
+        const admin = await requireSuperAdmin(ctx);
+        const id = String((ctx.body || {}).id || '').trim().replace(/[^a-zA-Z0-9_-]/g, '');
+        if (!id) return error('Funny sound ID is required.', 400);
+        const { db } = await services();
+        await db.collection('ppFunnySounds').doc(id).delete();
+        await logAudit(db, admin, 'funny_sound_delete', id, `Deleted funny sound ${id}`);
         return json({ ok: true, id });
       } catch (e) {
         return handleAdminError(e);
