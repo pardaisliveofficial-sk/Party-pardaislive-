@@ -37,19 +37,68 @@ export type PkTopGifter = {
 
 export type PkLatestGift = {
   id?: string;
+  giftId?: string;
   senderUid: string;
   senderName: string;
   senderPhoto?: string;
+  recipientUid?: string;
   giftName: string;
   comboQuantity: number;
   totalCoins: number;
   targetSide: 'left' | 'right';
   targetHostName?: string;
   imageUrl?: string;
+  animationUrl?: string;
+  animationType?: 'webm' | 'svga' | 'auto';
+  opacity?: number;
+  volume?: number;
   effectiveMultiplier?: number;
   pkScoreAdded?: number;
   createdAtMs: number;
 };
+
+export type PkGiftAnimItem = {
+  id: string;
+  giftId?: string;
+  giftName: string;
+  animationUrl: string;
+  animationType?: 'webm' | 'svga' | 'auto';
+  opacity?: number;
+  volume?: number;
+  playKey: number;
+};
+
+/**
+ * Symmetric PK gift animation visibility rule:
+ * - Full gift animation plays for the target side's Host, ALL viewers in that side's room,
+ *   AND the gifter themselves (even if the gifter sent to the opponent host).
+ * - On the opposite side, full animation is skipped so only the gift strip ("gift ki pati") displays.
+ */
+export function shouldPlayPkGiftAnimation(params: {
+  gift: Pick<PkLatestGift, 'senderUid' | 'recipientUid' | 'targetSide'>;
+  session: Pick<PkSessionData, 'leftUid' | 'rightUid'>;
+  roomPrimaryHostUid: string;
+  currentUid: string;
+}): boolean {
+  const { gift, session, roomPrimaryHostUid, currentUid } = params;
+  if (currentUid && gift.senderUid && String(gift.senderUid) === String(currentUid)) {
+    return true;
+  }
+  const primaryUid = String(roomPrimaryHostUid || '');
+  const leftUid = String(session.leftUid || '');
+  const rightUid = String(session.rightUid || '');
+  let myRoomSide: 'left' | 'right' | null = null;
+  if (primaryUid && primaryUid === leftUid) myRoomSide = 'left';
+  else if (primaryUid && primaryUid === rightUid) myRoomSide = 'right';
+
+  let targetSide: 'left' | 'right' | null =
+    gift.targetSide === 'left' || gift.targetSide === 'right' ? gift.targetSide : null;
+  if (!targetSide && gift.recipientUid) {
+    if (String(gift.recipientUid) === leftUid) targetSide = 'left';
+    else if (String(gift.recipientUid) === rightUid) targetSide = 'right';
+  }
+  return Boolean(myRoomSide && targetSide && myRoomSide === targetSide);
+}
 
 export type PkActiveBooster = {
   active: boolean;
@@ -116,6 +165,7 @@ export type PkSessionData = {
   rightTopGifters?: PkTopGifter[];
   gifterMatchCoins?: Record<string, number>;
   latestGift?: PkLatestGift | null;
+  recentGifts?: PkLatestGift[];
   winnerSide?: 'left' | 'right' | 'draw' | null;
   winnerUid?: string | null;
   hostWinBoosterAwarded?: boolean;
@@ -162,7 +212,7 @@ type Props = {
   onRespondPk?: (decision: 'accept' | 'decline' | 'cancel') => void;
   onReturnToCohost?: () => void;
   onFollowHost?: (uid: string) => void;
-  onSideDoubleTap?: (canonicalSide: 'left' | 'right') => void;
+  onSideDoubleTap?: (canonicalSide: 'left' | 'right', pointsAdded: number) => void;
   onToggleMuteOpponent?: () => void;
 };
 
@@ -342,7 +392,7 @@ export default function LivePkStage({
   const maxMult = Number(session.pkConfig?.maxMultiplier ?? 3);
   const autoMult = Number(session.pkConfig?.auto3xMultiplier ?? 3);
   const boostMult = Number(session.pkConfig?.boosterMultiplier ?? 3);
-  const dtBasePts = Number(session.pkConfig?.doubleTapBasePoints ?? 3);
+  const dtBasePts = Number(session.pkConfig?.doubleTapBasePoints ?? 1);
 
   const rawLeftMult = isPkActive
     ? Math.min(
@@ -429,7 +479,7 @@ export default function LivePkStage({
 
     const burstId = Date.now() + Math.random();
     setTapBursts((prev) => [...prev.slice(-14), { id: burstId, side: visualSide, points: pts, mult, xPct, yPct }]);
-    onSideDoubleTap(visualSide === 'left' ? canonicalLeftSide : canonicalRightSide);
+    onSideDoubleTap(visualSide === 'left' ? canonicalLeftSide : canonicalRightSide, pts);
   };
 
   const handleSidePointerTap = (visualSide: 'left' | 'right', e: React.MouseEvent<HTMLDivElement>) => {
@@ -437,7 +487,7 @@ export default function LivePkStage({
     if ((e.target as HTMLElement).closest('button,a,input')) return;
     const now = Date.now();
     const prev = lastTapRef.current[visualSide];
-    if (now - prev > 40 && now - prev < 340) {
+    if (now - prev >= 25 && now - prev <= 420) {
       lastTapRef.current[visualSide] = 0;
       triggerSideDoubleTap(visualSide, e);
     } else {
@@ -589,7 +639,7 @@ export default function LivePkStage({
             </div>
           </div>
 
-          {isPkActive && !isHost && (
+          {isPkActive && onSideDoubleTap && (
             <div className="pp-pk-tap-hint is-left">2× Tap +{dtBasePts * vLeftEffectiveMult}</div>
           )}
 
@@ -715,7 +765,7 @@ export default function LivePkStage({
             </div>
           </div>
 
-          {isPkActive && !isHost && (
+          {isPkActive && onSideDoubleTap && (
             <div className="pp-pk-tap-hint is-right">2× Tap +{dtBasePts * vRightEffectiveMult}</div>
           )}
 
@@ -807,7 +857,7 @@ export default function LivePkStage({
               <>
                 <h3>PK Invitation</h3>
                 <p>{myName} invited {partnerName} for 1 vs 1 PK</p>
-                <small className="pp-pk-sub-meta">5-minute battle · Auto 3X in 3rd min · Double-Tap +3 pts</small>
+                <small className="pp-pk-sub-meta">5-minute battle · Auto 3X in 3rd min · Double-Tap +{dtBasePts} {dtBasePts === 1 ? 'pt' : 'pts'}</small>
                 <div className="pp-pk-card-actions">
                   <button type="button" className="pp-pk-btn-cancel" onClick={onCancelPreMatchCard} disabled={pkBusy}>
                     Cancel

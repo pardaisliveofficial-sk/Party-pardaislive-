@@ -1,8 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-const APP_VERSION = '1.0.7';
-const VERSION_CODE = 8;
+const APP_VERSION = '1.0.8';
+const VERSION_CODE = 9;
 const MIN_SDK = 24;
 const COMPILE_SDK = 36;
 const TARGET_SDK = 36;
@@ -11,6 +11,9 @@ const manifestPath = path.resolve('android/app/src/main/AndroidManifest.xml');
 const groovyPath = path.resolve('android/app/build.gradle');
 const ktsPath = path.resolve('android/app/build.gradle.kts');
 const variablesPath = path.resolve('android/variables.gradle');
+const stringsXmlPath = path.resolve('android/app/src/main/res/values/strings.xml');
+const proguardPath = path.resolve('android/app/proguard-rules.pro');
+const pluginsJsonPath = path.resolve('android/app/src/main/assets/capacitor.plugins.json');
 
 if (!fs.existsSync(manifestPath)) {
   throw new Error('Android manifest missing. Run npx cap add android and npx cap sync android first.');
@@ -39,8 +42,10 @@ for (const feature of [
 }
 fs.writeFileSync(manifestPath, manifest);
 
-// Ensure Android MainActivity proactively requests runtime RECORD_AUDIO / CAMERA permissions
-// so Capacitor WebView getUserMedia / Agora microphone never fails silently on Android 12–16 devices.
+// Ensure Android MainActivity:
+// 1) Explicitly registers FirebaseAuthenticationPlugin BEFORE super.onCreate so Android APK & Play Store AAB
+//    NEVER fail with "FirebaseAuthentication is not implemented on android".
+// 2) Proactively requests runtime RECORD_AUDIO / CAMERA permissions for Agora voice & live streaming.
 const mainActivityPath = path.resolve('android/app/src/main/java/com/pardaisparty/app/MainActivity.java');
 if (fs.existsSync(mainActivityPath)) {
   const mainActivitySource = `package com.pardaisparty.app;
@@ -51,6 +56,7 @@ import android.os.Bundle;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 import com.getcapacitor.BridgeActivity;
+import io.capawesome.capacitorjs.plugins.firebase.authentication.FirebaseAuthenticationPlugin;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -58,7 +64,8 @@ public class MainActivity extends BridgeActivity {
     private static final int MEDIA_PERMISSION_REQ_CODE = 1042;
 
     @Override
-    protected void onCreate(Bundle savedInstanceState) {
+    public void onCreate(Bundle savedInstanceState) {
+        registerPlugin(FirebaseAuthenticationPlugin.class);
         super.onCreate(savedInstanceState);
         ensureRuntimeMediaPermissions();
     }
@@ -97,6 +104,9 @@ if (gradlePath.endsWith('.kts')) {
     .replace(/versionCode\s+\d+/, `versionCode ${VERSION_CODE}`)
     .replace(/versionName\s+["'][^"']*["']/, `versionName '${APP_VERSION}'`)
     .replace(/minSdkVersion\s+\d+/, `minSdkVersion ${MIN_SDK}`);
+  if (!appGradle.includes('com.google.gms.google-services')) {
+    appGradle += `\napply plugin: 'com.google.gms.google-services'\n`;
+  }
 }
 
 if (!new RegExp(`versionCode\\s*(?:=)?\\s*${VERSION_CODE}\\b`).test(appGradle) ||
@@ -112,26 +122,27 @@ if (!fs.existsSync(variablesPath)) {
 }
 let variables = fs.readFileSync(variablesPath, 'utf8');
 function setGradleExtValue(source, key, value) {
+  const isString = typeof value === 'string' && !/^(true|false|\d+)$/.test(value);
+  const formatted = isString ? `'${value}'` : String(value);
   const patterns = [
-    new RegExp(`(${key}\\s*=\\s*)\\d+`),
-    new RegExp(`(${key}\\s+)\\d+`),
+    new RegExp(`(${key}\\s*=\\s*)[^\\n]+`),
+    new RegExp(`(${key}\\s+)(?:true|false|\\d+|'[^']*'|"[^"]*")`),
   ];
   for (const pattern of patterns) {
-    if (pattern.test(source)) return source.replace(pattern, `$1${value}`);
+    if (pattern.test(source)) return source.replace(pattern, `$1${formatted}`);
   }
   if (!/ext\s*\{/.test(source)) throw new Error(`Could not find Gradle ext block to add ${key}.`);
-  return source.replace(/ext\s*\{/, match => `${match}\n    ${key} = ${value}`);
+  return source.replace(/ext\s*\{/, match => `${match}\n    ${key} = ${formatted}`);
 }
 variables = setGradleExtValue(variables, 'minSdkVersion', MIN_SDK);
 variables = setGradleExtValue(variables, 'compileSdkVersion', COMPILE_SDK);
 variables = setGradleExtValue(variables, 'targetSdkVersion', TARGET_SDK);
 
-// Capawesome Firebase Authentication Google Sign-In requires Credential Manager.
-if (!variables.includes('rgcfaIncludeGoogle')) {
-  variables = variables.replace(/ext\s*\{/, "ext {\n    rgcfaIncludeGoogle = true\n    androidxCredentialsVersion = '1.3.0'");
-} else if (!variables.includes('androidxCredentialsVersion')) {
-  variables = variables.replace(/rgcfaIncludeGoogle\s*=\s*true/, "rgcfaIncludeGoogle = true\n    androidxCredentialsVersion = '1.3.0'");
-}
+// Capawesome Firebase Authentication Google Sign-In: align Credential Manager + Play Services Auth versions
+variables = setGradleExtValue(variables, 'rgcfaIncludeGoogle', 'true');
+variables = setGradleExtValue(variables, 'androidxCredentialsVersion', '1.3.0');
+variables = setGradleExtValue(variables, 'androidxCredentialsPlayServicesAuthVersion', '1.3.0');
+variables = setGradleExtValue(variables, 'librariesIdentityGoogleidVersion', '1.1.1');
 fs.writeFileSync(variablesPath, variables);
 
 const rootGoogleServicesPath = path.resolve('google-services.json');
@@ -156,6 +167,41 @@ if (!webOAuthClient?.client_id) {
 }
 fs.copyFileSync(rootGoogleServicesPath, androidGoogleServicesPath);
 
+// Ensure R.string.default_web_client_id is always defined even before/alongside google-services plugin processing
+if (fs.existsSync(stringsXmlPath)) {
+  let stringsXml = fs.readFileSync(stringsXmlPath, 'utf8');
+  const webClientId = String(webOAuthClient.client_id).trim();
+  if (stringsXml.includes('name="default_web_client_id"')) {
+    stringsXml = stringsXml.replace(
+      /<string name="default_web_client_id"[^>]*>[^<]*<\/string>/,
+      `<string name="default_web_client_id" translatable="false">${webClientId}</string>`,
+    );
+  } else {
+    stringsXml = stringsXml.replace(
+      /<\/resources>/,
+      `    <string name="default_web_client_id" translatable="false">${webClientId}</string>\n</resources>`,
+    );
+  }
+  fs.writeFileSync(stringsXmlPath, stringsXml);
+}
+
+// Keep Capacitor + FirebaseAuthenticationPlugin classes intact in Release APK / Play Store AAB (R8/ProGuard)
+const keepRules = `
+# Pardais Party: Keep Capacitor plugins & Google Sign-In classes for Release APK and Play Store AAB
+-keep class io.capawesome.capacitorjs.plugins.firebase.authentication.** { *; }
+-keep class com.getcapacitor.** { *; }
+-keep class com.google.android.libraries.identity.googleid.** { *; }
+-keep class androidx.credentials.** { *; }
+`;
+if (fs.existsSync(proguardPath)) {
+  const existingProguard = fs.readFileSync(proguardPath, 'utf8');
+  if (!existingProguard.includes('io.capawesome.capacitorjs.plugins.firebase.authentication')) {
+    fs.writeFileSync(proguardPath, existingProguard + '\n' + keepRules);
+  }
+} else {
+  fs.writeFileSync(proguardPath, keepRules.trimStart());
+}
+
 if (fs.existsSync(rootGradlePath)) {
   let rootGradle = fs.readFileSync(rootGradlePath, 'utf8');
   if (!rootGradle.includes('com.google.gms:google-services')) {
@@ -164,6 +210,17 @@ if (fs.existsSync(rootGradlePath)) {
       "$1\n        classpath 'com.google.gms:google-services:4.4.2'",
     );
     fs.writeFileSync(rootGradlePath, rootGradle);
+  }
+}
+
+// Verify Capacitor actually registered FirebaseAuthenticationPlugin in capacitor.plugins.json
+if (fs.existsSync(pluginsJsonPath)) {
+  const pluginsJson = JSON.parse(fs.readFileSync(pluginsJsonPath, 'utf8'));
+  const hasFirebaseAuthPlugin = Array.isArray(pluginsJson) && pluginsJson.some(
+    (entry) => String(entry?.classpath || '').includes('FirebaseAuthenticationPlugin'),
+  );
+  if (!hasFirebaseAuthPlugin) {
+    throw new Error('FirebaseAuthenticationPlugin is missing from android/app/src/main/assets/capacitor.plugins.json. Ensure @capacitor-firebase/authentication is installed and run npx cap sync android.');
   }
 }
 
@@ -178,5 +235,5 @@ for (const [key, expected] of [
   }
 }
 console.log(
-  `Android prepared: ${APP_VERSION} (code ${VERSION_CODE}), minSdk ${MIN_SDK}, compileSdk ${COMPILE_SDK}, targetSdk ${TARGET_SDK}, google-services.json synced for com.pardaisparty.app (project ${googleServices?.project_info?.project_id || 'unknown'}).`,
+  `Android prepared: ${APP_VERSION} (code ${VERSION_CODE}), minSdk ${MIN_SDK}, compileSdk ${COMPILE_SDK}, targetSdk ${TARGET_SDK}, FirebaseAuthenticationPlugin registered, google-services.json synced for com.pardaisparty.app (project ${googleServices?.project_info?.project_id || 'unknown'}).`,
 );

@@ -27,10 +27,10 @@ export interface AppRouter {
   routes: RouteMap;
 }
 
-export function json(body: any, statusCode = 200): RouteResponse {
+export function json(body: any, statusCode = 200, extraHeaders?: Record<string, string>): RouteResponse {
   return {
     statusCode,
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...(extraHeaders || {}) },
     body,
     isJson: true,
   };

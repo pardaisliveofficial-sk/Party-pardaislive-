@@ -1,7 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { GetObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import {
+  GetObjectCommand,
+  HeadObjectCommand,
+  ListObjectsV2Command,
+  PutObjectCommand,
+  S3Client,
+} from '@aws-sdk/client-s3';
 
 interface TimestampLike {
   _isTimestamp: true;
@@ -172,6 +178,7 @@ interface R2PersistConfig {
   bucket: string;
   stateKey: string;
   backupPrefix: string;
+  environment: string;
 }
 
 function readEnvFirst(names: string[]): string {
@@ -182,7 +189,23 @@ function readEnvFirst(names: string[]): string {
   return '';
 }
 
+function isRailwayOrExplicitR2Runtime(): boolean {
+  if (readEnvFirst(['PARDAIS_FORCE_LOCAL_DISK']) === 'true') return false;
+  if (readEnvFirst(['PARDAIS_R2_STATE_KEY'])) return true;
+  if (readEnvFirst(['PARDAIS_USE_R2_PERSISTENCE']) === 'true') return true;
+  return Boolean(
+    process.env.RAILWAY_PROJECT_ID ||
+      process.env.RAILWAY_ENVIRONMENT ||
+      process.env.RAILWAY_PUBLIC_DOMAIN ||
+      process.env.RAILWAY_SERVICE_ID ||
+      process.env.NODE_ENV === 'production',
+  );
+}
+
 function resolveR2PersistConfig(): R2PersistConfig | null {
+  if (!isRailwayOrExplicitR2Runtime()) {
+    return null;
+  }
   const accountId = readEnvFirst(['CLOUDFLARE_R2_ACCOUNT_ID', 'R2_ACCOUNT_ID']);
   const accessKeyId = readEnvFirst(['CLOUDFLARE_R2_ACCESS_KEY_ID', 'R2_ACCESS_KEY_ID']);
   const secretAccessKey = readEnvFirst(['CLOUDFLARE_R2_SECRET_ACCESS_KEY', 'R2_SECRET_ACCESS_KEY']);
@@ -190,20 +213,29 @@ function resolveR2PersistConfig(): R2PersistConfig | null {
   if (!accountId || !accessKeyId || !secretAccessKey || !bucket) {
     return null;
   }
+  const envName = readEnvFirst(['PARDAIS_ENV', 'RAILWAY_ENVIRONMENT']) || 'production';
+  const explicitKey = readEnvFirst(['PARDAIS_R2_STATE_KEY']);
+  // Keep production mapped to the exact live production state key so existing production data is preserved 100%
+  const isStaging = envName.toLowerCase().includes('stag');
+  const defaultStateKey = isStaging
+    ? '_pardais_db/staging-firestore-state-v1.json'
+    : '_pardais_db/firestore-state-v1.json';
+  const defaultBackupPrefix = isStaging ? '_pardais_db/staging-backups' : '_pardais_db/backups';
   return {
     accountId,
     accessKeyId,
     secretAccessKey,
     bucket,
-    stateKey: readEnvFirst(['PARDAIS_R2_STATE_KEY']) || '_pardais_db/firestore-state-v1.json',
-    backupPrefix: '_pardais_db/backups',
+    stateKey: explicitKey || defaultStateKey,
+    backupPrefix: defaultBackupPrefix,
+    environment: envName,
   };
 }
 
 function resolveLocalStateFile(): string {
   const explicit = readEnvFirst(['PARDAIS_LOCAL_STATE_FILE']);
   if (explicit) return explicit;
-  return path.resolve(process.cwd(), '.pardais-data', 'firestore-state-v1.json');
+  return path.resolve(process.cwd(), '.pardais-data', 'dev-state-v1.json');
 }
 
 const CRITICAL_TOP_COLLECTIONS = new Set([
@@ -245,11 +277,28 @@ const CRITICAL_TOP_COLLECTIONS = new Set([
   'ppTestCreditGrants',
   'hostModerators',
   'hostBlocks',
+  'ppUserNotifications',
+  'ppMessageRequests',
+  'ppChatMedia',
+  'ppReports',
+  'ppNotificationPrefs',
+  'ppPushSubscriptions',
+  'ppAppConfig',
+  'ppHostBlocks',
 ]);
+
+const HEARTBEAT_ONLY_KEYS = new Set(['lastActiveAt', 'lastSeenAt']);
 
 function isCriticalCollectionPath(collectionPath: string): boolean {
   const top = String(collectionPath || '').split('/')[0];
   return CRITICAL_TOP_COLLECTIONS.has(top);
+}
+
+function isHeartbeatOnlyWrite(collectionPath: string, data: Record<string, any> | undefined, isPartial: boolean): boolean {
+  if (!isPartial || !data || typeof data !== 'object') return false;
+  if (collectionPath !== 'ppUsers' && collectionPath !== 'ppUserControls') return false;
+  const keys = Object.keys(data).filter((k) => data[k] !== undefined);
+  return keys.length > 0 && keys.every((k) => HEARTBEAT_ONLY_KEYS.has(k));
 }
 
 function generatePermanentPublicId(uid: string): string {
@@ -258,15 +307,25 @@ function generatePermanentPublicId(uid: string): string {
   return `PP${num}`;
 }
 
+function computeCollectionsChecksum(collections: Record<string, Record<string, Record<string, any>>>): string {
+  return createHash('sha256').update(JSON.stringify(collections)).digest('hex');
+}
+
 export interface DurableFallbackStatus {
   driver: 'r2_durable' | 'disk_durable' | 'memory_only';
+  environment: string;
+  stateKey: string;
   r2Configured: boolean;
   hydrated: boolean;
   hydrationStatus: 'pending' | 'loaded' | 'empty_confirmed' | 'error';
   revision: number;
   documentCount: number;
   collectionCount: number;
+  collectionCounts: Record<string, number>;
   lastSavedAt: string | null;
+  lastVerifiedBackupAt: string | null;
+  lastChecksumSha256: string | null;
+  lastMergeConflictCount: number;
   lastError: string | null;
 }
 
@@ -274,7 +333,20 @@ interface PersistedSnapshot {
   schemaVersion: number;
   revision: number;
   savedAtMs: number;
+  environment?: string;
+  docCount?: number;
+  checksumSha256?: string;
   collections: Record<string, Record<string, Record<string, any>>>;
+}
+
+export interface BackupEntrySummary {
+  key: string;
+  sizeBytes: number;
+  lastModified: string | null;
+  verified?: boolean;
+  revision?: number;
+  docCount?: number;
+  error?: string;
 }
 
 function createDurableStore() {
@@ -291,10 +363,24 @@ function createDurableStore() {
   let mutationSeq = 0;
   let flushedSeq = 0;
   let lastSavedAtMs = 0;
+  let lastVerifiedBackupAtMs = 0;
   let lastBackupHourKey = '';
+  let lastBackupDayKey = '';
+  let lastKnownETag: string | null = null;
+  let lastChecksumSha256: string | null = null;
+  let lastMergeConflictCount = 0;
   let lastError: string | null = null;
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
   let flushInFlight: Promise<void> | null = null;
+  let txMutex: Promise<void> = Promise.resolve();
+
+  // Tracks docs mutated/deleted since the last confirmed R2 sync so rolling-deploy merges never drop updates
+  const dirtyDocKeys = new Set<string>();
+  const deletedDocKeys = new Set<string>();
+
+  function docCompositeKey(colPath: string, docId: string): string {
+    return `${colPath}\u0000${docId}`;
+  }
 
   function countDocs(): number {
     let total = 0;
@@ -304,8 +390,18 @@ function createDurableStore() {
     return total;
   }
 
+  function getCollectionCounts(): Record<string, number> {
+    const counts: Record<string, number> = {};
+    for (const [colPath, colMap] of store.entries()) {
+      if (colMap.size === 0) continue;
+      const top = colPath.split('/')[0];
+      counts[top] = (counts[top] || 0) + colMap.size;
+    }
+    return counts;
+  }
+
   function initStorageBackend() {
-    if (r2Config) return;
+    if (r2Config || driver === 'disk_durable') return;
     r2Config = resolveR2PersistConfig();
     if (r2Config) {
       r2Client = new S3Client({
@@ -320,6 +416,19 @@ function createDurableStore() {
     } else {
       driver = 'disk_durable';
     }
+  }
+
+  function verifySnapshotIntegrity(snapshot: PersistedSnapshot): { ok: boolean; reason?: string } {
+    if (!snapshot || typeof snapshot !== 'object' || !snapshot.collections || typeof snapshot.collections !== 'object') {
+      return { ok: false, reason: 'Snapshot missing collections object.' };
+    }
+    if (snapshot.checksumSha256) {
+      const actual = computeCollectionsChecksum(snapshot.collections);
+      if (actual !== snapshot.checksumSha256) {
+        return { ok: false, reason: 'Snapshot SHA-256 checksum mismatch.' };
+      }
+    }
+    return { ok: true };
   }
 
   function applySnapshot(snapshot: PersistedSnapshot) {
@@ -340,59 +449,181 @@ function createDurableStore() {
     }
     revision = Math.max(revision, Number(snapshot.revision || 0));
     lastSavedAtMs = Math.max(lastSavedAtMs, Number(snapshot.savedAtMs || 0));
+    if (snapshot.checksumSha256) lastChecksumSha256 = snapshot.checksumSha256;
     loadedDocCount = Math.max(loadedDocCount, restored);
+  }
+
+  /**
+   * Non-destructive merge used when a rolling Railway deploy causes an ETag conflict on R2.
+   * Preserves all remote documents not locally deleted AND preserves all locally mutated documents,
+   * while guaranteeing monotonic user progression fields (level, qualifying spend, createdAt, publicId) never regress.
+   */
+  function mergeRemoteSnapshotNonDestructively(remote: PersistedSnapshot) {
+    if (!remote || typeof remote !== 'object' || !remote.collections) return;
+    let remoteCount = 0;
+    for (const [colPath, docs] of Object.entries(remote.collections)) {
+      if (!docs || typeof docs !== 'object') continue;
+      let col = store.get(colPath);
+      if (!col) {
+        col = new Map<string, Record<string, any>>();
+        store.set(colPath, col);
+      }
+      for (const [docId, rawRemote] of Object.entries(docs)) {
+        if (!rawRemote || typeof rawRemote !== 'object') continue;
+        remoteCount += 1;
+        const cKey = docCompositeKey(colPath, docId);
+        if (deletedDocKeys.has(cKey)) continue;
+        const remoteDoc = deserializeValue(rawRemote);
+        if (!dirtyDocKeys.has(cKey) || !col.has(docId)) {
+          col.set(docId, remoteDoc);
+          continue;
+        }
+        // Both local and remote have this doc AND local mutated it: merge safely without losing monotonic history
+        const localDoc = col.get(docId) || {};
+        if (colPath === 'ppUsers') {
+          const mergedUser: Record<string, any> = {
+            ...remoteDoc,
+            ...localDoc,
+            uid: localDoc.uid || remoteDoc.uid || docId,
+            publicId: remoteDoc.publicId || localDoc.publicId,
+            createdAt: remoteDoc.createdAt || localDoc.createdAt,
+            level: Math.max(Number(remoteDoc.level || 0), Number(localDoc.level || 0)),
+            totalQualifyingCoinsSpent: Math.max(
+              Number(remoteDoc.totalQualifyingCoinsSpent || 0),
+              Number(localDoc.totalQualifyingCoinsSpent || 0),
+            ),
+            totalCoinsGifted: Math.max(
+              Number(remoteDoc.totalCoinsGifted || 0),
+              Number(localDoc.totalCoinsGifted || 0),
+            ),
+            totalGiftsSent: Math.max(Number(remoteDoc.totalGiftsSent || 0), Number(localDoc.totalGiftsSent || 0)),
+            totalGiftsReceived: Math.max(
+              Number(remoteDoc.totalGiftsReceived || 0),
+              Number(localDoc.totalGiftsReceived || 0),
+            ),
+          };
+          col.set(docId, mergedUser);
+        }
+      }
+    }
+    revision = Math.max(revision, Number(remote.revision || 0));
+    loadedDocCount = Math.max(loadedDocCount, remoteCount, countDocs());
+    lastMergeConflictCount += 1;
+  }
+
+  async function readSnapshotFromR2Key(key: string): Promise<{ snapshot: PersistedSnapshot | null; etag: string | null; notFound: boolean }> {
+    if (!r2Client || !r2Config) return { snapshot: null, etag: null, notFound: true };
+    try {
+      const res = await r2Client.send(
+        new GetObjectCommand({
+          Bucket: r2Config.bucket,
+          Key: key,
+        }),
+      );
+      const rawText = await res.Body?.transformToString('utf8');
+      if (!rawText || !rawText.trim()) {
+        return { snapshot: null, etag: res.ETag || null, notFound: false };
+      }
+      const parsed = JSON.parse(rawText) as PersistedSnapshot;
+      const check = verifySnapshotIntegrity(parsed);
+      if (!check.ok) {
+        throw new Error(`Integrity check failed for ${key}: ${check.reason}`);
+      }
+      return { snapshot: parsed, etag: res.ETag || null, notFound: false };
+    } catch (err: any) {
+      const errName = String(err?.name || '');
+      const httpStatus = Number(err?.$metadata?.httpStatusCode || 0);
+      if (errName === 'NoSuchKey' || httpStatus === 404) {
+        return { snapshot: null, etag: null, notFound: true };
+      }
+      throw err;
+    }
   }
 
   async function hydrateOnce(): Promise<void> {
     initStorageBackend();
     if (r2Client && r2Config) {
-      try {
-        const res = await r2Client.send(
-          new GetObjectCommand({
-            Bucket: r2Config.bucket,
-            Key: r2Config.stateKey,
-          }),
-        );
-        const rawText = await res.Body?.transformToString('utf8');
-        if (rawText && rawText.trim()) {
-          const parsed = JSON.parse(rawText) as PersistedSnapshot;
-          applySnapshot(parsed);
-          hydrationStatus = 'loaded';
-          lastError = null;
-          console.log(
-            `[Pardais Durable Store] Hydrated ${countDocs()} docs across ${store.size} collections from Cloudflare R2 (rev ${revision}).`,
-          );
-          return;
-        }
-        hydrationStatus = 'empty_confirmed';
-        lastError = null;
-        return;
-      } catch (err: any) {
-        const errName = String(err?.name || '');
-        const httpStatus = Number(err?.$metadata?.httpStatusCode || 0);
-        if (errName === 'NoSuchKey' || httpStatus === 404) {
+      let lastErr: unknown;
+      for (let attempt = 1; attempt <= 4; attempt++) {
+        try {
+          const primary = await readSnapshotFromR2Key(r2Config.stateKey);
+          if (primary.snapshot) {
+            applySnapshot(primary.snapshot);
+            lastKnownETag = primary.etag;
+            hydrationStatus = 'loaded';
+            lastError = null;
+            console.log(
+              `[Pardais Durable Store] Hydrated ${countDocs()} docs across ${store.size} collections from Cloudflare R2 (${r2Config.stateKey}, rev ${revision}).`,
+            );
+            return;
+          }
+          if (primary.notFound) {
+            // Before assuming empty, verify whether a verified backup exists in R2
+            const backupKey = `${r2Config.backupPrefix}/latest-verified.json`;
+            try {
+              const backup = await readSnapshotFromR2Key(backupKey);
+              if (backup.snapshot) {
+                applySnapshot(backup.snapshot);
+                hydrationStatus = 'loaded';
+                lastError = null;
+                console.warn(
+                  `[Pardais Durable Store] Primary state missing — auto-recovered ${countDocs()} docs from verified backup (${backupKey}, rev ${revision}).`,
+                );
+                return;
+              }
+            } catch {
+              // Backup also not present -> genuinely fresh environment
+            }
+            hydrationStatus = 'empty_confirmed';
+            lastError = null;
+            console.log(`[Pardais Durable Store] Initialized fresh Cloudflare R2 durable state (${r2Config.stateKey}).`);
+            return;
+          }
           hydrationStatus = 'empty_confirmed';
           lastError = null;
-          console.log('[Pardais Durable Store] Initialized fresh Cloudflare R2 durable state (first run).');
           return;
+        } catch (err: any) {
+          lastErr = err;
+          // If primary snapshot was corrupted on attempt 1, immediately attempt verified backup recovery
+          if (attempt === 1 && /Integrity check failed|Unexpected token|JSON/i.test(String(err?.message || ''))) {
+            try {
+              const backupKey = `${r2Config.backupPrefix}/latest-verified.json`;
+              const backup = await readSnapshotFromR2Key(backupKey);
+              if (backup.snapshot) {
+                applySnapshot(backup.snapshot);
+                hydrationStatus = 'loaded';
+                lastError = `Auto-recovered from verified backup after primary parse error: ${String(err?.message || '')}`;
+                console.error(`[Pardais Durable Store] ${lastError}`);
+                return;
+              }
+            } catch {
+              // Continue retry loop
+            }
+          }
+          if (attempt < 4) {
+            await new Promise((r) => setTimeout(r, attempt * 400));
+          }
         }
-        hydrationStatus = 'error';
-        lastError = err instanceof Error ? err.message : String(err);
-        console.error('[Pardais Durable Store] Failed to hydrate from Cloudflare R2 (writes paused to prevent overwrite):', lastError);
-        return;
       }
+      hydrationStatus = 'error';
+      lastError = lastErr instanceof Error ? lastErr.message : String(lastErr);
+      console.error('[Pardais Durable Store] Failed to hydrate from Cloudflare R2 after 4 attempts (writes paused to prevent overwrite):', lastError);
+      return;
     }
 
-    // Local disk fallback when R2 is not configured (e.g. local dev)
+    // Local disk fallback when running outside Railway/production
     const filePath = resolveLocalStateFile();
     try {
       const rawText = await readFile(filePath, 'utf8');
       if (rawText.trim()) {
         const parsed = JSON.parse(rawText) as PersistedSnapshot;
-        applySnapshot(parsed);
-        hydrationStatus = 'loaded';
-        lastError = null;
-        return;
+        const check = verifySnapshotIntegrity(parsed);
+        if (check.ok) {
+          applySnapshot(parsed);
+          hydrationStatus = 'loaded';
+          lastError = null;
+          return;
+        }
       }
       hydrationStatus = 'empty_confirmed';
       lastError = null;
@@ -412,7 +643,6 @@ function createDurableStore() {
     if (hydrationStatus === 'loaded' || hydrationStatus === 'empty_confirmed') return;
     if (!hydratePromise) {
       hydratePromise = hydrateOnce().finally(() => {
-        // Allow retry on transient error if not hydrated
         if (hydrationStatus === 'error') {
           hydratePromise = null;
         }
@@ -421,7 +651,7 @@ function createDurableStore() {
     await hydratePromise;
   }
 
-  function buildSnapshotPayload(): { payload: string; docCount: number } {
+  function buildSnapshotPayload(): { payload: string; docCount: number; checksumSha256: string; nextRevision: number } {
     const collections: Record<string, Record<string, Record<string, any>>> = {};
     let docCount = 0;
     for (const [colPath, colMap] of store.entries()) {
@@ -435,13 +665,79 @@ function createDurableStore() {
     }
     const nextRevision = revision + 1;
     const nowMs = Date.now();
+    const checksumSha256 = computeCollectionsChecksum(collections);
     const snapshot: PersistedSnapshot = {
       schemaVersion: 1,
       revision: nextRevision,
       savedAtMs: nowMs,
+      environment: r2Config?.environment || 'development',
+      docCount,
+      checksumSha256,
       collections,
     };
-    return { payload: JSON.stringify(snapshot), docCount };
+    return { payload: JSON.stringify(snapshot), docCount, checksumSha256, nextRevision };
+  }
+
+  async function writeBackupIfDue(payload: string, docCount: number): Promise<void> {
+    if (!r2Client || !r2Config || docCount <= 0) return;
+    const nowMs = Date.now();
+    const iso = new Date(nowMs).toISOString();
+    const hourKey = iso.slice(0, 13); // YYYY-MM-DDTHH
+    const dayKey = iso.slice(0, 10); // YYYY-MM-DD
+
+    const uploads: Promise<any>[] = [];
+
+    // Tier 1: Verified rolling latest backup (every 10 minutes)
+    if (nowMs - lastVerifiedBackupAtMs >= 10 * 60 * 1000) {
+      lastVerifiedBackupAtMs = nowMs;
+      uploads.push(
+        r2Client.send(
+          new PutObjectCommand({
+            Bucket: r2Config.bucket,
+            Key: `${r2Config.backupPrefix}/latest-verified.json`,
+            Body: payload,
+            ContentType: 'application/json; charset=utf-8',
+            CacheControl: 'no-store',
+          }),
+        ),
+      );
+    }
+
+    // Tier 2: Hourly snapshot
+    if (hourKey !== lastBackupHourKey) {
+      lastBackupHourKey = hourKey;
+      uploads.push(
+        r2Client.send(
+          new PutObjectCommand({
+            Bucket: r2Config.bucket,
+            Key: `${r2Config.backupPrefix}/state-${hourKey}.json`,
+            Body: payload,
+            ContentType: 'application/json; charset=utf-8',
+            CacheControl: 'no-store',
+          }),
+        ),
+      );
+    }
+
+    // Tier 3: Daily permanent snapshot
+    if (dayKey !== lastBackupDayKey) {
+      lastBackupDayKey = dayKey;
+      uploads.push(
+        r2Client.send(
+          new PutObjectCommand({
+            Bucket: r2Config.bucket,
+            Key: `${r2Config.backupPrefix}/daily-${dayKey}.json`,
+            Body: payload,
+            ContentType: 'application/json; charset=utf-8',
+            CacheControl: 'no-store',
+          }),
+        ),
+      );
+    }
+
+    if (uploads.length > 0) {
+      void Promise.allSettled(uploads);
+    }
   }
 
   async function persistSnapshotNow(): Promise<void> {
@@ -452,69 +748,124 @@ function createDurableStore() {
     if (mutationSeq <= flushedSeq) return;
 
     const targetSeq = mutationSeq;
-    const { payload, docCount } = buildSnapshotPayload();
-
-    // Hard safety guard: never wipe a previously populated cloud snapshot with an empty state
-    if (docCount === 0 && loadedDocCount > 0) {
-      console.warn('[Pardais Durable Store] Blocked attempt to overwrite non-empty state with empty snapshot.');
-      return;
-    }
 
     initStorageBackend();
     if (r2Client && r2Config) {
-      try {
-        await r2Client.send(
-          new PutObjectCommand({
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        const { payload, docCount, checksumSha256, nextRevision } = buildSnapshotPayload();
+
+        // Hard safety guard: never wipe a previously populated cloud snapshot with an empty state
+        if (docCount === 0 && loadedDocCount > 0) {
+          console.warn('[Pardais Durable Store] Blocked attempt to overwrite non-empty state with empty snapshot.');
+          return;
+        }
+
+        try {
+          // Check remote ETag before writing to prevent rolling-deploy overwrites between overlapping Railway containers
+          if (lastKnownETag) {
+            try {
+              const head = await r2Client.send(
+                new HeadObjectCommand({
+                  Bucket: r2Config.bucket,
+                  Key: r2Config.stateKey,
+                }),
+              );
+              const remoteETag = head.ETag || null;
+              if (remoteETag && remoteETag !== lastKnownETag) {
+                const remote = await readSnapshotFromR2Key(r2Config.stateKey);
+                if (remote.snapshot) {
+                  mergeRemoteSnapshotNonDestructively(remote.snapshot);
+                  lastKnownETag = remote.etag;
+                  console.log(
+                    `[Pardais Durable Store] Merged newer rolling-deploy R2 revision (${remote.snapshot.revision}) before writing.`,
+                  );
+                  continue;
+                }
+              }
+            } catch {
+              // If HeadObject fails transiently, proceed with conditional PutObject below
+            }
+          }
+
+          const putInput: any = {
             Bucket: r2Config.bucket,
             Key: r2Config.stateKey,
             Body: payload,
             ContentType: 'application/json; charset=utf-8',
             CacheControl: 'no-store',
-          }),
-        );
-        revision += 1;
-        lastSavedAtMs = Date.now();
-        flushedSeq = Math.max(flushedSeq, targetSeq);
-        loadedDocCount = Math.max(loadedDocCount, docCount);
-        lastError = null;
-
-        // Hourly rolling safety backup in R2
-        if (docCount > 0) {
-          const hourKey = new Date().toISOString().slice(0, 13); // YYYY-MM-DDTHH
-          if (hourKey !== lastBackupHourKey) {
-            lastBackupHourKey = hourKey;
-            void r2Client
-              .send(
-                new PutObjectCommand({
-                  Bucket: r2Config.bucket,
-                  Key: `${r2Config.backupPrefix}/state-${hourKey}.json`,
-                  Body: payload,
-                  ContentType: 'application/json; charset=utf-8',
-                  CacheControl: 'no-store',
-                }),
-              )
-              .catch(() => undefined);
+          };
+          if (lastKnownETag) {
+            putInput.IfMatch = lastKnownETag;
           }
+
+          let putRes: any;
+          try {
+            putRes = await r2Client.send(new PutObjectCommand(putInput));
+          } catch (condErr: any) {
+            const status = Number(condErr?.$metadata?.httpStatusCode || 0);
+            const code = String(condErr?.name || condErr?.Code || '');
+            if (status === 412 || /PreconditionFailed/i.test(code)) {
+              const remote = await readSnapshotFromR2Key(r2Config.stateKey);
+              if (remote.snapshot) {
+                mergeRemoteSnapshotNonDestructively(remote.snapshot);
+                lastKnownETag = remote.etag;
+                console.log(
+                  `[Pardais Durable Store] Resolved 412 ETag conflict by merging remote rev ${remote.snapshot.revision}.`,
+                );
+                continue;
+              }
+            }
+            if (putInput.IfMatch && (status === 400 || status === 501 || /NotImplemented/i.test(code))) {
+              delete putInput.IfMatch;
+              putRes = await r2Client.send(new PutObjectCommand(putInput));
+            } else {
+              throw condErr;
+            }
+          }
+
+          revision = nextRevision;
+          lastSavedAtMs = Date.now();
+          lastKnownETag = putRes?.ETag || lastKnownETag;
+          lastChecksumSha256 = checksumSha256;
+          flushedSeq = Math.max(flushedSeq, targetSeq);
+          loadedDocCount = Math.max(loadedDocCount, docCount);
+          dirtyDocKeys.clear();
+          deletedDocKeys.clear();
+          lastError = null;
+
+          await writeBackupIfDue(payload, docCount);
+          return;
+        } catch (err) {
+          lastError = err instanceof Error ? err.message : String(err);
+          if (attempt === 3) {
+            console.error('[Pardais Durable Store] R2 snapshot save failed:', lastError);
+            return;
+          }
+          await new Promise((r) => setTimeout(r, attempt * 250));
         }
-        return;
-      } catch (err) {
-        lastError = err instanceof Error ? err.message : String(err);
-        console.error('[Pardais Durable Store] R2 snapshot save failed:', lastError);
-        return;
       }
+      return;
     }
 
-    // Local disk atomic write fallback
+    // Local disk atomic write fallback (dev/test isolation)
+    const { payload, docCount, checksumSha256, nextRevision } = buildSnapshotPayload();
+    if (docCount === 0 && loadedDocCount > 0) {
+      console.warn('[Pardais Durable Store] Blocked attempt to overwrite non-empty local disk state with empty snapshot.');
+      return;
+    }
     try {
       const filePath = resolveLocalStateFile();
       await mkdir(path.dirname(filePath), { recursive: true });
       const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
       await writeFile(tmpPath, payload, 'utf8');
       await rename(tmpPath, filePath);
-      revision += 1;
+      revision = nextRevision;
       lastSavedAtMs = Date.now();
+      lastChecksumSha256 = checksumSha256;
       flushedSeq = Math.max(flushedSeq, targetSeq);
       loadedDocCount = Math.max(loadedDocCount, docCount);
+      dirtyDocKeys.clear();
+      deletedDocKeys.clear();
       lastError = null;
     } catch (err) {
       lastError = err instanceof Error ? err.message : String(err);
@@ -535,7 +886,6 @@ function createDurableStore() {
       while (mutationSeq > flushedSeq) {
         const beforeSeq = mutationSeq;
         await persistSnapshotNow();
-        // Break if persistence failed to advance flushedSeq to avoid an infinite tight loop
         if (flushedSeq < beforeSeq) break;
       }
     })().finally(() => {
@@ -544,17 +894,32 @@ function createDurableStore() {
     await flushInFlight;
   }
 
-  function markDirty(collectionPath: string, deferFlush = false): Promise<void> {
+  function markDirty(
+    collectionPath: string,
+    docId: string,
+    opts: { deferFlush?: boolean; deleted?: boolean; heartbeatOnly?: boolean } = {},
+  ): Promise<void> {
     mutationSeq += 1;
-    if (deferFlush) return Promise.resolve();
-    if (isCriticalCollectionPath(collectionPath)) {
+    if (collectionPath && docId) {
+      const cKey = docCompositeKey(collectionPath, docId);
+      if (opts.deleted) {
+        deletedDocKeys.add(cKey);
+        dirtyDocKeys.delete(cKey);
+      } else {
+        dirtyDocKeys.add(cKey);
+        deletedDocKeys.delete(cKey);
+      }
+    }
+    if (opts.deferFlush) return Promise.resolve();
+    if (isCriticalCollectionPath(collectionPath) && !opts.heartbeatOnly) {
       return flushNow();
     }
+    const delayMs = opts.heartbeatOnly ? 5000 : 1200;
     if (!debounceTimer) {
       debounceTimer = setTimeout(() => {
         debounceTimer = null;
         void flushNow();
-      }, 1000);
+      }, delayMs);
       debounceTimer.unref?.();
     }
     return Promise.resolve();
@@ -593,13 +958,14 @@ function createDurableStore() {
         await ensureHydrated();
         const col = getCollectionMap(collectionPath);
         const normalized = normalizeValue(data);
+        const heartbeatOnly = isHeartbeatOnlyWrite(collectionPath, data, Boolean(options?.merge));
         if (options?.merge) {
           const prev = col.get(id) || {};
           col.set(id, applyDotPathPatch(prev, normalized));
         } else {
           col.set(id, normalized);
         }
-        await markDirty(collectionPath, deferFlush);
+        await markDirty(collectionPath, id, { deferFlush, heartbeatOnly });
       },
       async set(data: Record<string, any>, options?: { merge?: boolean }) {
         return ref._setInternal(data, options, false);
@@ -611,7 +977,7 @@ function createDurableStore() {
           throw new Error(`Document already exists: ${docPath}`);
         }
         col.set(id, normalizeValue(data));
-        await markDirty(collectionPath, deferFlush);
+        await markDirty(collectionPath, id, { deferFlush });
       },
       async create(data: Record<string, any>) {
         return ref._createInternal(data, false);
@@ -620,8 +986,9 @@ function createDurableStore() {
         await ensureHydrated();
         const col = getCollectionMap(collectionPath);
         const prev = col.get(id) || {};
+        const heartbeatOnly = isHeartbeatOnlyWrite(collectionPath, data, true);
         col.set(id, applyDotPathPatch(prev, data));
-        await markDirty(collectionPath, deferFlush);
+        await markDirty(collectionPath, id, { deferFlush, heartbeatOnly });
       },
       async update(data: Record<string, any>) {
         return ref._updateInternal(data, false);
@@ -630,7 +997,7 @@ function createDurableStore() {
         await ensureHydrated();
         const col = store.get(collectionPath);
         if (col?.delete(id)) {
-          await markDirty(collectionPath, deferFlush);
+          await markDirty(collectionPath, id, { deferFlush, deleted: true });
         }
       },
       async delete() {
@@ -721,6 +1088,21 @@ function createDurableStore() {
     };
   }
 
+  function runWithTxMutex<T>(fn: () => Promise<T>): Promise<T> {
+    const prev = txMutex;
+    let release!: () => void;
+    txMutex = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    return prev.then(async () => {
+      try {
+        return await fn();
+      } finally {
+        release();
+      }
+    });
+  }
+
   const db: any = {
     collection(name: string) {
       return makeCollectionRef(name);
@@ -730,16 +1112,26 @@ function createDurableStore() {
       return Promise.all(refs.map((ref) => ref.get()));
     },
     batch() {
-      const ops: Array<{ col: string; run: () => Promise<void> }> = [];
+      const ops: Array<{ col: string; heartbeatOnly?: boolean; run: () => Promise<void> }> = [];
       return {
         set(ref: any, data: Record<string, any>, options?: { merge?: boolean }) {
-          ops.push({ col: String(ref?._collectionPath || ''), run: () => ref._setInternal(data, options, true) });
+          const col = String(ref?._collectionPath || '');
+          ops.push({
+            col,
+            heartbeatOnly: isHeartbeatOnlyWrite(col, data, Boolean(options?.merge)),
+            run: () => ref._setInternal(data, options, true),
+          });
         },
         create(ref: any, data: Record<string, any>) {
           ops.push({ col: String(ref?._collectionPath || ''), run: () => ref._createInternal(data, true) });
         },
         update(ref: any, data: Record<string, any>) {
-          ops.push({ col: String(ref?._collectionPath || ''), run: () => ref._updateInternal(data, true) });
+          const col = String(ref?._collectionPath || '');
+          ops.push({
+            col,
+            heartbeatOnly: isHeartbeatOnlyWrite(col, data, true),
+            run: () => ref._updateInternal(data, true),
+          });
         },
         delete(ref: any) {
           ops.push({ col: String(ref?._collectionPath || ''), run: () => ref._deleteInternal(true) });
@@ -748,11 +1140,11 @@ function createDurableStore() {
           await ensureHydrated();
           for (const op of ops) await op.run();
           if (ops.length > 0) {
-            const hasCritical = ops.some((o) => isCriticalCollectionPath(o.col));
+            const hasCritical = ops.some((o) => isCriticalCollectionPath(o.col) && !o.heartbeatOnly);
             if (hasCritical) {
               await flushNow();
             } else {
-              void markDirty('', false);
+              void markDirty('', '', { heartbeatOnly: true });
             }
           }
         },
@@ -760,47 +1152,170 @@ function createDurableStore() {
     },
     async runTransaction<T>(fn: (tx: any) => Promise<T>): Promise<T> {
       await ensureHydrated();
-      const writes: Array<{ col: string; run: () => Promise<void> }> = [];
-      const tx = {
-        get: (ref: any) => ref.get(),
-        set: (ref: any, data: Record<string, any>, options?: { merge?: boolean }) => {
-          writes.push({ col: String(ref?._collectionPath || ''), run: () => ref._setInternal(data, options, true) });
-        },
-        create: (ref: any, data: Record<string, any>) => {
-          writes.push({ col: String(ref?._collectionPath || ''), run: () => ref._createInternal(data, true) });
-        },
-        update: (ref: any, data: Record<string, any>) => {
-          writes.push({ col: String(ref?._collectionPath || ''), run: () => ref._updateInternal(data, true) });
-        },
-        delete: (ref: any) => {
-          writes.push({ col: String(ref?._collectionPath || ''), run: () => ref._deleteInternal(true) });
-        },
-      };
-      const result = await fn(tx);
-      for (const write of writes) await write.run();
-      if (writes.length > 0) {
-        const hasCritical = writes.some((w) => isCriticalCollectionPath(w.col));
-        if (hasCritical) {
-          await flushNow();
-        } else {
-          void markDirty('', false);
+      return runWithTxMutex(async () => {
+        const writes: Array<{ col: string; heartbeatOnly?: boolean; run: () => Promise<void> }> = [];
+        const tx = {
+          get: (ref: any) => ref.get(),
+          set: (ref: any, data: Record<string, any>, options?: { merge?: boolean }) => {
+            const col = String(ref?._collectionPath || '');
+            writes.push({
+              col,
+              heartbeatOnly: isHeartbeatOnlyWrite(col, data, Boolean(options?.merge)),
+              run: () => ref._setInternal(data, options, true),
+            });
+          },
+          create: (ref: any, data: Record<string, any>) => {
+            writes.push({ col: String(ref?._collectionPath || ''), run: () => ref._createInternal(data, true) });
+          },
+          update: (ref: any, data: Record<string, any>) => {
+            const col = String(ref?._collectionPath || '');
+            writes.push({
+              col,
+              heartbeatOnly: isHeartbeatOnlyWrite(col, data, true),
+              run: () => ref._updateInternal(data, true),
+            });
+          },
+          delete: (ref: any) => {
+            writes.push({ col: String(ref?._collectionPath || ''), run: () => ref._deleteInternal(true) });
+          },
+        };
+        const result = await fn(tx);
+        for (const write of writes) await write.run();
+        if (writes.length > 0) {
+          const hasCritical = writes.some((w) => isCriticalCollectionPath(w.col) && !w.heartbeatOnly);
+          if (hasCritical) {
+            await flushNow();
+          } else {
+            void markDirty('', '', { heartbeatOnly: true });
+          }
         }
-      }
-      return result;
+        return result;
+      });
     },
   };
+
+  async function createManualBackup(label = 'manual'): Promise<{
+    ok: boolean;
+    key: string;
+    docCount: number;
+    revision: number;
+    checksumSha256: string;
+    savedAt: string;
+  }> {
+    await ensureHydrated();
+    await flushNow();
+    initStorageBackend();
+    const { payload, docCount, checksumSha256 } = buildSnapshotPayload();
+    const safeLabel = String(label || 'manual').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32) || 'manual';
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    if (r2Client && r2Config) {
+      const key = `${r2Config.backupPrefix}/${safeLabel}-${stamp}.json`;
+      await r2Client.send(
+        new PutObjectCommand({
+          Bucket: r2Config.bucket,
+          Key: key,
+          Body: payload,
+          ContentType: 'application/json; charset=utf-8',
+          CacheControl: 'no-store',
+        }),
+      );
+      await r2Client.send(
+        new PutObjectCommand({
+          Bucket: r2Config.bucket,
+          Key: `${r2Config.backupPrefix}/latest-verified.json`,
+          Body: payload,
+          ContentType: 'application/json; charset=utf-8',
+          CacheControl: 'no-store',
+        }),
+      );
+      lastVerifiedBackupAtMs = Date.now();
+      return {
+        ok: true,
+        key,
+        docCount,
+        revision,
+        checksumSha256,
+        savedAt: new Date(lastVerifiedBackupAtMs).toISOString(),
+      };
+    }
+    const localBackupPath = resolveLocalStateFile().replace(/\.json$/i, `.${safeLabel}-${stamp}.json`);
+    await mkdir(path.dirname(localBackupPath), { recursive: true });
+    await writeFile(localBackupPath, payload, 'utf8');
+    lastVerifiedBackupAtMs = Date.now();
+    return {
+      ok: true,
+      key: localBackupPath,
+      docCount,
+      revision,
+      checksumSha256,
+      savedAt: new Date(lastVerifiedBackupAtMs).toISOString(),
+    };
+  }
+
+  async function listBackups(verifyLatest = false): Promise<BackupEntrySummary[]> {
+    initStorageBackend();
+    if (!r2Client || !r2Config) return [];
+    const res = await r2Client.send(
+      new ListObjectsV2Command({
+        Bucket: r2Config.bucket,
+        Prefix: `${r2Config.backupPrefix}/`,
+        MaxKeys: 50,
+      }),
+    );
+    const items: BackupEntrySummary[] = (res.Contents || [])
+      .filter((o) => Boolean(o.Key))
+      .map((o) => ({
+        key: String(o.Key),
+        sizeBytes: Number(o.Size || 0),
+        lastModified: o.LastModified instanceof Date ? o.LastModified.toISOString() : null,
+      }))
+      .sort((a, b) => Date.parse(b.lastModified || '') - Date.parse(a.lastModified || ''));
+
+    if (verifyLatest && items.length > 0) {
+      const toCheck = items.slice(0, 3);
+      await Promise.all(
+        toCheck.map(async (entry) => {
+          try {
+            const loaded = await readSnapshotFromR2Key(entry.key);
+            if (loaded.snapshot) {
+              entry.verified = true;
+              entry.revision = Number(loaded.snapshot.revision || 0);
+              entry.docCount = Object.values(loaded.snapshot.collections || {}).reduce(
+                (acc, col) => acc + Object.keys(col || {}).length,
+                0,
+              );
+            } else {
+              entry.verified = false;
+              entry.error = 'Empty backup file.';
+            }
+          } catch (err) {
+            entry.verified = false;
+            entry.error = err instanceof Error ? err.message : String(err);
+          }
+        }),
+      );
+    }
+
+    return items;
+  }
 
   function getStatus(): DurableFallbackStatus {
     initStorageBackend();
     return {
       driver,
+      environment: r2Config?.environment || 'development',
+      stateKey: r2Config?.stateKey || resolveLocalStateFile(),
       r2Configured: Boolean(r2Config),
       hydrated: hydrationStatus === 'loaded' || hydrationStatus === 'empty_confirmed',
       hydrationStatus,
       revision,
       documentCount: countDocs(),
       collectionCount: store.size,
+      collectionCounts: getCollectionCounts(),
       lastSavedAt: lastSavedAtMs > 0 ? new Date(lastSavedAtMs).toISOString() : null,
+      lastVerifiedBackupAt: lastVerifiedBackupAtMs > 0 ? new Date(lastVerifiedBackupAtMs).toISOString() : null,
+      lastChecksumSha256,
+      lastMergeConflictCount,
       lastError,
     };
   }
@@ -809,6 +1324,8 @@ function createDurableStore() {
     db,
     ensureHydrated,
     flushNow,
+    createManualBackup,
+    listBackups,
     getStatus,
   };
 }
@@ -831,6 +1348,15 @@ let cachedFallback: {
   isFallback: true;
   ensureHydrated: () => Promise<void>;
   flushNow: () => Promise<void>;
+  createManualBackup: (label?: string) => Promise<{
+    ok: boolean;
+    key: string;
+    docCount: number;
+    revision: number;
+    checksumSha256: string;
+    savedAt: string;
+  }>;
+  listBackups: (verifyLatest?: boolean) => Promise<BackupEntrySummary[]>;
   getStatus: () => DurableFallbackStatus;
 } | null = null;
 
@@ -900,6 +1426,8 @@ export function getLocalFallbackServices() {
     isFallback: true,
     ensureHydrated: store.ensureHydrated,
     flushNow: store.flushNow,
+    createManualBackup: store.createManualBackup,
+    listBackups: store.listBackups,
     getStatus: store.getStatus,
   };
   return cachedFallback;
@@ -913,4 +1441,14 @@ export async function flushDurableFallbackStore(): Promise<void> {
 export function getDurableFallbackStatus(): DurableFallbackStatus | null {
   if (!cachedFallback) return null;
   return cachedFallback.getStatus();
+}
+
+export async function createDurableManualBackup(label?: string) {
+  const svc = getLocalFallbackServices();
+  return svc.createManualBackup(label);
+}
+
+export async function listDurableBackups(verifyLatest = false): Promise<BackupEntrySummary[]> {
+  const svc = getLocalFallbackServices();
+  return svc.listBackups(verifyLatest);
 }

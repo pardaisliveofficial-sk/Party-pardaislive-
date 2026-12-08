@@ -39,7 +39,13 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import LivePkStage, { type PkMvpItem, type PkSessionData } from './components/LivePkStage';
+import LivePkStage, {
+  shouldPlayPkGiftAnimation,
+  type PkGiftAnimItem,
+  type PkLatestGift,
+  type PkMvpItem,
+  type PkSessionData,
+} from './components/LivePkStage';
 import LiveMemberSheets, { type LiveViewerPerson } from './components/LiveMemberSheets';
 import GiftAnimationPlayer from './components/GiftAnimationPlayer';
 import type { SharedMusicTrack } from './components/RoomMusicDrawer';
@@ -121,7 +127,16 @@ export default function LiveViewerConnected({ live, onClose, onOpenWallet, notif
   const [selectedCombo, setSelectedCombo] = useState<(typeof COMBO_OPTIONS)[number]>(1);
   const [giftTargetUid, setGiftTargetUid] = useState<string>(live.ownerUid || '');
   const [giftBusy, setGiftBusy] = useState(false);
-  const [activeGiftAnim, setActiveGiftAnim] = useState<(LiveGiftItem & { playKey: number }) | null>(null);
+  const [activeGiftAnim, setActiveGiftAnim] = useState<PkGiftAnimItem | null>(null);
+  const activeGiftAnimRef = useRef<PkGiftAnimItem | null>(null);
+  activeGiftAnimRef.current = activeGiftAnim;
+  const seenGiftAnimIdsRef = useRef<Set<string>>(new Set());
+  const giftAnimQueueRef = useRef<PkGiftAnimItem[]>([]);
+  const joinedAtMsRef = useRef<number>(Date.now());
+  const giftCatalogRef = useRef<LiveGiftItem[]>(FALLBACK_LIVE_GIFTS);
+  giftCatalogRef.current = giftCatalog;
+  const giftBusyRef = useRef<boolean>(false);
+  giftBusyRef.current = giftBusy;
   const [elapsed, setElapsed] = useState(0);
   const [cameraOn, setCameraOn] = useState(true);
   const [micOn, setMicOn] = useState(true);
@@ -151,7 +166,29 @@ export default function LiveViewerConnected({ live, onClose, onOpenWallet, notif
 
   // Side-specific Double Tap Heart PK Scoring Batch Buffer (Zero Coin Deduction)
   const pendingDoubleTapsRef = useRef<{ left: number; right: number }>({ left: 0, right: 0 });
+  const pendingDoubleTapPtsRef = useRef<{ left: number; right: number }>({ left: 0, right: 0 });
+  const optimisticTapDeltaRef = useRef<{ left: number; right: number }>({ left: 0, right: 0 });
   const dtFlushTimerRef = useRef<number | null>(null);
+
+  const enqueueGiftAnim = useCallback((item: Omit<PkGiftAnimItem, 'playKey'>) => {
+    if (hasLeftRef.current || !item.animationUrl) return;
+    const entry: PkGiftAnimItem = {
+      ...item,
+      playKey: Date.now() + Math.random(),
+    };
+    if (!activeGiftAnimRef.current) {
+      activeGiftAnimRef.current = entry;
+      setActiveGiftAnim(entry);
+    } else {
+      giftAnimQueueRef.current = [...giftAnimQueueRef.current.slice(-9), entry];
+    }
+  }, []);
+
+  const finishActiveGiftAnim = useCallback(() => {
+    const next = giftAnimQueueRef.current.shift() || null;
+    activeGiftAnimRef.current = next;
+    setActiveGiftAnim(next);
+  }, []);
 
   const cohostSessionRef = useRef<PkSessionData | null>(null);
   cohostSessionRef.current = cohostSession;
@@ -591,6 +628,8 @@ export default function LiveViewerConnected({ live, onClose, onOpenWallet, notif
   }, [live.id]);
 
   const leaveLive = useCallback(async () => {
+    giftAnimQueueRef.current = [];
+    activeGiftAnimRef.current = null;
     setActiveGiftAnim(null);
     if (!hasLeftRef.current) {
       hasLeftRef.current = true;
@@ -628,7 +667,105 @@ export default function LiveViewerConnected({ live, onClose, onOpenWallet, notif
         if (Array.isArray(d.viewersList)) setViewersList(d.viewersList);
         if (Array.isArray(d.moderatorUids)) setModeratorUids(d.moderatorUids);
         setHeartCount(Number(d.heartCount || 0));
-        setCohostSession(d.cohostSession || null);
+
+        const nextSession: PkSessionData | null = d.cohostSession || null;
+        if (nextSession) {
+          const optL = optimisticTapDeltaRef.current.left;
+          const optR = optimisticTapDeltaRef.current.right;
+          setCohostSession(
+            optL > 0 || optR > 0
+              ? {
+                  ...nextSession,
+                  leftScore: Math.max(0, Number(nextSession.leftScore || 0)) + optL,
+                  rightScore: Math.max(0, Number(nextSession.rightScore || 0)) + optR,
+                }
+              : nextSession
+          );
+        } else {
+          setCohostSession(null);
+        }
+
+        const myUidNowForGift = auth.currentUser?.uid || '';
+        const resolveGiftAnimMeta = (g: Partial<PkLatestGift>) => {
+          const matched = giftCatalogRef.current.find(
+            (item) =>
+              (g.giftId && item.id && String(item.id) === String(g.giftId)) ||
+              (g.giftName && item.name && item.name.toLowerCase() === String(g.giftName).toLowerCase())
+          );
+          const url = String(g.animationUrl || matched?.animationUrl || '').trim();
+          return {
+            animationUrl: url,
+            animationType: (g.animationType || matched?.animationType || 'auto') as 'webm' | 'svga' | 'auto',
+            opacity: typeof g.opacity === 'number' ? g.opacity : matched?.opacity ?? 0.9,
+            volume: typeof g.volume === 'number' ? g.volume : matched?.volume ?? 1,
+          };
+        };
+
+        if (nextSession && nextSession.status !== 'ended') {
+          const pkGifts: PkLatestGift[] =
+            Array.isArray(nextSession.recentGifts) && nextSession.recentGifts.length > 0
+              ? nextSession.recentGifts
+              : nextSession.latestGift
+                ? [nextSession.latestGift]
+                : [];
+          for (const g of pkGifts) {
+            const gid = String(g?.id || '');
+            if (!gid || seenGiftAnimIdsRef.current.has(gid)) continue;
+            if (myUidNowForGift && g.senderUid === myUidNowForGift && giftBusyRef.current) continue;
+            const createdMs = Number(g.createdAtMs || 0);
+            if (createdMs > 0 && (createdMs < joinedAtMsRef.current - 5000 || Date.now() - createdMs > 25_000)) {
+              seenGiftAnimIdsRef.current.add(gid);
+              continue;
+            }
+            seenGiftAnimIdsRef.current.add(gid);
+            if (
+              shouldPlayPkGiftAnimation({
+                gift: g,
+                session: nextSession,
+                roomPrimaryHostUid: roomHostUidRef.current,
+                currentUid: myUidNowForGift,
+              })
+            ) {
+              const meta = resolveGiftAnimMeta(g);
+              if (meta.animationUrl) {
+                enqueueGiftAnim({
+                  id: gid,
+                  giftId: g.giftId,
+                  giftName: g.giftName || 'Gift',
+                  animationUrl: meta.animationUrl,
+                  animationType: meta.animationType,
+                  opacity: meta.opacity,
+                  volume: meta.volume,
+                });
+              }
+            }
+          }
+        } else if (Array.isArray(d.recentGifts) && d.recentGifts.length > 0) {
+          for (const g of d.recentGifts) {
+            const gid = String(g?.id || '');
+            if (!gid || seenGiftAnimIdsRef.current.has(gid)) continue;
+            if (myUidNowForGift && g.senderUid === myUidNowForGift && giftBusyRef.current) continue;
+            const createdMs = Number(g.createdAtMs || 0);
+            if (createdMs > 0 && (createdMs < joinedAtMsRef.current - 5000 || Date.now() - createdMs > 25_000)) {
+              seenGiftAnimIdsRef.current.add(gid);
+              continue;
+            }
+            seenGiftAnimIdsRef.current.add(gid);
+            const meta = resolveGiftAnimMeta(g);
+            if (meta.animationUrl) {
+              enqueueGiftAnim({
+                id: gid,
+                giftId: g.giftId,
+                giftName: g.giftName || 'Gift',
+                animationUrl: meta.animationUrl,
+                animationType: meta.animationType,
+                opacity: meta.opacity,
+                volume: meta.volume,
+              });
+            }
+          }
+        }
+
         if (d.music !== undefined) setLiveMusic(d.music || null);
         if (d.startedAt) {
           const start = Date.parse(d.startedAt);
@@ -780,8 +917,19 @@ export default function LiveViewerConnected({ live, onClose, onOpenWallet, notif
       } else {
         setCoinBalance((prev) => Math.max(0, prev - totalCost));
       }
+      if (r.data?.id) {
+        seenGiftAnimIdsRef.current.add(String(r.data.id));
+      }
       if (selectedGift.animationUrl && !hasLeftRef.current) {
-        setActiveGiftAnim({ ...selectedGift, playKey: Date.now() });
+        enqueueGiftAnim({
+          id: String(r.data?.id || `local_${Date.now()}`),
+          giftId: selectedGift.id,
+          giftName: selectedGift.name,
+          animationUrl: selectedGift.animationUrl,
+          animationType: selectedGift.animationType || 'auto',
+          opacity: selectedGift.opacity ?? 0.9,
+          volume: selectedGift.volume ?? 1,
+        });
       }
       if (r.data?.gifterBoosterAwarded) {
         notify('🥊⚡ 50,000 Coins PK Milestone! You unlocked a 30s 3X Gifter Booster in PK Boosters!');
@@ -838,60 +986,92 @@ export default function LiveViewerConnected({ live, onClose, onOpenWallet, notif
   const flushPkDoubleTaps = useCallback(async () => {
     dtFlushTimerRef.current = null;
     const session = cohostSessionRef.current;
-    if (!session || session.status !== 'pk_active') {
-      pendingDoubleTapsRef.current = { left: 0, right: 0 };
-      return;
-    }
     const leftCount = pendingDoubleTapsRef.current.left;
     const rightCount = pendingDoubleTapsRef.current.right;
+    const leftPtsBatch = pendingDoubleTapPtsRef.current.left;
+    const rightPtsBatch = pendingDoubleTapPtsRef.current.right;
     pendingDoubleTapsRef.current = { left: 0, right: 0 };
+    pendingDoubleTapPtsRef.current = { left: 0, right: 0 };
 
-    const sides: Array<{ side: 'left' | 'right'; count: number }> = [];
-    if (leftCount > 0) sides.push({ side: 'left', count: Math.min(5, leftCount) });
-    if (rightCount > 0) sides.push({ side: 'right', count: Math.min(5, rightCount) });
+    if (!session || session.status !== 'pk_active') {
+      optimisticTapDeltaRef.current = { left: 0, right: 0 };
+      return;
+    }
+
+    const sides: Array<{ side: 'left' | 'right'; count: number; ptsBatch: number }> = [];
+    if (leftCount > 0) sides.push({ side: 'left', count: Math.min(5, leftCount), ptsBatch: leftPtsBatch });
+    if (rightCount > 0) sides.push({ side: 'right', count: Math.min(5, rightCount), ptsBatch: rightPtsBatch });
     if (sides.length === 0) return;
 
     try {
       const token = await firebaseToken();
-      if (!token) return;
+      if (!token) {
+        optimisticTapDeltaRef.current.left = Math.max(0, optimisticTapDeltaRef.current.left - leftPtsBatch);
+        optimisticTapDeltaRef.current.right = Math.max(0, optimisticTapDeltaRef.current.right - rightPtsBatch);
+        return;
+      }
       for (const item of sides) {
         const idempotencyKey = `dt_${item.side}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-        const r = await api.post('/api/live/pk/double-tap', {
-          firebaseToken: token,
-          sessionId: session.id,
-          side: item.side,
-          eventsCount: item.count,
-          heartsAdded: item.count,
-          idempotencyKey,
-        });
-        if (r.data?.accepted && typeof r.data?.leftScore === 'number' && typeof r.data?.rightScore === 'number') {
-          setCohostSession((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  leftScore: r.data.leftScore,
-                  rightScore: r.data.rightScore,
-                  leftFloatingHearts: r.data.leftFloatingHearts ?? prev.leftFloatingHearts,
-                  rightFloatingHearts: r.data.rightFloatingHearts ?? prev.rightFloatingHearts,
-                }
-              : prev
+        try {
+          const r = await api.post('/api/live/pk/double-tap', {
+            firebaseToken: token,
+            sessionId: session.id,
+            side: item.side,
+            eventsCount: item.count,
+            heartsAdded: item.count,
+            idempotencyKey,
+          });
+          optimisticTapDeltaRef.current[item.side] = Math.max(
+            0,
+            optimisticTapDeltaRef.current[item.side] - item.ptsBatch
+          );
+          if (r.data?.accepted && typeof r.data?.leftScore === 'number' && typeof r.data?.rightScore === 'number') {
+            const remL = optimisticTapDeltaRef.current.left;
+            const remR = optimisticTapDeltaRef.current.right;
+            setCohostSession((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    leftScore: Number(r.data.leftScore) + remL,
+                    rightScore: Number(r.data.rightScore) + remR,
+                    leftFloatingHearts: r.data.leftFloatingHearts ?? prev.leftFloatingHearts,
+                    rightFloatingHearts: r.data.rightFloatingHearts ?? prev.rightFloatingHearts,
+                  }
+                : prev
+            );
+          }
+        } catch {
+          optimisticTapDeltaRef.current[item.side] = Math.max(
+            0,
+            optimisticTapDeltaRef.current[item.side] - item.ptsBatch
           );
         }
       }
     } catch {
-      // Ignore transient rate-limit or match-ended rejection
+      optimisticTapDeltaRef.current.left = Math.max(0, optimisticTapDeltaRef.current.left - leftPtsBatch);
+      optimisticTapDeltaRef.current.right = Math.max(0, optimisticTapDeltaRef.current.right - rightPtsBatch);
     }
   }, []);
 
   const handlePkSideDoubleTap = useCallback(
-    (side: 'left' | 'right') => {
+    (side: 'left' | 'right', pointsAdded: number = 1) => {
       if (streamEnded) return;
+      const pts = Math.max(1, Math.floor(Number(pointsAdded || 1)));
       setHearts((v) => [...v.slice(-18), Date.now() + Math.random()]);
       pendingDoubleTapsRef.current[side] = Math.min(5, pendingDoubleTapsRef.current[side] + 1);
+      pendingDoubleTapPtsRef.current[side] += pts;
+      optimisticTapDeltaRef.current[side] += pts;
+      // Immediately reflect double-tap score increase on the PK score bar
+      setCohostSession((prev) => {
+        if (!prev || prev.status !== 'pk_active') return prev;
+        return side === 'left'
+          ? { ...prev, leftScore: Math.max(0, Math.floor(Number(prev.leftScore || 0))) + pts }
+          : { ...prev, rightScore: Math.max(0, Math.floor(Number(prev.rightScore || 0))) + pts };
+      });
       if (!dtFlushTimerRef.current) {
         dtFlushTimerRef.current = window.setTimeout(() => {
           void flushPkDoubleTaps();
-        }, 420);
+        }, 260);
       }
     },
     [flushPkDoubleTaps, streamEnded]
@@ -1562,8 +1742,8 @@ export default function LiveViewerConnected({ live, onClose, onOpenWallet, notif
             opacity={activeGiftAnim.opacity ?? 0.9}
             volume={activeGiftAnim.volume ?? 1}
             muted={false}
-            onEnded={() => setActiveGiftAnim(null)}
-            onError={() => setActiveGiftAnim(null)}
+            onEnded={finishActiveGiftAnim}
+            onError={finishActiveGiftAnim}
           />
         </div>
       )}

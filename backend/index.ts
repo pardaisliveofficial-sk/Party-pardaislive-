@@ -3,6 +3,8 @@ import {
   getLocalFallbackServices,
   flushDurableFallbackStore,
   getDurableFallbackStatus,
+  createDurableManualBackup,
+  listDurableBackups,
 } from './localFallback.ts';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -69,18 +71,23 @@ import {
 } from './chatMediaAndCalls.ts';
 import {
   type EmailOtpPurpose,
+  SESSION_TOKEN_PREFIX,
+  buildSessionCookieHeader,
   checkLoginLockout,
   clearLoginFailures,
   createAndSendEmailOtp,
+  createSignedSessionToken,
   emailDocKey,
   getResendHealthSummary,
   hashPassword,
   isValidEmail,
   normalizeEmail,
+  parseSessionCookie,
   recordLoginFailure,
   validatePassword,
   verifyAndConsumeEmailOtp,
   verifyPassword,
+  verifySignedSessionToken,
 } from './emailAuth.ts';
 import {
   SAFEPAY_COIN_PACKAGES,
@@ -228,9 +235,15 @@ function enrichPkSessionPayload(id: string, sd: Record<string, any>, nowMs: numb
     rightBooster: (sd.rightBooster || null) as PkActiveBoosterState | null,
     config: cfg,
   });
+  const recentGifts = Array.isArray(sd.recentGifts)
+    ? sd.recentGifts.filter((g: any) => g && g.id && nowMs - Number(g.createdAtMs || 0) < 60_000).slice(-12)
+    : sd.latestGift && sd.latestGift.id && nowMs - Number(sd.latestGift.createdAtMs || 0) < 60_000
+      ? [sd.latestGift]
+      : [];
   return {
     id,
     ...sd,
+    recentGifts,
     pkStartedAt: sd.pkStartedAt?.toDate?.()?.toISOString?.() || null,
     pkEndsAt: sd.pkEndsAt?.toDate?.()?.toISOString?.() || null,
     pkRequestedAt: sd.pkRequestedAt?.toDate?.()?.toISOString?.() || null,
@@ -1405,33 +1418,269 @@ async function ensureVerifiedUserProfileDoc(db: any, decoded: any) {
   }
 }
 
+const uidAliasCache = new Map<string, string>();
+
+function scoreUserRecordRichness(data: Record<string, any> | null | undefined): number {
+  if (!data) return -1;
+  const coins = Math.max(0, Number(data.coinBalance ?? data.coinsBalance ?? 0));
+  const diamonds = Math.max(0, Number(data.earningDiamonds ?? data.diamondsBalance ?? 0));
+  const spent = Math.max(0, Number(data.totalQualifyingCoinsSpent ?? data.totalCoinsGifted ?? 0));
+  const level = Math.max(0, Number(data.level ?? 0));
+  const gifts = Math.max(0, Number(data.totalGiftsSent ?? 0)) + Math.max(0, Number(data.totalGiftsReceived ?? 0));
+  const vipBonus = data.vipLevel || data.vipLabel ? 50_000 : 0;
+  const kycBonus = data.verifiedTag || data.kycStatus === 'approved' ? 50_000 : 0;
+  const customPhotoBonus = data.photoStorage === 'firestore' || data.photoKey ? 10_000 : 0;
+  return coins + diamonds * 2 + spent + level * 100_000 + gifts * 500 + vipBonus + kycBonus + customPhotoBonus;
+}
+
+function toTimestampMs(val: any): number {
+  if (!val) return Number.MAX_SAFE_INTEGER;
+  if (typeof val?.toDate === 'function') {
+    const ms = val.toDate().getTime();
+    return Number.isFinite(ms) ? ms : Number.MAX_SAFE_INTEGER;
+  }
+  if (val instanceof Date) {
+    const ms = val.getTime();
+    return Number.isFinite(ms) ? ms : Number.MAX_SAFE_INTEGER;
+  }
+  const parsed = Date.parse(String(val));
+  return Number.isFinite(parsed) ? parsed : Number.MAX_SAFE_INTEGER;
+}
+
+async function findCanonicalUserDocByEmail(
+  db: any,
+  rawEmail: string
+): Promise<{ uid: string; data: Record<string, any> } | null> {
+  const email = normalizeEmail(rawEmail);
+  if (!isValidEmail(email)) return null;
+
+  const candidates = new Map<string, Record<string, any>>();
+
+  // 1) Fast indexed lookup by normalized email
+  const exactSnap = await db.collection('ppUsers').where('email', '==', email).limit(10).get().catch(() => ({ docs: [] }));
+  for (const d of exactSnap.docs || []) {
+    if (d?.id) candidates.set(String(d.id), (d.data?.() || {}) as Record<string, any>);
+  }
+
+  // 2) Check ppEmailCredentials pointer (links email -> canonical UID)
+  const credSnap = await db.collection('ppEmailCredentials').doc(emailDocKey(email)).get().catch(() => null);
+  const credUid = String(credSnap?.data?.()?.uid || '').trim();
+  if (credUid && !candidates.has(credUid)) {
+    const uSnap = await db.collection('ppUsers').doc(credUid).get().catch(() => null);
+    if (uSnap?.exists) {
+      candidates.set(credUid, (uSnap.data?.() || {}) as Record<string, any>);
+    }
+  }
+
+  // 3) Case-insensitive fallback scan if email was originally stored with uppercase characters (e.g. Ali@Gmail.com)
+  if (candidates.size === 0) {
+    const allUsersSnap = await db.collection('ppUsers').get().catch(() => ({ docs: [] }));
+    for (const d of allUsersSnap.docs || []) {
+      const data = (d?.data?.() || {}) as Record<string, any>;
+      if (normalizeEmail(data.email) === email) {
+        candidates.set(String(d.id), data);
+      }
+    }
+  }
+
+  if (candidates.size === 0) return null;
+
+  // Pick the richest/oldest existing user doc so balances, levels, reels, and publicId are NEVER lost
+  let bestUid = '';
+  let bestData: Record<string, any> = {};
+  let bestScore = -1;
+  let bestCreated = Number.MAX_SAFE_INTEGER;
+
+  for (const [uid, data] of candidates.entries()) {
+    const score = scoreUserRecordRichness(data);
+    const createdMs = toTimestampMs(data.createdAt);
+    if (
+      !bestUid ||
+      score > bestScore ||
+      (score === bestScore && createdMs < bestCreated)
+    ) {
+      bestUid = uid;
+      bestData = data;
+      bestScore = score;
+      bestCreated = createdMs;
+    }
+  }
+
+  return bestUid ? { uid: bestUid, data: bestData } : null;
+}
+
+async function resolveCanonicalUidForVerifiedEmail(
+  db: any,
+  incomingUid: string,
+  rawEmail: string
+): Promise<string> {
+  const cleanIncoming = String(incomingUid || '').trim();
+  const email = normalizeEmail(rawEmail);
+  if (!cleanIncoming) return cleanIncoming;
+
+  const cached = uidAliasCache.get(cleanIncoming);
+  if (cached) return cached;
+
+  // Check persisted alias table first
+  const aliasSnap = await db.collection('ppUidAliases').doc(cleanIncoming).get().catch(() => null);
+  const existingAliasTarget = String(aliasSnap?.data?.()?.canonicalUid || '').trim();
+  if (existingAliasTarget) {
+    uidAliasCache.set(cleanIncoming, existingAliasTarget);
+    return existingAliasTarget;
+  }
+
+  if (!isValidEmail(email)) return cleanIncoming;
+
+  const existingByEmail = await findCanonicalUserDocByEmail(db, email);
+  if (!existingByEmail || existingByEmail.uid === cleanIncoming) {
+    return cleanIncoming;
+  }
+
+  // Compare incoming UID doc (if any) vs existing email owner doc
+  const incomingSnap = await db.collection('ppUsers').doc(cleanIncoming).get().catch(() => null);
+  let canonicalUid = existingByEmail.uid;
+  let secondaryUid = cleanIncoming;
+
+  if (incomingSnap?.exists) {
+    const incomingData = (incomingSnap.data?.() || {}) as Record<string, any>;
+    const incomingScore = scoreUserRecordRichness(incomingData);
+    const existingScore = scoreUserRecordRichness(existingByEmail.data);
+    const incomingCreated = toTimestampMs(incomingData.createdAt);
+    const existingCreated = toTimestampMs(existingByEmail.data?.createdAt);
+    if (
+      incomingScore > existingScore ||
+      (incomingScore === existingScore && incomingCreated < existingCreated)
+    ) {
+      canonicalUid = cleanIncoming;
+      secondaryUid = existingByEmail.uid;
+    }
+  }
+
+  // Bind secondary UID -> canonical UID permanently (non-destructive; never deletes either doc)
+  const now = new Date();
+  await db
+    .collection('ppUidAliases')
+    .doc(secondaryUid)
+    .set(
+      {
+        incomingUid: secondaryUid,
+        canonicalUid,
+        email,
+        linkedAt: now,
+      },
+      { merge: true }
+    )
+    .catch(() => undefined);
+
+  // Keep ppEmailCredentials aligned with canonicalUid if it exists
+  const credRef = db.collection('ppEmailCredentials').doc(emailDocKey(email));
+  const credSnap = await credRef.get().catch(() => null);
+  if (credSnap?.exists && String(credSnap.data()?.uid || '') !== canonicalUid) {
+    await credRef.set({ uid: canonicalUid, updatedAt: now }, { merge: true }).catch(() => undefined);
+  }
+
+  uidAliasCache.set(secondaryUid, canonicalUid);
+  return secondaryUid === cleanIncoming ? canonicalUid : cleanIncoming;
+}
+
 async function verifyFirebaseJwtToken(svc: any, token: string): Promise<any> {
-  const tokenAud = peekJwtAud(token);
-  if (!svc.isFallback) {
+  const cleanToken = String(token || '').trim();
+  let decoded: any;
+
+  if (cleanToken.startsWith(SESSION_TOKEN_PREFIX)) {
+    decoded = await verifySignedSessionToken(svc.db, cleanToken);
+  } else if (!svc.isFallback) {
+    const tokenAud = peekJwtAud(cleanToken);
     if (tokenAud && EXTRA_AUTH_PROJECT_IDS.has(tokenAud) && tokenAud !== svc.projectId) {
-      return getVerifierAuth(tokenAud).verifyIdToken(token);
+      decoded = await getVerifierAuth(tokenAud).verifyIdToken(cleanToken);
+    } else {
+      decoded = await svc.auth.verifyIdToken(cleanToken);
     }
-    return svc.auth.verifyIdToken(token);
-  }
-  // Even without a Firestore Admin service account, Firebase ID tokens can be verified
-  // cryptographically against Google's public keys using only projectId (no IAM required).
-  const verifierProject = tokenAud && EXTRA_AUTH_PROJECT_IDS.has(tokenAud) ? tokenAud : PRIMARY_PROJECT_ID;
-  try {
-    return await getVerifierAuth(verifierProject).verifyIdToken(token);
-  } catch (err: any) {
-    const msg = String(err?.message || '');
-    // Only fall back to local JWT decode if outbound public-key fetch failed (offline dev); reject invalid/expired tokens.
-    if (/network|ENOTFOUND|ETIMEDOUT|fetch failed|EAI_AGAIN/i.test(msg)) {
-      return svc.auth.verifyIdToken(token);
+  } else {
+    // Even without a Firestore Admin service account, Firebase ID tokens can be verified
+    // cryptographically against Google's public keys using only projectId (no IAM required).
+    const tokenAud = peekJwtAud(cleanToken);
+    const verifierProject = tokenAud && EXTRA_AUTH_PROJECT_IDS.has(tokenAud) ? tokenAud : PRIMARY_PROJECT_ID;
+    try {
+      decoded = await getVerifierAuth(verifierProject).verifyIdToken(cleanToken);
+    } catch (err: any) {
+      const msg = String(err?.message || '');
+      // Only fall back to local JWT decode if outbound public-key fetch failed (offline dev); reject invalid/expired tokens.
+      if (/network|ENOTFOUND|ETIMEDOUT|fetch failed|EAI_AGAIN/i.test(msg)) {
+        decoded = await svc.auth.verifyIdToken(cleanToken);
+      } else {
+        throw err;
+      }
     }
-    throw err;
   }
+
+  // Unify Google & Email/Password sign-ins under the exact same canonical UID when email is verified
+  const email = normalizeEmail(decoded?.email);
+  const signInProvider = String(decoded?.firebase?.sign_in_provider || decoded?.authProvider || '');
+  const isVerifiedEmail =
+    Boolean(decoded?.isPardaisSession) ||
+    decoded?.email_verified === true ||
+    signInProvider === 'google.com' ||
+    signInProvider === 'password';
+
+  if (decoded?.uid && isValidEmail(email) && isVerifiedEmail) {
+    const canonicalUid = await resolveCanonicalUidForVerifiedEmail(svc.db, String(decoded.uid), email);
+    if (canonicalUid && canonicalUid !== decoded.uid) {
+      decoded = {
+        ...decoded,
+        authUid: decoded.uid,
+        uid: canonicalUid,
+        email,
+      };
+    } else if (decoded.email !== email) {
+      decoded = { ...decoded, email };
+    }
+  }
+
+  return decoded;
+}
+
+function assertCookieCsrfSafe(ctx: any): void {
+  const method = String(ctx.event?.method || 'GET').toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return;
+  const xrw = String(ctx.event?.headers?.['x-requested-with'] || ctx.headers?.['x-requested-with'] || '').trim();
+  if (xrw) return;
+  const origin = String(ctx.event?.headers?.origin || ctx.headers?.origin || '').trim().replace(/\/$/, '');
+  const host = String(
+    ctx.event?.headers?.['x-forwarded-host'] ||
+      ctx.event?.headers?.host ||
+      ctx.headers?.['x-forwarded-host'] ||
+      ctx.headers?.host ||
+      ''
+  ).trim();
+  if (origin) {
+    try {
+      const originHost = new URL(origin).host;
+      if (
+        originHost === host ||
+        origin === 'https://pardaisparty.soulverseapps.com' ||
+        origin === 'https://localhost' ||
+        origin === 'capacitor://localhost'
+      ) {
+        return;
+      }
+    } catch {
+      // fall through to reject
+    }
+  }
+  throw new Error('Cross-site request blocked.');
 }
 
 async function verifiedUser(ctx) {
   const body = (ctx.body || {}) as { firebaseToken?: string };
   const header = ctx.event?.headers?.authorization || ctx.event?.headers?.Authorization || '';
-  const token = body.firebaseToken || String(header).replace(/^Bearer\s+/i, '');
+  const bearerToken = String(header).replace(/^Bearer\s+/i, '').trim();
+  const explicitToken = body.firebaseToken || bearerToken;
+  const cookieToken = explicitToken ? '' : parseSessionCookie(ctx.event?.headers?.cookie || ctx.headers?.cookie);
+  if (cookieToken) {
+    assertCookieCsrfSafe(ctx);
+  }
+  const token = explicitToken || cookieToken;
   if (!token) throw new Error('Sign in is required.');
   const svc = await services();
   const decoded = await verifyFirebaseJwtToken(svc, token);
@@ -1784,10 +2033,14 @@ export const handler = router({
         fallback: fallbackStatus
           ? {
               driver: fallbackStatus.driver,
+              environment: fallbackStatus.environment,
               hydrated: fallbackStatus.hydrated,
               revision: fallbackStatus.revision,
               documentCount: fallbackStatus.documentCount,
+              collectionCounts: fallbackStatus.collectionCounts,
               lastSavedAt: fallbackStatus.lastSavedAt,
+              lastVerifiedBackupAt: fallbackStatus.lastVerifiedBackupAt,
+              lastMergeConflictCount: fallbackStatus.lastMergeConflictCount,
             }
           : null,
       },
@@ -1812,6 +2065,52 @@ export const handler = router({
       return error(e instanceof Error ? e.message : 'Could not recover reels from R2.', 500);
     }
   }],
+  'POST /api/super-admin/persistence/status': [async (ctx) => {
+    try {
+      const caller = await verifiedUser(ctx);
+      if (!isSuperAdminEmail(caller.email)) {
+        return error('Super Admin access required.', 403);
+      }
+      const svc = await services();
+      const fallbackStatus = svc.isFallback ? getDurableFallbackStatus() : null;
+      const verify = Boolean((ctx.body || {}).verifyBackups);
+      const backups = svc.isFallback ? await listDurableBackups(verify).catch(() => []) : [];
+      return json({
+        ok: true,
+        mode: svc.persistenceMode,
+        durable: Boolean(!svc.isFallback || fallbackStatus?.r2Configured),
+        projectId: svc.projectId,
+        databaseId: svc.databaseId,
+        credentialProjectId: adminCredentialProjectId || null,
+        recoveredReelsCount: r2ReelsRecoveredCount,
+        fallback: fallbackStatus,
+        backups,
+      });
+    } catch (e) {
+      return error(e instanceof Error ? e.message : 'Could not read persistence status.', 500);
+    }
+  }],
+  'POST /api/super-admin/persistence/backup-now': [async (ctx) => {
+    try {
+      const caller = await verifiedUser(ctx);
+      if (!isSuperAdminEmail(caller.email)) {
+        return error('Super Admin access required.', 403);
+      }
+      const svc = await services();
+      if (!svc.isFallback) {
+        return json({
+          ok: true,
+          mode: 'cloud_firestore',
+          message: 'Live Cloud Firestore is active; managed Google Cloud backups apply.',
+        });
+      }
+      const label = String((ctx.body || {}).label || 'manual').trim().slice(0, 32) || 'manual';
+      const result = await createDurableManualBackup(label);
+      return json(result);
+    } catch (e) {
+      return error(e instanceof Error ? e.message : 'Could not create backup snapshot.', 500);
+    }
+  }],
   'GET /api/levels/config': [async () => {
     try {
       const { db } = await services();
@@ -1823,6 +2122,55 @@ export const handler = router({
   }],
   'GET /api/auth/email/status': [async () => {
     return json(getResendHealthSummary());
+  }],
+  'GET /api/auth/session': [async (ctx) => {
+    try {
+      const header = String(ctx.event?.headers?.authorization || ctx.event?.headers?.Authorization || '');
+      const bearer = header.replace(/^Bearer\s+/i, '').trim();
+      const cookieToken = parseSessionCookie(ctx.event?.headers?.cookie || ctx.headers?.cookie);
+      const token = bearer.startsWith(SESSION_TOKEN_PREFIX) ? bearer : cookieToken;
+      if (!token || !token.startsWith(SESSION_TOKEN_PREFIX)) {
+        return json({ authenticated: false });
+      }
+      const { db } = await services();
+      const verified = await verifySignedSessionToken(db, token);
+      const canonicalUid = await resolveCanonicalUidForVerifiedEmail(db, verified.uid, verified.email);
+      try {
+        await enforceUserAccess(db, { uid: canonicalUid, email: verified.email }, ctx);
+      } catch (accessErr) {
+        return error(
+          accessErr instanceof Error ? accessErr.message : 'This account cannot sign in right now.',
+          403
+        );
+      }
+      const userSnap = await db.collection('ppUsers').doc(canonicalUid).get().catch(() => null);
+      const userData = (userSnap?.data?.() || {}) as Record<string, any>;
+      return json({
+        authenticated: true,
+        sessionToken: token,
+        user: {
+          uid: canonicalUid,
+          email: verified.email,
+          displayName: String(userData.displayName || verified.name || verified.email.split('@')[0]),
+          photoURL: String(userData.photoURL || verified.picture || ''),
+          authProvider: verified.authProvider,
+        },
+      });
+    } catch {
+      return json({ authenticated: false });
+    }
+  }],
+  'POST /api/auth/logout': [async (ctx) => {
+    try {
+      assertCookieCsrfSafe(ctx);
+    } catch (e) {
+      return error(e instanceof Error ? e.message : 'Cross-site request blocked.', 403);
+    }
+    return json(
+      { ok: true, signedOut: true },
+      200,
+      { 'Set-Cookie': buildSessionCookieHeader(null) }
+    );
   }],
   'POST /api/auth/email/send-otp': [async (ctx) => {
     try {
@@ -1858,30 +2206,37 @@ export const handler = router({
       if (!isFallback && typeof auth?.getUserByEmail === 'function') {
         fbUser = await auth.getUserByEmail(email).catch(() => null);
       }
+      const existingUserByEmail = await findCanonicalUserDocByEmail(db, email);
 
       if (purpose === 'signup') {
         if (credSnap.exists) {
-          return error('An account with this email already exists. Please log in or reset your password.', 409);
+          return error('An account with this email already exists. Please log in or use Forgot / Recover Password.', 409);
         }
         const hasPasswordProvider = Boolean(
           fbUser?.providerData?.some((p: any) => p.providerId === 'password')
         );
         if (hasPasswordProvider) {
-          return error('An account with this email already exists. Please log in or use Forgot Password.', 409);
+          return error('An account with this email already exists. Please log in or use Forgot / Recover Password.', 409);
+        }
+        if (fbUser || existingUserByEmail) {
+          return error(
+            'This email already has a Pardais Party account (Google Sign-In). Use "Forgot / Recover Password" to set an email password and access your exact same account, coins, level & data.',
+            409
+          );
         }
       }
 
       if (purpose === 'forgot') {
-        let hasUserDoc = false;
-        if (!credSnap.exists && !fbUser) {
-          const usersByEmail = await db.collection('ppUsers').where('email', '==', email).limit(1).get();
-          hasUserDoc = !usersByEmail.empty;
-        }
-        if (!credSnap.exists && !fbUser && !hasUserDoc) {
+        if (!credSnap.exists && !fbUser && !existingUserByEmail) {
           return error('No Pardais Party account found for this email address. Please sign up first.', 404);
         }
         if (!displayName) {
-          displayName = String(credSnap.data()?.displayName || fbUser?.displayName || '');
+          displayName = String(
+            credSnap.data()?.displayName ||
+              existingUserByEmail?.data?.displayName ||
+              fbUser?.displayName ||
+              ''
+          );
         }
       }
 
@@ -1890,6 +2245,7 @@ export const handler = router({
         ...result,
         email,
         purpose,
+        existingAccountFound: Boolean(credSnap.exists || fbUser || existingUserByEmail),
         message:
           result.provider === 'resend'
             ? `Verification code sent to ${email}. Check your inbox or spam folder.`
@@ -1933,6 +2289,9 @@ export const handler = router({
       let uid = '';
       let customToken = '';
 
+      // Reuse any existing canonical account for this verified email (e.g., previously created via Google)
+      const existingByEmail = await findCanonicalUserDocByEmail(db, email);
+
       if (!isFallback && typeof auth?.createUser === 'function') {
         let fbUser = await auth.getUserByEmail(email).catch(() => null);
         if (fbUser) {
@@ -1944,6 +2303,7 @@ export const handler = router({
           });
         } else {
           fbUser = await auth.createUser({
+            ...(existingByEmail?.uid ? { uid: existingByEmail.uid } : {}),
             email,
             password,
             displayName,
@@ -1951,15 +2311,16 @@ export const handler = router({
           });
           uid = fbUser.uid;
         }
+        uid = await resolveCanonicalUidForVerifiedEmail(db, uid, email);
         customToken = await auth.createCustomToken(uid);
       } else {
-        uid = `email_${emailDocKey(email).slice(0, 20)}`;
+        uid = existingByEmail?.uid || `email_${emailDocKey(email).slice(0, 20)}`;
       }
 
       await credRef.set({
         uid,
         email,
-        displayName,
+        displayName: String(existingByEmail?.data?.displayName || displayName),
         passwordHash,
         passwordSalt,
         emailVerified: true,
@@ -2005,25 +2366,41 @@ export const handler = router({
         await userRef.set({ emailVerified: true, lastLoginAt: now, updatedAt: now }, { merge: true });
       }
 
+      const finalUserData = (userSnap.exists ? userSnap.data() : null) || {};
+      const resolvedDisplayName = String(finalUserData.displayName || displayName);
+      const sessionToken = await createSignedSessionToken(db, {
+        uid,
+        email,
+        displayName: resolvedDisplayName,
+        photoURL: String(finalUserData.photoURL || ''),
+        provider: 'email_otp',
+      });
+
       clearLoginFailures(email);
       void dispatchNotification(db, {
         uid,
         category: 'official',
         type: 'Official',
         title: 'Welcome to Pardais Party!',
-        body: `Hi ${displayName}, your email is verified and your account is ready.`,
+        body: `Hi ${resolvedDisplayName}, your email is verified and your account is ready.`,
         actionType: 'profile',
         actionTarget: uid,
       });
 
-      return json({
-        created: true,
-        uid,
-        email,
-        displayName,
-        customToken,
-        fallbackAuth: isFallback,
-      });
+      return json(
+        {
+          created: true,
+          uid,
+          email,
+          displayName: resolvedDisplayName,
+          photoURL: String(finalUserData.photoURL || ''),
+          customToken,
+          sessionToken,
+          fallbackAuth: isFallback,
+        },
+        200,
+        { 'Set-Cookie': buildSessionCookieHeader(sessionToken) }
+      );
     } catch (e) {
       return error(e instanceof Error ? e.message : 'Could not complete email sign-up.', 400);
     }
@@ -2049,15 +2426,17 @@ export const handler = router({
 
       if (!credSnap.exists) {
         recordLoginFailure(email);
-        // Helpful hint if user signed up via Google only
-        if (!isFallback && typeof auth?.getUserByEmail === 'function') {
-          const fbUser = await auth.getUserByEmail(email).catch(() => null);
-          if (fbUser) {
-            return error(
-              'This email uses Google Sign-In. Tap "Continue with Google" or use "Forgot Password?" to create an email password.',
-              401
-            );
-          }
+        // Helpful hint if user signed up via Google only (works in BOTH Cloud Firestore & R2 persistent store!)
+        const existingUserByEmail = await findCanonicalUserDocByEmail(db, email);
+        let fbUser: any = null;
+        if (!existingUserByEmail && !isFallback && typeof auth?.getUserByEmail === 'function') {
+          fbUser = await auth.getUserByEmail(email).catch(() => null);
+        }
+        if (existingUserByEmail || fbUser) {
+          return error(
+            'This email uses Google Sign-In and does not have an email password yet. Tap "Continue with Google" or use "Forgot / Recover Password" to set a password for your exact same account.',
+            401
+          );
         }
         return error('Invalid email or password.', 401);
       }
@@ -2078,6 +2457,7 @@ export const handler = router({
         if (!fbUser) fbUser = await auth.getUserByEmail(email).catch(() => null);
         if (!fbUser) {
           fbUser = await auth.createUser({
+            ...(uid ? { uid } : {}),
             email,
             password,
             displayName: String(cred.displayName || email.split('@')[0]),
@@ -2085,36 +2465,56 @@ export const handler = router({
           });
         }
         uid = fbUser.uid;
-        if (uid !== cred.uid) {
-          await credRef.set({ uid, updatedAt: new Date() }, { merge: true });
-        }
-        try {
-          await enforceUserAccess(db, { uid, email }, ctx);
-        } catch (accessErr) {
-          return error(accessErr instanceof Error ? accessErr.message : 'This account cannot sign in right now.', 403);
-        }
-        customToken = await auth.createCustomToken(uid);
-      } else {
-        try {
-          await enforceUserAccess(db, { uid, email }, ctx);
-        } catch (accessErr) {
-          return error(accessErr instanceof Error ? accessErr.message : 'This account cannot sign in right now.', 403);
-        }
       }
+
+      // Always resolve to the single canonical UID for this verified email (Google <-> Email unified!)
+      uid = await resolveCanonicalUidForVerifiedEmail(db, uid, email);
+      if (uid && uid !== cred.uid) {
+        await credRef.set({ uid, updatedAt: new Date() }, { merge: true });
+      }
+
+      try {
+        await enforceUserAccess(db, { uid, email }, ctx);
+      } catch (accessErr) {
+        return error(accessErr instanceof Error ? accessErr.message : 'This account cannot sign in right now.', 403);
+      }
+
+      if (!isFallback && typeof auth?.createCustomToken === 'function') {
+        customToken = await auth.createCustomToken(uid).catch(() => '');
+      }
+
+      const userSnap = await db.collection('ppUsers').doc(uid).get().catch(() => null);
+      const userData = (userSnap?.data?.() || {}) as Record<string, any>;
+      const resolvedDisplayName = String(userData.displayName || cred.displayName || email.split('@')[0]);
+      const resolvedPhotoURL = String(userData.photoURL || '');
 
       await db.collection('ppUsers').doc(uid).set(
         { lastLoginAt: new Date(), lastActiveAt: new Date() },
         { merge: true }
       );
 
-      return json({
-        authenticated: true,
+      const sessionToken = await createSignedSessionToken(db, {
         uid,
         email,
-        displayName: String(cred.displayName || ''),
-        customToken,
-        fallbackAuth: isFallback,
+        displayName: resolvedDisplayName,
+        photoURL: resolvedPhotoURL,
+        provider: 'email_password',
       });
+
+      return json(
+        {
+          authenticated: true,
+          uid,
+          email,
+          displayName: resolvedDisplayName,
+          photoURL: resolvedPhotoURL,
+          customToken,
+          sessionToken,
+          fallbackAuth: isFallback,
+        },
+        200,
+        { 'Set-Cookie': buildSessionCookieHeader(sessionToken) }
+      );
     } catch (e) {
       return error(e instanceof Error ? e.message : 'Could not sign in with email and password.', 400);
     }
@@ -2135,16 +2535,23 @@ export const handler = router({
 
       const credRef = db.collection('ppEmailCredentials').doc(emailDocKey(email));
       const credSnap = await credRef.get();
-      let uid = String(credSnap.data()?.uid || '');
-      let displayName = String(credSnap.data()?.displayName || '');
+      const existingByEmail = await findCanonicalUserDocByEmail(db, email);
+
+      let uid = String(existingByEmail?.uid || credSnap.data()?.uid || '');
+      let displayName = String(existingByEmail?.data?.displayName || credSnap.data()?.displayName || '');
+      let photoURL = String(existingByEmail?.data?.photoURL || '');
+      let customToken = '';
 
       if (!isFallback && typeof auth?.getUserByEmail === 'function') {
         const fbUser = await auth.getUserByEmail(email).catch(() => null);
         if (fbUser) {
-          uid = fbUser.uid;
+          uid = uid || fbUser.uid;
           displayName = displayName || String(fbUser.displayName || '');
-          await auth.updateUser(uid, { password: newPassword, emailVerified: true });
-          await auth.revokeRefreshTokens(uid).catch(() => undefined);
+          photoURL = photoURL || String(fbUser.photoURL || '');
+          await auth.updateUser(fbUser.uid, { password: newPassword, emailVerified: true });
+          await auth.revokeRefreshTokens(fbUser.uid).catch(() => undefined);
+          uid = await resolveCanonicalUidForVerifiedEmail(db, fbUser.uid, email);
+          customToken = await auth.createCustomToken(uid).catch(() => '');
         } else if (uid) {
           const created = await auth.createUser({
             uid,
@@ -2153,28 +2560,33 @@ export const handler = router({
             displayName: displayName || email.split('@')[0],
             emailVerified: true,
           });
-          uid = created.uid;
+          uid = await resolveCanonicalUidForVerifiedEmail(db, created.uid, email);
+          customToken = await auth.createCustomToken(uid).catch(() => '');
         }
       }
 
-      if (!uid) {
-        const usersByEmail = await db.collection('ppUsers').where('email', '==', email).limit(1).get();
-        if (!usersByEmail.empty) {
-          uid = usersByEmail.docs[0].id;
-          displayName = displayName || String(usersByEmail.docs[0].data()?.displayName || '');
-        }
-      }
       if (!uid) {
         return error('No account found for this email address.', 404);
       }
 
+      // Ensure canonical resolution so recovered Google account NEVER forks a duplicate record
+      uid = await resolveCanonicalUidForVerifiedEmail(db, uid, email);
+
+      try {
+        await enforceUserAccess(db, { uid, email }, ctx);
+      } catch (accessErr) {
+        return error(accessErr instanceof Error ? accessErr.message : 'This account cannot sign in right now.', 403);
+      }
+
       const { hash: passwordHash, salt: passwordSalt } = await hashPassword(newPassword);
       const now = new Date();
+      const finalDisplayName = displayName || email.split('@')[0];
+
       await credRef.set(
         {
           uid,
           email,
-          displayName: displayName || email.split('@')[0],
+          displayName: finalDisplayName,
           passwordHash,
           passwordSalt,
           emailVerified: true,
@@ -2183,22 +2595,45 @@ export const handler = router({
         { merge: true }
       );
 
+      await db.collection('ppUsers').doc(uid).set(
+        { email, emailVerified: true, lastLoginAt: now, lastActiveAt: now },
+        { merge: true }
+      );
+
+      const sessionToken = await createSignedSessionToken(db, {
+        uid,
+        email,
+        displayName: finalDisplayName,
+        photoURL,
+        provider: 'email_recovery',
+      });
+
       clearLoginFailures(email);
       void dispatchNotification(db, {
         uid,
         category: 'official',
         type: 'Official',
-        title: 'Password Reset Complete',
-        body: 'Your Pardais Party password was updated using email OTP verification.',
+        title: 'Account Recovered & Password Set',
+        body: 'Your Pardais Party password was set via email OTP verification. You can now sign in with Email or Google to access the exact same account.',
         actionType: 'settings',
         actionTarget: 'Notifications',
       });
 
-      return json({
-        reset: true,
-        email,
-        message: 'Password reset successfully! Please log in with your new password.',
-      });
+      return json(
+        {
+          reset: true,
+          authenticated: true,
+          uid,
+          email,
+          displayName: finalDisplayName,
+          photoURL,
+          customToken,
+          sessionToken,
+          message: 'Password set successfully! Signing you into your account…',
+        },
+        200,
+        { 'Set-Cookie': buildSessionCookieHeader(sessionToken) }
+      );
     } catch (e) {
       return error(e instanceof Error ? e.message : 'Could not reset password.', 400);
     }
@@ -3571,6 +4006,10 @@ export const handler = router({
         .filter((inv: any) => inv.status === 'pending' && nowMs - inv.createdAtMs < 5 * 60 * 1000)
         .sort((a: any, b: any) => b.createdAtMs - a.createdAtMs);
 
+      const recentLiveGifts = Array.isArray(live.recentGifts)
+        ? live.recentGifts.filter((g: any) => g && g.id && nowMs - Number(g.createdAtMs || 0) < 60_000).slice(-12)
+        : [];
+
       return json({
         status: live.status,
         cameraOn: live.cameraOn !== false,
@@ -3590,6 +4029,7 @@ export const handler = router({
         outgoingInvite: outgoingInvites[0] || null,
         latestEntry,
         recentLevelUps,
+        recentGifts: recentLiveGifts,
         music: live.music || null,
       });
     } catch (e) { return error(e instanceof Error ? e.message : 'Could not load live status.', 500); }
@@ -4901,6 +5341,22 @@ export const handler = router({
             totalGiftsReceived: Math.max(0, Math.floor(Number(hostData.totalGiftsReceived || 0))) + calc.comboQuantity,
             updatedAt: now,
           });
+        } else {
+          tx.set(hostRef, {
+            uid: hostUid,
+            publicId: generatePermanentPublicId(hostUid),
+            displayName: hostName,
+            accountStatus: 'active',
+            coinBalance: 0,
+            earningDiamonds: hostNewDiamonds,
+            totalQualifyingCoinsSpent: 0,
+            totalCoinsGifted: 0,
+            totalGiftsSent: 0,
+            totalGiftsReceived: calc.comboQuantity,
+            level: 0,
+            createdAt: now,
+            updatedAt: now,
+          }, { merge: true });
         }
 
         const ledgerRef = db.collection('ppAppGiftLedger').doc();
@@ -4959,19 +5415,29 @@ export const handler = router({
 
           const latestGift: Record<string, any> = {
             id: giftEventRef.id,
+            giftId: resolvedGiftId,
             senderUid: user.uid,
             senderName,
             senderPhoto,
+            recipientUid: hostUid,
             giftName: resolvedName,
             comboQuantity: calc.comboQuantity,
             totalCoins: calc.totalCoins,
             targetSide,
             targetHostName: hostName,
             imageUrl,
+            animationUrl,
+            animationType,
+            opacity: giftOpacity,
+            volume: giftVolume,
             effectiveMultiplier: multRes.acceptingScore ? multRes.effectiveMultiplier : 1,
             pkScoreAdded: multRes.acceptingScore ? calc.totalCoins * multRes.effectiveMultiplier : 0,
             createdAtMs: nowMs,
           };
+          const prevPkRecentGifts: any[] = Array.isArray(pkSession.recentGifts)
+            ? pkSession.recentGifts.filter((g: any) => g && g.id && nowMs - Number(g.createdAtMs || 0) < 60_000)
+            : [];
+          const nextPkRecentGifts = [...prevPkRecentGifts, latestGift].slice(-12);
 
           if (multRes.acceptingScore) {
             pkMultiplierApplied = multRes.effectiveMultiplier;
@@ -5068,6 +5534,7 @@ export const handler = router({
               gifterMatchCoins: gifterCoinsMap,
               gifterMilestoneAwardedUids: awardedUids,
               latestGift,
+              recentGifts: nextPkRecentGifts,
               updatedAt: now,
             };
             tx.update(pkSessionRef, pkPatch);
@@ -5099,8 +5566,37 @@ export const handler = router({
               });
             }
           } else {
-            tx.update(pkSessionRef, { latestGift, updatedAt: now });
+            tx.update(pkSessionRef, { latestGift, recentGifts: nextPkRecentGifts, updatedAt: now });
           }
+        } else {
+          // Solo live gift broadcast so both host and all solo viewers see the gift animation
+          const nowMs = now.getTime();
+          const soloGiftEvent: Record<string, any> = {
+            id: giftEventRef.id,
+            giftId: resolvedGiftId,
+            senderUid: user.uid,
+            senderName,
+            senderPhoto,
+            recipientUid: hostUid,
+            giftName: resolvedName,
+            comboQuantity: calc.comboQuantity,
+            totalCoins: calc.totalCoins,
+            targetHostName: hostName,
+            imageUrl,
+            animationUrl,
+            animationType,
+            opacity: giftOpacity,
+            volume: giftVolume,
+            createdAtMs: nowMs,
+          };
+          const prevSoloRecent: any[] = Array.isArray(liveData.recentGifts)
+            ? liveData.recentGifts.filter((g: any) => g && g.id && nowMs - Number(g.createdAtMs || 0) < 60_000)
+            : [];
+          tx.update(liveRef, {
+            latestGift: soloGiftEvent,
+            recentGifts: [...prevSoloRecent, soloGiftEvent].slice(-12),
+            updatedAt: now,
+          });
         }
 
         const senderTxRef = db.collection('ppWalletTransactions').doc();
@@ -6752,6 +7248,22 @@ export const handler = router({
               totalGiftsReceived: Math.max(0, Math.floor(Number(recipientProfile.totalGiftsReceived || 0))) + calc.comboQuantity,
               updatedAt: now,
             });
+          } else {
+            tx.set(recipientRefs[index], {
+              uid,
+              publicId: generatePermanentPublicId(uid),
+              displayName: recipientName,
+              accountStatus: 'active',
+              coinBalance: 0,
+              earningDiamonds: recNewDiamonds,
+              totalQualifyingCoinsSpent: 0,
+              totalCoinsGifted: 0,
+              totalGiftsSent: 0,
+              totalGiftsReceived: calc.comboQuantity,
+              level: 0,
+              createdAt: now,
+              updatedAt: now,
+            }, { merge: true });
           }
           if (uid === String(room.ownerUid)) {
             hostGiftCoins += calc.perRecipientCoins;

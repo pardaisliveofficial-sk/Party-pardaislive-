@@ -99,6 +99,7 @@ async function request<T = any>(
     method,
     credentials: isCrossOrigin ? 'include' : 'same-origin',
     headers: {
+      'X-Requested-With': 'XMLHttpRequest',
       ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
       ...(deviceId ? { 'X-Device-Id': deviceId } : {}),
       ...(headers || {}),

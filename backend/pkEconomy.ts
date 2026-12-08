@@ -12,6 +12,7 @@ export interface PkConfig {
   hostWinBoosterThresholdCoins: number;
   gifterMilestoneCoins: number;
   gloveAssetUrl: string;
+  doubleTapConfigVersion?: number;
 }
 
 export const DEFAULT_PK_CONFIG: PkConfig = {
@@ -19,13 +20,14 @@ export const DEFAULT_PK_CONFIG: PkConfig = {
   auto3xStartElapsedSec: 120, // 3rd minute starts at 03:00 remaining (120s elapsed)
   auto3xDurationSec: 60, // 03:00 to 02:00 remaining (60 seconds)
   auto3xMultiplier: 3,
-  doubleTapBasePoints: 3,
+  doubleTapBasePoints: 1,
   boosterDurationSec: 30,
   boosterMultiplier: 3,
   maxMultiplier: 3, // No stacking: 3X + 3X remains 3X
   hostWinBoosterThresholdCoins: 10000, // Strictly > 10,000 base gift Coins
   gifterMilestoneCoins: 50000, // >= 50,000 actual gift Coins in a single match
   gloveAssetUrl: '',
+  doubleTapConfigVersion: 2,
 };
 
 export type PkSide = 'left' | 'right';
@@ -88,7 +90,10 @@ export function normalizePkConfig(raw: Record<string, unknown> | null | undefine
     DEFAULT_PK_CONFIG.auto3xDurationSec
   );
   const auto3xMultiplier = clampInt(raw?.auto3xMultiplier, 1, 10, DEFAULT_PK_CONFIG.auto3xMultiplier);
-  const doubleTapBasePoints = clampInt(raw?.doubleTapBasePoints, 1, 100, DEFAULT_PK_CONFIG.doubleTapBasePoints);
+  const rawDtVersion = Number(raw?.doubleTapConfigVersion || 0);
+  // Migrate legacy v1 default (3 pts) to v2 default (1 pt) unless explicitly saved under v2+
+  const rawDoubleTapPts = rawDtVersion < 2 && Number(raw?.doubleTapBasePoints) === 3 ? 1 : raw?.doubleTapBasePoints;
+  const doubleTapBasePoints = clampInt(rawDoubleTapPts, 1, 100, DEFAULT_PK_CONFIG.doubleTapBasePoints);
   const boosterDurationSec = clampInt(raw?.boosterDurationSec, 5, 300, DEFAULT_PK_CONFIG.boosterDurationSec);
   const boosterMultiplier = clampInt(raw?.boosterMultiplier, 1, 10, DEFAULT_PK_CONFIG.boosterMultiplier);
   const maxMultiplier = clampInt(
@@ -125,6 +130,7 @@ export function normalizePkConfig(raw: Record<string, unknown> | null | undefine
     hostWinBoosterThresholdCoins,
     gifterMilestoneCoins,
     gloveAssetUrl,
+    doubleTapConfigVersion: 2,
   };
 }
 
@@ -205,7 +211,7 @@ export function resolveSideMultiplier(params: {
 }
 
 /**
- * Normal Double Tap: 3 base points per valid Double Tap event.
+ * Normal Double Tap: 1 base point per valid Double Tap event.
  * Multiplied score = baseScore * effectiveMultiplier.
  * Floating hearts visual counter is completely separate and never directly becomes PK score.
  */

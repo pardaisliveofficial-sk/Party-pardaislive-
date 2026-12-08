@@ -9,12 +9,15 @@ import {
   createUserWithEmailAndPassword,
   updateProfile,
   getAuth,
+  onAuthStateChanged,
+  signOut as firebaseSignOut,
   setPersistence,
   browserLocalPersistence,
   browserSessionPersistence,
   signInWithPopup,
   signInWithRedirect,
   getRedirectResult,
+  type Auth,
   type User,
 } from 'firebase/auth';
 import {
@@ -52,8 +55,174 @@ function getFirestoreInstance(databaseId: string): Firestore {
 
 let activeDatabaseId = resolveClientDatabaseId();
 
-export const auth = getAuth(app);
+const rawAuth = getAuth(app);
+let serverSessionToken = '';
+let serverSessionUser: User | null = null;
+const unifiedAuthListeners = new Set<(user: User | null) => void>();
+
+function createServerSessionUser(info: {
+  uid: string;
+  email: string;
+  displayName?: string;
+  photoURL?: string;
+}): User {
+  const uid = String(info.uid || '').trim();
+  const email = String(info.email || '').trim().toLowerCase();
+  const displayName = String(info.displayName || (email ? email.split('@')[0] : 'Pardais Member')).trim();
+  const photoURL = String(info.photoURL || '').trim();
+  return {
+    uid,
+    email,
+    displayName,
+    photoURL,
+    emailVerified: true,
+    isAnonymous: false,
+    tenantId: null,
+    phoneNumber: null,
+    providerId: 'password',
+    providerData: [
+      {
+        providerId: 'password',
+        uid: email || uid,
+        displayName,
+        email,
+        phoneNumber: null,
+        photoURL: photoURL || null,
+      },
+    ],
+    metadata: {},
+    refreshToken: '',
+    getIdToken: async () => serverSessionToken,
+    getIdTokenResult: async () => ({
+      token: serverSessionToken,
+      authTime: new Date().toISOString(),
+      issuedAtTime: new Date().toISOString(),
+      expirationTime: new Date(Date.now() + 86400_000).toISOString(),
+      signInProvider: 'password',
+      signInSecondFactor: null,
+      claims: { uid, email, email_verified: true },
+    }),
+    reload: async () => undefined,
+    delete: async () => undefined,
+    toJSON: () => ({ uid, email, displayName, photoURL }),
+  } as unknown as User;
+}
+
+function getEffectiveCurrentUser(): User | null {
+  return rawAuth.currentUser || serverSessionUser;
+}
+
+function notifyUnifiedAuthListeners() {
+  const current = getEffectiveCurrentUser();
+  unifiedAuthListeners.forEach((listener) => {
+    try {
+      listener(current);
+    } catch {
+      // ignore subscriber errors
+    }
+  });
+}
+
+export function setInMemoryServerSession(params: {
+  sessionToken: string;
+  uid: string;
+  email: string;
+  displayName?: string;
+  photoURL?: string;
+}): User {
+  serverSessionToken = String(params.sessionToken || '').trim();
+  serverSessionUser = createServerSessionUser(params);
+  notifyUnifiedAuthListeners();
+  return serverSessionUser;
+}
+
+export function clearInMemoryServerSession(): void {
+  serverSessionToken = '';
+  serverSessionUser = null;
+  notifyUnifiedAuthListeners();
+}
+
+export function isUsingServerEmailSession(): boolean {
+  return Boolean(!rawAuth.currentUser && serverSessionUser && serverSessionToken);
+}
+
+// Transparent proxy so every existing component reading auth.currentUser sees both Firebase Auth
+// and verified server-signed Email/Recovery sessions seamlessly.
+export const auth: Auth = new Proxy(rawAuth, {
+  get(target, prop, receiver) {
+    if (prop === 'currentUser') {
+      return getEffectiveCurrentUser();
+    }
+    const value = Reflect.get(target, prop, target);
+    return typeof value === 'function' ? value.bind(target) : value;
+  },
+}) as Auth;
+
 export let db = getFirestoreInstance(activeDatabaseId);
+
+export function subscribeUnifiedAuthState(callback: (user: User | null) => void): () => void {
+  unifiedAuthListeners.add(callback);
+  let firebaseInitialized = false;
+  let restoredChecked = false;
+  let alive = true;
+
+  const maybeEmit = () => {
+    if (!alive) return;
+    const current = getEffectiveCurrentUser();
+    if (current || (firebaseInitialized && restoredChecked)) {
+      callback(current);
+    }
+  };
+
+  const unsubFirebase = onAuthStateChanged(rawAuth, (fbUser) => {
+    firebaseInitialized = true;
+    if (fbUser) {
+      // Firebase session takes precedence; clear any stale fallback email token
+      serverSessionToken = '';
+      serverSessionUser = null;
+      callback(fbUser);
+      return;
+    }
+    maybeEmit();
+  });
+
+  // Restore server-signed HttpOnly session cookie cleanly on page/app reload (token never touches localStorage)
+  void api
+    .get<{
+      authenticated?: boolean;
+      sessionToken?: string;
+      user?: { uid: string; email: string; displayName?: string; photoURL?: string };
+    }>('/api/auth/session')
+    .then((res) => {
+      restoredChecked = true;
+      if (!alive) return;
+      if (!rawAuth.currentUser && res.data?.authenticated && res.data?.sessionToken && res.data?.user?.uid) {
+        serverSessionToken = String(res.data.sessionToken);
+        serverSessionUser = createServerSessionUser(res.data.user);
+      }
+      maybeEmit();
+    })
+    .catch(() => {
+      restoredChecked = true;
+      maybeEmit();
+    });
+
+  return () => {
+    alive = false;
+    unifiedAuthListeners.delete(callback);
+    unsubFirebase();
+  };
+}
+
+export async function signOutUnified(): Promise<void> {
+  serverSessionToken = '';
+  serverSessionUser = null;
+  await Promise.allSettled([
+    firebaseSignOut(rawAuth),
+    api.post('/api/auth/logout', {}),
+  ]);
+  notifyUnifiedAuthListeners();
+}
 
 export function getActiveFirestoreDatabaseId(): string {
   return activeDatabaseId;
@@ -142,10 +311,10 @@ const GOOGLE_REDIRECT_PENDING_KEY = 'pp_google_redirect_pending';
 async function applyResilientPersistence(rememberMe = true) {
   const preferred = rememberMe ? browserLocalPersistence : browserSessionPersistence;
   try {
-    await setPersistence(auth, preferred);
+    await setPersistence(rawAuth, preferred);
   } catch {
     // Fallback for strict iOS Private Browsing / restricted web storage contexts
-    await setPersistence(auth, browserSessionPersistence).catch(() => undefined);
+    await setPersistence(rawAuth, browserSessionPersistence).catch(() => undefined);
   }
 }
 
@@ -170,7 +339,7 @@ export async function consumeGoogleRedirectResult(): Promise<{
     return { user: null, error: null };
   }
   try {
-    const result = await getRedirectResult(auth);
+    const result = await getRedirectResult(rawAuth);
     try {
       window.sessionStorage.removeItem(GOOGLE_REDIRECT_PENDING_KEY);
     } catch {
@@ -187,30 +356,111 @@ export async function consumeGoogleRedirectResult(): Promise<{
   }
 }
 
+function isUnimplementedPluginError(err: any): boolean {
+  const code = String(err?.code || '').toUpperCase();
+  const msg = String(err?.message || '').toLowerCase();
+  return (
+    code === 'UNIMPLEMENTED' ||
+    msg.includes('is not implemented on android') ||
+    msg.includes('is not implemented on ios') ||
+    msg.includes('plugin is not implemented')
+  );
+}
+
+function isUserCancelledGoogleError(err: any): boolean {
+  const code = String(err?.code || '').toLowerCase();
+  const msg = String(err?.message || '').toLowerCase();
+  return (
+    code === 'auth/popup-closed-by-user' ||
+    code === 'auth/cancelled-popup-request' ||
+    msg.includes('cancel') ||
+    msg.includes('12501')
+  );
+}
+
 export async function signInWithGoogle() {
   await applyResilientPersistence(true);
 
-  // Android/iOS native Capacitor: keep existing native Google account picker untouched
+  // Android / iOS native Capacitor (works across Debug APK, Release APK, and Play Store AAB)
   if (Capacitor.isNativePlatform()) {
-    const nativeResult = await FirebaseAuthentication.signInWithGoogle({
-      skipNativeAuth: true,
-    });
-    const idToken = nativeResult.credential?.idToken;
-    const accessToken = nativeResult.credential?.accessToken;
+    const pluginAvailable =
+      typeof Capacitor.isPluginAvailable === 'function'
+        ? Capacitor.isPluginAvailable('FirebaseAuthentication')
+        : true;
+
+    if (!pluginAvailable) {
+      const err = new Error(
+        'Native Google Sign-In plugin is not bundled in this installed APK version. Please install the latest Pardais Party v1.0.8 APK/Play Store update, OR tap "Recover / Sign in with Email" below to access your exact same Google account immediately.'
+      ) as Error & { code?: string };
+      err.code = 'auth/android-plugin-missing';
+      throw err;
+    }
+
+    let nativeResult: Awaited<ReturnType<typeof FirebaseAuthentication.signInWithGoogle>> | null = null;
+    try {
+      // Primary: Android Credential Manager (modern Android 13–16 standard)
+      nativeResult = await FirebaseAuthentication.signInWithGoogle({
+        skipNativeAuth: true,
+        useCredentialManager: true,
+      });
+    } catch (primaryErr: any) {
+      if (isUnimplementedPluginError(primaryErr)) {
+        const err = new Error(
+          'Native Google Sign-In plugin is not active in this older APK build. Please install the latest Pardais Party v1.0.8 APK/Play Store update, OR tap "Recover / Sign in with Email" below to access your exact same Google account immediately.'
+        ) as Error & { code?: string };
+        err.code = 'auth/android-plugin-missing';
+        throw err;
+      }
+      if (isUserCancelledGoogleError(primaryErr)) {
+        const cancelErr = new Error('Google sign-in was cancelled. Please try again.') as Error & { code?: string };
+        cancelErr.code = 'auth/popup-closed-by-user';
+        throw cancelErr;
+      }
+      // Automatic fallback: classic Google Play Services account picker (works on older Android / devices without Credential Manager)
+      try {
+        nativeResult = await FirebaseAuthentication.signInWithGoogle({
+          skipNativeAuth: true,
+          useCredentialManager: false,
+        });
+      } catch (fallbackErr: any) {
+        if (isUnimplementedPluginError(fallbackErr)) {
+          const err = new Error(
+            'Native Google Sign-In plugin is not active in this older APK build. Please install the latest Pardais Party v1.0.8 APK/Play Store update, OR tap "Recover / Sign in with Email" below to access your exact same Google account immediately.'
+          ) as Error & { code?: string };
+          err.code = 'auth/android-plugin-missing';
+          throw err;
+        }
+        if (isUserCancelledGoogleError(fallbackErr)) {
+          const cancelErr = new Error('Google sign-in was cancelled. Please try again.') as Error & { code?: string };
+          cancelErr.code = 'auth/popup-closed-by-user';
+          throw cancelErr;
+        }
+        throw fallbackErr;
+      }
+    }
+
+    const idToken = nativeResult?.credential?.idToken;
+    const accessToken = nativeResult?.credential?.accessToken;
 
     if (!idToken) {
-      throw new Error('Google sign-in did not return an ID token. Check Firebase Android OAuth fingerprints and Google provider settings.');
+      throw new Error('Google sign-in did not return an ID token. Check Firebase Android SHA-1 fingerprints and Google provider settings.');
     }
 
     const credential = GoogleAuthProvider.credential(idToken, accessToken ?? undefined);
-    return signInWithCredential(auth, credential);
+    const signedIn = await signInWithCredential(rawAuth, credential);
+    // Clear any stale server email session now that Firebase Google session is active
+    serverSessionToken = '';
+    serverSessionUser = null;
+    return signedIn;
   }
 
   // Web, iOS Safari, and iOS Standalone PWA:
-  // Try popup first (works on desktop, Android Chrome, and modern iOS 16+ SFSafariViewController);
-  // automatically fall back to redirect when Safari / standalone iOS blocks popups.
+  // Try popup first; automatically fall back to redirect when Safari / standalone iOS blocks popups.
   try {
-    return await signInWithPopup(auth, googleProvider);
+    const res = await signInWithPopup(rawAuth, googleProvider);
+    serverSessionToken = '';
+    serverSessionUser = null;
+    return res;
   } catch (err: any) {
     const code = String(err?.code || '');
     const msg = String(err?.message || '').toLowerCase();
@@ -227,7 +477,7 @@ export async function signInWithGoogle() {
       } catch {
         // Ignore storage restrictions
       }
-      await signInWithRedirect(auth, googleProvider);
+      await signInWithRedirect(rawAuth, googleProvider);
       return null;
     }
 
@@ -237,9 +487,12 @@ export async function signInWithGoogle() {
 
 export async function completeEmailAuthSession(params: {
   customToken?: string;
+  sessionToken?: string;
+  uid?: string;
   email: string;
   password: string;
   displayName?: string;
+  photoURL?: string;
   rememberMe?: boolean;
   isNewSignup?: boolean;
 }) {
@@ -247,10 +500,12 @@ export async function completeEmailAuthSession(params: {
 
   if (params.customToken) {
     try {
-      const cred = await signInWithCustomToken(auth, params.customToken);
+      const cred = await signInWithCustomToken(rawAuth, params.customToken);
       if (params.displayName && !cred.user.displayName) {
         await updateProfile(cred.user, { displayName: params.displayName }).catch(() => undefined);
       }
+      serverSessionToken = '';
+      serverSessionUser = null;
       return cred;
     } catch (tokenErr: any) {
       const code = String(tokenErr?.code || '');
@@ -260,29 +515,53 @@ export async function completeEmailAuthSession(params: {
         code === 'auth/invalid-custom-token' ||
         msg.includes('custom-token-mismatch') ||
         msg.includes('different firebase project');
-      if (!isCrossProjectMismatch) {
+      if (!isCrossProjectMismatch && !params.sessionToken) {
         throw tokenErr;
       }
     }
   }
 
-  // Fallback for local preview environments without Firebase Admin service account
-  if (params.isNewSignup) {
-    try {
-      const cred = await createUserWithEmailAndPassword(auth, params.email, params.password);
-      if (params.displayName) {
-        await updateProfile(cred.user, { displayName: params.displayName }).catch(() => undefined);
+  // Try native Firebase Email/Password session when available
+  try {
+    if (params.isNewSignup) {
+      try {
+        const cred = await createUserWithEmailAndPassword(rawAuth, params.email, params.password);
+        if (params.displayName) {
+          await updateProfile(cred.user, { displayName: params.displayName }).catch(() => undefined);
+        }
+        serverSessionToken = '';
+        serverSessionUser = null;
+        return cred;
+      } catch (err: any) {
+        if (err?.code === 'auth/email-already-in-use') {
+          const cred = await signInWithEmailAndPassword(rawAuth, params.email, params.password);
+          serverSessionToken = '';
+          serverSessionUser = null;
+          return cred;
+        }
+        throw err;
       }
-      return cred;
-    } catch (err: any) {
-      if (err?.code === 'auth/email-already-in-use') {
-        return signInWithEmailAndPassword(auth, params.email, params.password);
-      }
-      throw err;
     }
+    const cred = await signInWithEmailAndPassword(rawAuth, params.email, params.password);
+    serverSessionToken = '';
+    serverSessionUser = null;
+    return cred;
+  } catch (fbErr: any) {
+    // Seamless recovery bridge: when a Google-created account recovers/sets a password via Email OTP
+    // (or Firebase Email/Password provider isn't synced yet), use the backend-verified HMAC session token
+    // pointing to the EXACT SAME canonical UID, coins, level, profile & Reels!
+    if (params.sessionToken && params.uid) {
+      const user = setInMemoryServerSession({
+        sessionToken: params.sessionToken,
+        uid: params.uid,
+        email: params.email,
+        displayName: params.displayName,
+        photoURL: params.photoURL,
+      });
+      return { user } as any;
+    }
+    throw fbErr;
   }
-
-  return signInWithEmailAndPassword(auth, params.email, params.password);
 }
 
 function sanitizeUsername(raw: string, fallbackUid: string): string {
@@ -448,6 +727,8 @@ export async function ensureUserProfile(user: User): Promise<Record<string, any>
     coverVersion: '',
   };
 
+  const usingServerSession = isUsingServerEmailSession();
+
   // Run backend bootstrap and client Firestore profile/media reads in parallel with a soft timeout
   // so login is instant even when Firestore WebChannel/long-polling is slow on mobile networks.
   const [bootstrapResult, firestoreProfileSnap, firestoreMedia] = await Promise.all([
@@ -478,8 +759,8 @@ export async function ensureUserProfile(user: User): Promise<Record<string, any>
       }
       return null;
     })(),
-    withSoftTimeout(getDoc(doc(db, 'ppUsers', user.uid)), 3500, null),
-    withSoftTimeout(loadProfileMediaFromFirestore(user.uid), 3500, emptyMedia),
+    usingServerSession ? Promise.resolve(null) : withSoftTimeout(getDoc(doc(db, 'ppUsers', user.uid)), 3500, null),
+    usingServerSession ? Promise.resolve(emptyMedia) : withSoftTimeout(loadProfileMediaFromFirestore(user.uid), 3500, emptyMedia),
   ]);
 
   const path = `ppUsers/${user.uid}`;
@@ -644,13 +925,16 @@ export async function updateUserProfile(
     ...(changes.dateOfBirth !== undefined ? { dateOfBirth: String(changes.dateOfBirth).slice(0, 32) } : {}),
   };
 
-  // Always write editable fields to Firestore directly AND via backend API so changes stay permanent everywhere
+  // Always write editable fields to Firestore directly (when Firebase Auth is active) AND via backend API
   const path = `ppUsers/${user.uid}`;
   const profileRef = doc(db, 'ppUsers', user.uid);
-  const clientWritePromise = updateDoc(profileRef, {
-    ...payload,
-    updatedAt: serverTimestamp(),
-  }).catch(() => undefined);
+  const usingServerSession = isUsingServerEmailSession();
+  const clientWritePromise = usingServerSession
+    ? Promise.resolve(undefined)
+    : updateDoc(profileRef, {
+        ...payload,
+        updatedAt: serverTimestamp(),
+      }).catch(() => undefined);
 
   try {
     const token = await user.getIdToken();
@@ -663,6 +947,9 @@ export async function updateUserProfile(
       return res.data.profile;
     }
   } catch (serverErr) {
+    if (usingServerSession) {
+      throw serverErr;
+    }
     console.warn('Server profile update failed, using direct Firestore update:', serverErr);
   }
 

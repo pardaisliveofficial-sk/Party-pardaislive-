@@ -421,19 +421,25 @@ export function createSuperAdminRoutes({ verifiedUser, services, databaseId }: D
           giftsSnap,
           adsSnap,
           auditSnap,
+          walletTxSnap,
+          giftLedgerSnap,
+          levelHistorySnap,
         ] = await Promise.all([
           db.collection('ppUsers').get(),
           db.collection('ppUserControls').get(),
-          db.collection('ppPartyRooms').where('status', '==', 'active').limit(200).get(),
-          db.collection('ppLiveStreams').where('status', '==', 'live').limit(200).get(),
-          db.collection('ppReels').limit(500).get(),
-          db.collection('ppKycSubmissions').limit(300).get(),
-          db.collection('ppWithdrawRequests').limit(300).get(),
+          db.collection('ppPartyRooms').where('status', '==', 'active').get(),
+          db.collection('ppLiveStreams').where('status', '==', 'live').get(),
+          db.collection('ppReels').get(),
+          db.collection('ppKycSubmissions').get(),
+          db.collection('ppWithdrawRequests').get(),
           ensureSeededAgencies(db),
           ensureSeededStore(db),
-          db.collection('ppGiftCatalog').limit(200).get(),
+          db.collection('ppGiftCatalog').get(),
           db.collection('ppAds').get(),
           db.collection('ppAdminAuditLogs').limit(60).get(),
+          db.collection('ppWalletTransactions').get(),
+          db.collection('ppAppGiftLedger').get(),
+          db.collection('ppLevelHistory').get(),
         ]);
 
         const nowMs = Date.now();
@@ -531,6 +537,9 @@ export function createSuperAdminRoutes({ verifiedUser, services, databaseId }: D
             activeAds,
             totalAdImpressions,
             totalAdClicks,
+            totalWalletTransactions: walletTxSnap.size,
+            totalGiftTransactions: giftLedgerSnap.size,
+            totalLevelUps: levelHistorySnap.size,
           },
           auditLogs,
         });
@@ -2383,11 +2392,12 @@ export function createSuperAdminRoutes({ verifiedUser, services, databaseId }: D
       try {
         const admin = await requireSuperAdmin(ctx);
         const body = (ctx.body || {}) as Record<string, unknown>;
-        const sanitized = normalizePkConfig(body);
+        const sanitized = normalizePkConfig({ ...body, doubleTapConfigVersion: 2 });
         const { db } = await services();
         const now = new Date();
         await db.collection('ppAdminConfig').doc('pkConfig').set({
           ...sanitized,
+          doubleTapConfigVersion: 2,
           key: 'pkConfig',
           updatedBy: admin.email,
           updatedAt: now,

@@ -92,7 +92,7 @@ import {
   Swords, Zap,
 } from 'lucide-react';
 import { Globe } from 'lucide-react';
-import { onAuthStateChanged, signOut, type User } from 'firebase/auth';
+import { type User } from 'firebase/auth';
 import {
   auth,
   completeEmailAuthSession,
@@ -102,6 +102,8 @@ import {
   loadProfileMediaFromFirestore,
   saveProfileMediaToFirestore,
   signInWithGoogle,
+  signOutUnified,
+  subscribeUnifiedAuthState,
   updateUserProfile,
 } from './firebase';
 import { usePWAInstall } from './hooks/usePWAInstall';
@@ -1689,7 +1691,7 @@ function App() {
       }
     });
 
-    const unsubscribe = onAuthStateChanged(auth, async user => {
+    const unsubscribe = subscribeUnifiedAuthState(async user => {
       setFirebaseUser(user);
       if (!user) {
         profilePhotoVersionRef.current = '';
@@ -1806,16 +1808,31 @@ function App() {
   const handleGoogleLogin = async () => {
     setAuthBusy(true);
     setAuthError('');
+    setAuthInfo('');
     try {
       await signInWithGoogle();
     } catch (error) {
       console.error('Pardais Party Google sign-in failed', error);
-      const code = (error as { code?: string })?.code || '';
-      setAuthError(code === 'auth/unauthorized-domain'
-        ? `This domain (${window.location.hostname}) is not authorized in Firebase Authentication. Add it under Authorized domains in the Firebase Console.`
-        : code === 'auth/popup-closed-by-user'
-          ? 'Google sign-in was cancelled. Please try again.'
-          : 'Google sign-in could not complete. Check that Google is enabled in Firebase Authentication and try again.');
+      const code = String((error as { code?: string })?.code || '');
+      const rawMsg = error instanceof Error ? error.message : '';
+      if (code === 'auth/unauthorized-domain') {
+        setAuthError(
+          `This domain (${window.location.hostname}) is not authorized in Firebase Authentication. Add it under Authorized domains in the Firebase Console.`
+        );
+      } else if (code === 'auth/popup-closed-by-user') {
+        setAuthError('Google sign-in was cancelled. Please try again.');
+      } else if (code === 'auth/android-plugin-missing') {
+        setAuthError(
+          rawMsg ||
+            'Native Google Sign-In plugin is not bundled in this installed APK version. Install the latest Pardais Party update, or recover/sign in via Email OTP below to access your exact same Google account.'
+        );
+      } else if (rawMsg && !rawMsg.toLowerCase().includes('internal error')) {
+        setAuthError(rawMsg);
+      } else {
+        setAuthError(
+          'Google sign-in could not complete. Try again, or use "Forgot / Recover Password" with your Google email to access your exact same account.'
+        );
+      }
     } finally {
       setAuthBusy(false);
     }
@@ -1923,9 +1940,12 @@ function App() {
         persistRememberedEmail(cleanEmail);
         await completeEmailAuthSession({
           customToken: res.data?.customToken,
+          sessionToken: res.data?.sessionToken,
+          uid: res.data?.uid,
           email: cleanEmail,
           password: authPassword,
           displayName: res.data?.displayName,
+          photoURL: res.data?.photoURL,
           rememberMe,
           isNewSignup: false,
         });
@@ -1965,9 +1985,12 @@ function App() {
         persistRememberedEmail(cleanEmail);
         await completeEmailAuthSession({
           customToken: res.data?.customToken,
+          sessionToken: res.data?.sessionToken,
+          uid: res.data?.uid,
           email: cleanEmail,
           password: authPassword,
-          displayName: authName.trim(),
+          displayName: res.data?.displayName || authName.trim(),
+          photoURL: res.data?.photoURL,
           rememberMe,
           isNewSignup: true,
         });
@@ -2015,13 +2038,34 @@ function App() {
           otp: cleanOtp,
           newPassword: authPassword,
         });
-        setAuthMode('login');
-        setAuthOtpStep('form');
-        setAuthOtpInput('');
-        setAuthPreviewOtp('');
-        setAuthPassword('');
-        setAuthConfirm('');
-        setAuthInfo(String(res.data?.message || 'Password reset successfully! Please log in with your new password.'));
+        persistRememberedEmail(cleanEmail);
+        if (res.data?.authenticated && (res.data?.sessionToken || res.data?.customToken)) {
+          await completeEmailAuthSession({
+            customToken: res.data?.customToken,
+            sessionToken: res.data?.sessionToken,
+            uid: res.data?.uid,
+            email: cleanEmail,
+            password: authPassword,
+            displayName: res.data?.displayName,
+            photoURL: res.data?.photoURL,
+            rememberMe: true,
+            isNewSignup: false,
+          });
+          setAuthOtpStep('form');
+          setAuthOtpInput('');
+          setAuthPreviewOtp('');
+          setAuthPassword('');
+          setAuthConfirm('');
+          setAuthInfo('');
+        } else {
+          setAuthMode('login');
+          setAuthOtpStep('form');
+          setAuthOtpInput('');
+          setAuthPreviewOtp('');
+          setAuthPassword('');
+          setAuthConfirm('');
+          setAuthInfo(String(res.data?.message || 'Password reset successfully! Please log in with your new password.'));
+        }
       } catch (err) {
         setAuthError(err instanceof Error ? err.message : 'Could not reset password.');
       } finally {
@@ -4480,8 +4524,8 @@ function App() {
           </section>
         </div>
       )}
-      {settingsOpen && <div className="profile-modal-backdrop" onClick={()=>setSettingsOpen(false)}><section className="profile-editor-modal settings-center-modal" onClick={e=>e.stopPropagation()}><header><div><span className="eyebrow">PARDAIS PARTY</span><h2><Settings/> Settings & Support</h2></div><button onClick={()=>setSettingsOpen(false)}><X/></button></header><div className="settings-layout"><div className="settings-brand-header"><PardaisPMark/><div><b>Pardais Party</b><small>{publicAboutApp?.tagline || 'LIVE · CONNECT · CELEBRATE'}</small></div></div>{isSuperAdmin && <button type="button" className="pp-settings-sa-btn" onClick={()=>{setSettingsOpen(false);setSuperAdminOpen(true);}}><Crown size={15}/> Open Super Admin Console <ChevronRight size={15}/></button>}{publicAppSettings?.whatsappChannelEnabled && typeof publicAppSettings?.whatsappChannelUrl === 'string' && /^https:\/\//i.test(publicAppSettings.whatsappChannelUrl) && <a href={publicAppSettings.whatsappChannelUrl} target="_blank" rel="noopener noreferrer" className="pp-whatsapp-channel-btn"><MessageCircle size={16}/><span><b>Official WhatsApp Channel</b><small>Join official announcements &amp; updates</small></span><ExternalLink size={15}/></a>}<nav>{['About App','Notifications','Official WhatsApp Channel','KYC Verification','Account Information','Moderator Management','Blocked Users','Multiple Accounts','Wallet','Appearance','Support','Legal & Safety','Log out','Delete Account'].map(s=><button key={s} className={settingsSection===s?'active':''} onClick={()=>setSettingsSection(s)}>{s}</button>)}</nav><div className="settings-content">{settingsSection==='About App'&&<div className="settings-about-copy"><p>{publicAboutApp?.description || 'Welcome to Pardais Party — connect with friends, enjoy live voice party rooms, share reels, send animated gifts, and celebrate together.'}</p>{publicAboutApp?.supportEmail && <small style={{display:'block',opacity:0.75,marginBottom:8}}>Support: {publicAboutApp.supportEmail}{publicAboutApp.supportWhatsapp ? ` · WhatsApp: ${publicAboutApp.supportWhatsapp}` : ''}</small>}<PWAInstallButton onInstalledNotice={notify}/></div>}{settingsSection==='Notifications'&&<NotificationPreferencesPanel preferences={notificationPrefs} onPreferencesChange={setNotificationPrefs} notify={notify}/>}{settingsSection==='Official WhatsApp Channel'&&<div className="settings-support-list"><p>Join the official Pardais Party WhatsApp Channel for live events, giveaway alerts, coin offers, and community updates.</p>{publicAppSettings?.whatsappChannelEnabled && typeof publicAppSettings?.whatsappChannelUrl === 'string' && /^https:\/\//i.test(publicAppSettings.whatsappChannelUrl) ? <a href={publicAppSettings.whatsappChannelUrl} target="_blank" rel="noopener noreferrer" className="pp-whatsapp-channel-btn"><MessageCircle size={16}/><span><b>Open Official WhatsApp Channel</b><small>{publicAppSettings.whatsappChannelUrl}</small></span><ExternalLink size={15}/></a> : <p className="settings-security-note">Official WhatsApp Channel link has not been enabled yet by the Pardais Party Admin team.</p>}</div>}{settingsSection==='KYC Verification'&&<KycVerificationPanel notify={notify} onStatusChange={(st, v)=>{setKycStatus(st);setIsVerifiedTag(v);}}/>}{settingsSection==='Moderator Management'&&<HostModerationManager mode="moderators" notify={notify}/>}{settingsSection==='Blocked Users'&&<HostModerationManager mode="blocks" notify={notify}/>}{settingsSection==='Account Information'&&<div className="settings-info-list">{[['Permanent User ID',myPublicId || 'Generating…'],['Display Name',profileName],['Username','@'+profileUsername],['Email',profileEmail],['Level',`Level ${myLevel} (${Number(myLevelProgress?.totalQualifyingCoinsSpent || 0).toLocaleString()} gift coins spent)`],['KYC Status',isVerifiedTag?'Verified ✓':kycStatus==='pending'?'Pending Admin Review (24h)':'Not verified'],['Date of Birth',profileDob||'Not added'],['Bio',profileBio],['Account Status',firebaseUser?'Active':'Signed out']].map(([k,v])=><div key={k}><small>{k}</small><b>{v}</b></div>)}<button onClick={()=>{setSettingsOpen(false);setEditProfileOpen(true);}}><Pencil/> Edit Account Information</button><button onClick={()=>setSettingsSection('KYC Verification')}><ShieldCheck/> Open KYC Verification</button></div>}{settingsSection==='Multiple Accounts'&&<div className="settings-multi-accounts-panel"><div className="settings-multi-accounts-heading"><span><Users/></span><div><b>Multiple Google Accounts</b><small>Up to 5 accounts on this device</small></div></div><div className="settings-current-account"><small>Currently signed in</small><b>{firebaseUser?.email||'Not signed in'}</b></div><div className="settings-saved-account-list">{savedGoogleAccounts.map(email=><article key={email} className={firebaseUser?.email===email?'current':''}><span className="settings-account-avatar"><UserRound/></span><div><b>{email}</b><small>{firebaseUser?.email===email?'Active account':'Saved account · Google sign-in required'}</small></div>{firebaseUser?.email===email?<em>ACTIVE</em>:<button disabled={accountSwitchBusy} onClick={async()=>{setAccountSwitchBusy(true);try{await signOut(auth);await signInWithGoogle();}catch(e){notify(e instanceof Error?e.message:'Could not open Google account picker.');}finally{setAccountSwitchBusy(false);}}}>Switch</button>}</article>)}{!savedGoogleAccounts.length&&<p className="settings-security-note">No saved accounts yet. Add another Google account below.</p>}</div><button className="settings-add-account-btn" disabled={accountSwitchBusy||savedGoogleAccounts.length>=5} onClick={async()=>{setAccountSwitchBusy(true);try{await signInWithGoogle();}catch(e){notify(e instanceof Error?e.message:'Could not open Google sign-in.');}finally{setAccountSwitchBusy(false);}}}><UserPlus/>{accountSwitchBusy?'Opening Google…':'Add Account'}</button><small className="settings-multi-account-note">Google securely verifies every account. Passwords and refresh tokens are never stored by this feature.</small></div>}{settingsSection==='Log out'&&<div className="settings-logout-panel"><span><ExternalLink/></span><h3>Log out of this account?</h3><p>{firebaseUser?.email||'Current account'} will be signed out. Your saved account list remains on this device.</p><button className="settings-security-action" onClick={async()=>{try{await signOut(auth);setSettingsOpen(false);setEntryStage('welcome');notify('You have been logged out.');}catch(e){notify(e instanceof Error?e.message:'Could not log out.');}}}><ExternalLink/> Log out now</button></div>}{settingsSection==='Delete Account'&&<div className="settings-delete-entry"><span><Ban/></span><h3>Delete current account</h3><p>This requests a 30-day hold for the currently signed-in account only.</p><button className="settings-security-action danger" onClick={()=>{setDeleteAccountConfirm('');setDeleteAccountOpen(true);}}><Ban/> Continue to Delete Account</button></div>}{settingsSection==='Wallet'&&<div className="settings-wallet-preview"><article><Coins/><span><small>Gifting Wallet</small><b>{sharedCoinBalance.toLocaleString()} Coins</b></span></article><article><Diamond/><span><small>Earning Wallet</small><b>{sharedDiamondBalance.toLocaleString()} Diamonds</b></span></article><button onClick={()=>{setSettingsOpen(false);setActive('Wallet');}}>Open Full Wallet <ChevronRight/></button></div>}{settingsSection==='Appearance'&&<div className="settings-appearance"><h3>App Theme</h3><p>Choose how Pardais Party looks on this device (saved automatically).</p><div><button className={!lightTheme?'selected':''} onClick={()=>setLightTheme(false)}><Moon/> Dark Mode</button><button className={lightTheme?'selected':''} onClick={()=>setLightTheme(true)}><Sun/> Light Mode</button></div></div>}{settingsSection==='Support'&&<div className="settings-support-list"><p>Contact the Pardais Party team or open in-app help.</p><button onClick={()=>{setSettingsOpen(false);setActive('Chat');notify('Opened Pardais Party Inbox');}}><MessageCircle/> In-App Support Inbox</button><button onClick={()=>setSettingsSection('KYC Verification')}><ShieldCheck/> KYC & Payout Verification Help</button>{publicAppSettings?.whatsappChannelEnabled && typeof publicAppSettings?.whatsappChannelUrl === 'string' && /^https:\/\//i.test(publicAppSettings.whatsappChannelUrl) && <a href={publicAppSettings.whatsappChannelUrl} target="_blank" rel="noopener noreferrer" className="pp-whatsapp-channel-btn"><MessageCircle size={16}/><span><b>Official WhatsApp Channel</b><small>Open official channel</small></span><ExternalLink size={15}/></a>}</div>}{settingsSection==='Legal & Safety'&&<div className="settings-legal-list"><button onClick={()=>setSettingsSection('KYC Verification')}>KYC & Payout Policy <ChevronRight/></button><button onClick={()=>setSettingsSection('Blocked Users')}>Blocked & Restricted Users <ChevronRight/></button><button onClick={()=>setSettingsSection('Moderator Management')}>Host Moderator Management <ChevronRight/></button></div>}</div><div className="settings-version-footer">App version {publicAboutApp?.version || '1.5.0'} · Mobile PWA{publicAboutApp?.copyright ? ` · ${publicAboutApp.copyright}` : ''}</div></div></section></div>}
-      {deleteAccountOpen && <div className="profile-modal-backdrop" onClick={()=>setDeleteAccountOpen(false)}><section className="profile-editor-modal settings-delete-modal" onClick={e=>e.stopPropagation()}><header><div><span className="eyebrow">ACCOUNT SECURITY</span><h2><Ban/> Delete account</h2></div><button onClick={()=>setDeleteAccountOpen(false)}><X/></button></header><p>Your account will be put on hold for 30 days. It will not be permanently deleted immediately.</p><ul><li>You can recover it within 30 days by signing in again with the same Google account.</li><li>After verification, the hold can be cancelled.</li><li>After 30 days, the account becomes eligible for permanent deletion.</li></ul><label>Type DELETE to confirm<input value={deleteAccountConfirm} onChange={e=>setDeleteAccountConfirm(e.target.value)} placeholder="DELETE"/></label><button className="profile-save-btn danger" disabled={deleteAccountConfirm!=='DELETE'||deleteAccountBusy||!firebaseUser} onClick={async()=>{setDeleteAccountBusy(true);try{const token=await firebaseUser!.getIdToken();await api.post('/api/account/request-deletion',{firebaseToken:token});await signOut(auth);setDeleteAccountOpen(false);setSettingsOpen(false);setEntryStage('welcome');notify('Account placed on a 30-day hold. Sign in again within 30 days to recover.');}catch(e){notify(e instanceof Error?e.message:'Could not request account deletion.');}finally{setDeleteAccountBusy(false);}}}>{deleteAccountBusy?'Processing…':'Confirm 30-day hold'}</button></section></div>}
+      {settingsOpen && <div className="profile-modal-backdrop" onClick={()=>setSettingsOpen(false)}><section className="profile-editor-modal settings-center-modal" onClick={e=>e.stopPropagation()}><header><div><span className="eyebrow">PARDAIS PARTY</span><h2><Settings/> Settings & Support</h2></div><button onClick={()=>setSettingsOpen(false)}><X/></button></header><div className="settings-layout"><div className="settings-brand-header"><PardaisPMark/><div><b>Pardais Party</b><small>{publicAboutApp?.tagline || 'LIVE · CONNECT · CELEBRATE'}</small></div></div>{isSuperAdmin && <button type="button" className="pp-settings-sa-btn" onClick={()=>{setSettingsOpen(false);setSuperAdminOpen(true);}}><Crown size={15}/> Open Super Admin Console <ChevronRight size={15}/></button>}{publicAppSettings?.whatsappChannelEnabled && typeof publicAppSettings?.whatsappChannelUrl === 'string' && /^https:\/\//i.test(publicAppSettings.whatsappChannelUrl) && <a href={publicAppSettings.whatsappChannelUrl} target="_blank" rel="noopener noreferrer" className="pp-whatsapp-channel-btn"><MessageCircle size={16}/><span><b>Official WhatsApp Channel</b><small>Join official announcements &amp; updates</small></span><ExternalLink size={15}/></a>}<nav>{['About App','Notifications','Official WhatsApp Channel','KYC Verification','Account Information','Moderator Management','Blocked Users','Multiple Accounts','Wallet','Appearance','Support','Legal & Safety','Log out','Delete Account'].map(s=><button key={s} className={settingsSection===s?'active':''} onClick={()=>setSettingsSection(s)}>{s}</button>)}</nav><div className="settings-content">{settingsSection==='About App'&&<div className="settings-about-copy"><p>{publicAboutApp?.description || 'Welcome to Pardais Party — connect with friends, enjoy live voice party rooms, share reels, send animated gifts, and celebrate together.'}</p>{publicAboutApp?.supportEmail && <small style={{display:'block',opacity:0.75,marginBottom:8}}>Support: {publicAboutApp.supportEmail}{publicAboutApp.supportWhatsapp ? ` · WhatsApp: ${publicAboutApp.supportWhatsapp}` : ''}</small>}<PWAInstallButton onInstalledNotice={notify}/></div>}{settingsSection==='Notifications'&&<NotificationPreferencesPanel preferences={notificationPrefs} onPreferencesChange={setNotificationPrefs} notify={notify}/>}{settingsSection==='Official WhatsApp Channel'&&<div className="settings-support-list"><p>Join the official Pardais Party WhatsApp Channel for live events, giveaway alerts, coin offers, and community updates.</p>{publicAppSettings?.whatsappChannelEnabled && typeof publicAppSettings?.whatsappChannelUrl === 'string' && /^https:\/\//i.test(publicAppSettings.whatsappChannelUrl) ? <a href={publicAppSettings.whatsappChannelUrl} target="_blank" rel="noopener noreferrer" className="pp-whatsapp-channel-btn"><MessageCircle size={16}/><span><b>Open Official WhatsApp Channel</b><small>{publicAppSettings.whatsappChannelUrl}</small></span><ExternalLink size={15}/></a> : <p className="settings-security-note">Official WhatsApp Channel link has not been enabled yet by the Pardais Party Admin team.</p>}</div>}{settingsSection==='KYC Verification'&&<KycVerificationPanel notify={notify} onStatusChange={(st, v)=>{setKycStatus(st);setIsVerifiedTag(v);}}/>}{settingsSection==='Moderator Management'&&<HostModerationManager mode="moderators" notify={notify}/>}{settingsSection==='Blocked Users'&&<HostModerationManager mode="blocks" notify={notify}/>}{settingsSection==='Account Information'&&<div className="settings-info-list">{[['Permanent User ID',myPublicId || 'Generating…'],['Display Name',profileName],['Username','@'+profileUsername],['Email',profileEmail],['Level',`Level ${myLevel} (${Number(myLevelProgress?.totalQualifyingCoinsSpent || 0).toLocaleString()} gift coins spent)`],['KYC Status',isVerifiedTag?'Verified ✓':kycStatus==='pending'?'Pending Admin Review (24h)':'Not verified'],['Date of Birth',profileDob||'Not added'],['Bio',profileBio],['Account Status',firebaseUser?'Active':'Signed out']].map(([k,v])=><div key={k}><small>{k}</small><b>{v}</b></div>)}<button onClick={()=>{setSettingsOpen(false);setEditProfileOpen(true);}}><Pencil/> Edit Account Information</button><button onClick={()=>setSettingsSection('KYC Verification')}><ShieldCheck/> Open KYC Verification</button></div>}{settingsSection==='Multiple Accounts'&&<div className="settings-multi-accounts-panel"><div className="settings-multi-accounts-heading"><span><Users/></span><div><b>Multiple Google Accounts</b><small>Up to 5 accounts on this device</small></div></div><div className="settings-current-account"><small>Currently signed in</small><b>{firebaseUser?.email||'Not signed in'}</b></div><div className="settings-saved-account-list">{savedGoogleAccounts.map(email=><article key={email} className={firebaseUser?.email===email?'current':''}><span className="settings-account-avatar"><UserRound/></span><div><b>{email}</b><small>{firebaseUser?.email===email?'Active account':'Saved account · Google sign-in required'}</small></div>{firebaseUser?.email===email?<em>ACTIVE</em>:<button disabled={accountSwitchBusy} onClick={async()=>{setAccountSwitchBusy(true);try{await signOutUnified();await signInWithGoogle();}catch(e){notify(e instanceof Error?e.message:'Could not open Google account picker.');}finally{setAccountSwitchBusy(false);}}}>Switch</button>}</article>)}{!savedGoogleAccounts.length&&<p className="settings-security-note">No saved accounts yet. Add another Google account below.</p>}</div><button className="settings-add-account-btn" disabled={accountSwitchBusy||savedGoogleAccounts.length>=5} onClick={async()=>{setAccountSwitchBusy(true);try{await signInWithGoogle();}catch(e){notify(e instanceof Error?e.message:'Could not open Google sign-in.');}finally{setAccountSwitchBusy(false);}}}><UserPlus/>{accountSwitchBusy?'Opening Google…':'Add Account'}</button><small className="settings-multi-account-note">Google securely verifies every account. Passwords and refresh tokens are never stored by this feature.</small></div>}{settingsSection==='Log out'&&<div className="settings-logout-panel"><span><ExternalLink/></span><h3>Log out of this account?</h3><p>{firebaseUser?.email||'Current account'} will be signed out. Your saved account list remains on this device.</p><button className="settings-security-action" onClick={async()=>{try{await signOutUnified();setSettingsOpen(false);setEntryStage('welcome');notify('You have been logged out.');}catch(e){notify(e instanceof Error?e.message:'Could not log out.');}}}><ExternalLink/> Log out now</button></div>}{settingsSection==='Delete Account'&&<div className="settings-delete-entry"><span><Ban/></span><h3>Delete current account</h3><p>This requests a 30-day hold for the currently signed-in account only.</p><button className="settings-security-action danger" onClick={()=>{setDeleteAccountConfirm('');setDeleteAccountOpen(true);}}><Ban/> Continue to Delete Account</button></div>}{settingsSection==='Wallet'&&<div className="settings-wallet-preview"><article><Coins/><span><small>Gifting Wallet</small><b>{sharedCoinBalance.toLocaleString()} Coins</b></span></article><article><Diamond/><span><small>Earning Wallet</small><b>{sharedDiamondBalance.toLocaleString()} Diamonds</b></span></article><button onClick={()=>{setSettingsOpen(false);setActive('Wallet');}}>Open Full Wallet <ChevronRight/></button></div>}{settingsSection==='Appearance'&&<div className="settings-appearance"><h3>App Theme</h3><p>Choose how Pardais Party looks on this device (saved automatically).</p><div><button className={!lightTheme?'selected':''} onClick={()=>setLightTheme(false)}><Moon/> Dark Mode</button><button className={lightTheme?'selected':''} onClick={()=>setLightTheme(true)}><Sun/> Light Mode</button></div></div>}{settingsSection==='Support'&&<div className="settings-support-list"><p>Contact the Pardais Party team or open in-app help.</p><button onClick={()=>{setSettingsOpen(false);setActive('Chat');notify('Opened Pardais Party Inbox');}}><MessageCircle/> In-App Support Inbox</button><button onClick={()=>setSettingsSection('KYC Verification')}><ShieldCheck/> KYC & Payout Verification Help</button>{publicAppSettings?.whatsappChannelEnabled && typeof publicAppSettings?.whatsappChannelUrl === 'string' && /^https:\/\//i.test(publicAppSettings.whatsappChannelUrl) && <a href={publicAppSettings.whatsappChannelUrl} target="_blank" rel="noopener noreferrer" className="pp-whatsapp-channel-btn"><MessageCircle size={16}/><span><b>Official WhatsApp Channel</b><small>Open official channel</small></span><ExternalLink size={15}/></a>}</div>}{settingsSection==='Legal & Safety'&&<div className="settings-legal-list"><button onClick={()=>setSettingsSection('KYC Verification')}>KYC & Payout Policy <ChevronRight/></button><button onClick={()=>setSettingsSection('Blocked Users')}>Blocked & Restricted Users <ChevronRight/></button><button onClick={()=>setSettingsSection('Moderator Management')}>Host Moderator Management <ChevronRight/></button></div>}</div><div className="settings-version-footer">App version {publicAboutApp?.version || '1.5.0'} · Mobile PWA{publicAboutApp?.copyright ? ` · ${publicAboutApp.copyright}` : ''}</div></div></section></div>}
+      {deleteAccountOpen && <div className="profile-modal-backdrop" onClick={()=>setDeleteAccountOpen(false)}><section className="profile-editor-modal settings-delete-modal" onClick={e=>e.stopPropagation()}><header><div><span className="eyebrow">ACCOUNT SECURITY</span><h2><Ban/> Delete account</h2></div><button onClick={()=>setDeleteAccountOpen(false)}><X/></button></header><p>Your account will be put on hold for 30 days. It will not be permanently deleted immediately.</p><ul><li>You can recover it within 30 days by signing in again with the same Google account.</li><li>After verification, the hold can be cancelled.</li><li>After 30 days, the account becomes eligible for permanent deletion.</li></ul><label>Type DELETE to confirm<input value={deleteAccountConfirm} onChange={e=>setDeleteAccountConfirm(e.target.value)} placeholder="DELETE"/></label><button className="profile-save-btn danger" disabled={deleteAccountConfirm!=='DELETE'||deleteAccountBusy||!firebaseUser} onClick={async()=>{setDeleteAccountBusy(true);try{const token=await firebaseUser!.getIdToken();await api.post('/api/account/request-deletion',{firebaseToken:token});await signOutUnified();setDeleteAccountOpen(false);setSettingsOpen(false);setEntryStage('welcome');notify('Account placed on a 30-day hold. Sign in again within 30 days to recover.');}catch(e){notify(e instanceof Error?e.message:'Could not request account deletion.');}finally{setDeleteAccountBusy(false);}}}>{deleteAccountBusy?'Processing…':'Confirm 30-day hold'}</button></section></div>}
       {achievementVaultOpen && <AchievementVault onClose={()=>setAchievementVaultOpen(false)} notify={notify} level={myLevel} vipLabel={myVipLabel} spentCoins={Number(myLevelProgress?.totalQualifyingCoinsSpent || 0)}/>}
       {agencyCenterOpen && <AgencyCenter onClose={()=>setAgencyCenterOpen(false)}/>}
       {shareEarnOpen && (
@@ -4890,8 +4934,8 @@ function App() {
           </div>}
           {entryStage === 'auth' && <div className="auth-screen">
             <div className="auth-logo-wrap"><img src="/resources/pardais-p-approved.png" alt="Pardais Party emblem" className="entry-logo" /></div>
-            <h1>{authMode==='signup'?'Create Account':authMode==='forgot'?'Reset Password':'Welcome Back'}</h1>
-            <p className="auth-subtitle">{authMode==='signup'?'Join the party and meet your community':authMode==='forgot'?'We’ll help you get back into your account':'Sign in or create your account'}</p>
+            <h1>{authMode==='signup'?'Create Account':authMode==='forgot'?'Recover / Reset Password':'Welcome Back'}</h1>
+            <p className="auth-subtitle">{authMode==='signup'?'Join the party and meet your community':authMode==='forgot'?'Works for both Google & Email accounts — verifies your email via OTP and restores your exact same account, coins, level & data':'Sign in with Google or Email to access the same account'}</p>
             <div className="pp-auth-referral-box">
               <div className="pp-auth-referral-head">
                 <Gift size={14} />
@@ -5088,7 +5132,21 @@ function App() {
               )}
 
               {authInfo && <p className="auth-info" role="status">{authInfo}</p>}
-              {authError && <p className="auth-error" role="alert">{authError}</p>}
+              {authError && (
+                <div className="auth-error" role="alert">
+                  <div>{authError}</div>
+                  {authMode !== 'forgot' && /recover|forgot|google/i.test(authError) && (
+                    <button
+                      type="button"
+                      className="forgot-link"
+                      style={{ marginTop: 6, fontSize: 13.5, padding: 0, textDecoration: 'underline' }}
+                      onClick={() => switchAuthMode('forgot')}
+                    >
+                      Recover / Set Password with Email OTP →
+                    </button>
+                  )}
+                </div>
+              )}
 
               <button className="entry-primary auth-submit" type="submit" disabled={authBusy}>
                 {authBusy
@@ -5362,7 +5420,7 @@ function App() {
               type="button"
               onClick={async () => {
                 try {
-                  await signOut(auth);
+                  await signOutUnified();
                   setEntryStage('welcome');
                 } catch {}
               }}

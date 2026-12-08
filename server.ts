@@ -121,7 +121,11 @@ async function enrichBridgedAgoraPayload(payload: any, reqPath: string): Promise
 }
 
 function parseAllowedOrigins(): Set<string> {
-  const defaults = ['https://pardaisparty.soulverseapps.com'];
+  const defaults = [
+    'https://pardaisparty.soulverseapps.com',
+    'https://localhost',
+    'capacitor://localhost',
+  ];
   const configured = String(process.env.ALLOWED_ORIGINS || '')
     .split(',')
     .map((origin) => origin.trim().replace(/\/$/, ''))
@@ -153,7 +157,7 @@ async function startServer() {
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Credentials', 'true');
       res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization,X-Device-Id,X-Reel-Key,X-Gift-Kind,X-Gift-Filename,X-Chat-Kind,X-Chat-Filename');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization,X-Device-Id,X-Requested-With,X-Reel-Key,X-Gift-Kind,X-Gift-Filename,X-Chat-Kind,X-Chat-Filename');
       if (req.method === 'OPTIONS') {
         res.status(204).end();
         return;
@@ -502,7 +506,7 @@ async function startServer() {
       const forwardHeaders: Record<string, string> = {
         'x-pardais-preview-proxy': '1',
       };
-      for (const headerName of ['authorization', 'x-device-id', 'content-type', 'accept', 'range']) {
+      for (const headerName of ['authorization', 'cookie', 'x-device-id', 'x-requested-with', 'content-type', 'accept', 'range']) {
         const val = req.headers[headerName];
         if (typeof val === 'string' && val.trim()) {
           forwardHeaders[headerName] = val;
@@ -579,10 +583,12 @@ async function startServer() {
       const cacheControl = upstream.headers.get('cache-control');
       const contentRange = upstream.headers.get('content-range');
       const acceptRanges = upstream.headers.get('accept-ranges');
+      const setCookie = upstream.headers.get('set-cookie');
       if (contentType) res.setHeader('Content-Type', contentType);
       if (cacheControl) res.setHeader('Cache-Control', cacheControl);
       if (contentRange) res.setHeader('Content-Range', contentRange);
       if (acceptRanges) res.setHeader('Accept-Ranges', acceptRanges);
+      if (setCookie) res.setHeader('Set-Cookie', setCookie);
       res.setHeader('X-Pardais-Data-Source', 'railway-live');
       res.setHeader('Content-Length', String(outBuf.length));
       res.status(upstream.status).end(outBuf);

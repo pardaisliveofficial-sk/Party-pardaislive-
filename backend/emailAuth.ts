@@ -424,3 +424,174 @@ export function getResendHealthSummary() {
     mode: apiKey ? 'resend' : isPureLocalDevSandbox ? 'local_preview' : 'unconfigured',
   };
 }
+
+export const SESSION_TOKEN_PREFIX = 'ppst.';
+export const SESSION_COOKIE_NAME = 'pp_session';
+const SESSION_TTL_SEC = 30 * 24 * 60 * 60; // 30 days
+let cachedSessionSecret = '';
+
+async function resolveSessionSecret(db: any): Promise<string> {
+  const envSecret = String(
+    process.env.PARDAIS_SESSION_SECRET || process.env.SESSION_SECRET || ''
+  ).trim();
+  if (envSecret.length >= 16) {
+    return envSecret;
+  }
+  if (cachedSessionSecret) return cachedSessionSecret;
+
+  try {
+    const ref = db.collection('ppSystemConfig').doc('sessionSecret');
+    const snap = await ref.get();
+    const stored = String(snap?.data?.()?.secret || '').trim();
+    if (stored.length >= 32) {
+      cachedSessionSecret = stored;
+      return cachedSessionSecret;
+    }
+    const generated = randomBytes(32).toString('hex');
+    await ref.set(
+      {
+        secret: generated,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+      { merge: true }
+    );
+    cachedSessionSecret = generated;
+    return cachedSessionSecret;
+  } catch {
+    cachedSessionSecret = randomBytes(32).toString('hex');
+    return cachedSessionSecret;
+  }
+}
+
+function toBase64Url(input: string | Buffer): string {
+  const buf = typeof input === 'string' ? Buffer.from(input, 'utf8') : input;
+  return buf.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function fromBase64Url(input: string): string {
+  const normalized = String(input || '').replace(/-/g, '+').replace(/_/g, '/');
+  const padded = normalized + '='.repeat((4 - (normalized.length % 4)) % 4);
+  return Buffer.from(padded, 'base64').toString('utf8');
+}
+
+export interface SignedSessionPayload {
+  v: number;
+  uid: string;
+  email: string;
+  name: string;
+  picture: string;
+  email_verified: true;
+  provider: string;
+  iat: number;
+  exp: number;
+}
+
+export async function createSignedSessionToken(
+  db: any,
+  params: {
+    uid: string;
+    email: string;
+    displayName?: string;
+    photoURL?: string;
+    provider?: string;
+  }
+): Promise<string> {
+  const uid = String(params.uid || '').trim();
+  const email = normalizeEmail(params.email);
+  if (!uid || !isValidEmail(email)) {
+    throw new Error('Cannot issue session token without valid uid and email.');
+  }
+  const secret = await resolveSessionSecret(db);
+  const nowSec = Math.floor(Date.now() / 1000);
+  const payload: SignedSessionPayload = {
+    v: 1,
+    uid,
+    email,
+    name: String(params.displayName || email.split('@')[0]).trim().slice(0, 120),
+    picture: String(params.photoURL || '').trim().slice(0, 2048),
+    email_verified: true,
+    provider: String(params.provider || 'email_password').slice(0, 40),
+    iat: nowSec,
+    exp: nowSec + SESSION_TTL_SEC,
+  };
+  const encodedPayload = toBase64Url(JSON.stringify(payload));
+  const sig = createHmac('sha256', secret).update(encodedPayload).digest();
+  return `${SESSION_TOKEN_PREFIX}${encodedPayload}.${toBase64Url(sig)}`;
+}
+
+export async function verifySignedSessionToken(
+  db: any,
+  token: string
+): Promise<{
+  uid: string;
+  email: string;
+  name: string;
+  picture: string;
+  email_verified: true;
+  authProvider: string;
+  isPardaisSession: true;
+}> {
+  const clean = String(token || '').trim();
+  if (!clean.startsWith(SESSION_TOKEN_PREFIX)) {
+    throw new Error('Invalid session token format.');
+  }
+  const body = clean.slice(SESSION_TOKEN_PREFIX.length);
+  const dotIdx = body.indexOf('.');
+  if (dotIdx <= 0 || dotIdx >= body.length - 1) {
+    throw new Error('Malformed session token.');
+  }
+  const encodedPayload = body.slice(0, dotIdx);
+  const providedSigB64 = body.slice(dotIdx + 1);
+  const secret = await resolveSessionSecret(db);
+  const expectedSigB64 = toBase64Url(createHmac('sha256', secret).update(encodedPayload).digest());
+
+  const a = Buffer.from(providedSigB64, 'utf8');
+  const b = Buffer.from(expectedSigB64, 'utf8');
+  if (a.length !== b.length || !timingSafeEqual(a, b)) {
+    throw new Error('Invalid session signature.');
+  }
+
+  let payload: SignedSessionPayload;
+  try {
+    payload = JSON.parse(fromBase64Url(encodedPayload)) as SignedSessionPayload;
+  } catch {
+    throw new Error('Corrupted session payload.');
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (!payload?.uid || !isValidEmail(String(payload.email || '')) || Number(payload.exp || 0) <= nowSec) {
+    throw new Error('Session expired. Please log in again.');
+  }
+
+  return {
+    uid: String(payload.uid),
+    email: normalizeEmail(payload.email),
+    name: String(payload.name || payload.email.split('@')[0]),
+    picture: String(payload.picture || ''),
+    email_verified: true,
+    authProvider: String(payload.provider || 'email_password'),
+    isPardaisSession: true,
+  };
+}
+
+export function parseSessionCookie(cookieHeader: string | string[] | undefined): string {
+  const raw = Array.isArray(cookieHeader) ? cookieHeader.join('; ') : String(cookieHeader || '');
+  if (!raw) return '';
+  const parts = raw.split(';');
+  for (const part of parts) {
+    const trimmed = part.trim();
+    if (trimmed.startsWith(`${SESSION_COOKIE_NAME}=`)) {
+      return decodeURIComponent(trimmed.slice(SESSION_COOKIE_NAME.length + 1).trim());
+    }
+  }
+  return '';
+}
+
+export function buildSessionCookieHeader(token: string | null, maxAgeSec = SESSION_TTL_SEC): string {
+  if (!token) {
+    return `${SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=None; Partitioned`;
+  }
+  return `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; Max-Age=${Math.max(60, Math.floor(maxAgeSec))}; HttpOnly; Secure; SameSite=None; Partitioned`;
+}
+

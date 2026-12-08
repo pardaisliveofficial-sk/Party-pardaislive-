@@ -47,8 +47,15 @@ import { api, resolveMediaUrl } from './lib/apiClient';
 import { auth } from './firebase';
 import { useScreenWakeLock } from './lib/wakeLock';
 import { useKeyboardOffset } from './lib/useKeyboardOffset';
-import LivePkStage, { type PkMvpItem, type PkSessionData } from './components/LivePkStage';
+import LivePkStage, {
+  shouldPlayPkGiftAnimation,
+  type PkGiftAnimItem,
+  type PkLatestGift,
+  type PkMvpItem,
+  type PkSessionData,
+} from './components/LivePkStage';
 import LiveMemberSheets, { type LiveViewerPerson } from './components/LiveMemberSheets';
+import GiftAnimationPlayer from './components/GiftAnimationPlayer';
 import RoomMusicDrawer, {
   type MusicPlaybackMode,
   type SharedMusicTrack,
@@ -176,6 +183,38 @@ export default function LiveBroadcast({ title, onClose, notify, onVisitProfile, 
   const [musicCurrentSec, setMusicCurrentSec] = useState(0);
   const [musicDurationSec, setMusicDurationSec] = useState(0);
   const [musicBusyTrackId, setMusicBusyTrackId] = useState<string | null>(null);
+
+  const [activeGiftAnim, setActiveGiftAnim] = useState<PkGiftAnimItem | null>(null);
+  const activeGiftAnimRef = useRef<PkGiftAnimItem | null>(null);
+  activeGiftAnimRef.current = activeGiftAnim;
+  const seenGiftAnimIdsRef = useRef<Set<string>>(new Set());
+  const giftAnimQueueRef = useRef<PkGiftAnimItem[]>([]);
+  const joinedAtMsRef = useRef<number>(Date.now());
+
+  const pendingDoubleTapsRef = useRef<{ left: number; right: number }>({ left: 0, right: 0 });
+  const pendingDoubleTapPtsRef = useRef<{ left: number; right: number }>({ left: 0, right: 0 });
+  const optimisticTapDeltaRef = useRef<{ left: number; right: number }>({ left: 0, right: 0 });
+  const dtFlushTimerRef = useRef<number | null>(null);
+
+  const enqueueGiftAnim = useCallback((item: Omit<PkGiftAnimItem, 'playKey'>) => {
+    if (hasEndedRef.current || !item.animationUrl) return;
+    const entry: PkGiftAnimItem = {
+      ...item,
+      playKey: Date.now() + Math.random(),
+    };
+    if (!activeGiftAnimRef.current) {
+      activeGiftAnimRef.current = entry;
+      setActiveGiftAnim(entry);
+    } else {
+      giftAnimQueueRef.current = [...giftAnimQueueRef.current.slice(-9), entry];
+    }
+  }, []);
+
+  const finishActiveGiftAnim = useCallback(() => {
+    const next = giftAnimQueueRef.current.shift() || null;
+    activeGiftAnimRef.current = next;
+    setActiveGiftAnim(next);
+  }, []);
 
   const cohostSessionRef = useRef<PkSessionData | null>(null);
   cohostSessionRef.current = cohostSession;
@@ -664,9 +703,84 @@ export default function LiveBroadcast({ title, onClose, notify, onVisitProfile, 
         }
 
         const nextSession: PkSessionData | null = d.cohostSession || null;
-        setCohostSession(nextSession);
+        if (nextSession) {
+          const optL = optimisticTapDeltaRef.current.left;
+          const optR = optimisticTapDeltaRef.current.right;
+          setCohostSession(
+            optL > 0 || optR > 0
+              ? {
+                  ...nextSession,
+                  leftScore: Math.max(0, Number(nextSession.leftScore || 0)) + optL,
+                  rightScore: Math.max(0, Number(nextSession.rightScore || 0)) + optR,
+                }
+              : nextSession
+          );
+        } else {
+          setCohostSession(null);
+        }
         if (!nextSession || nextSession.status === 'pk_active') {
           setShowPreMatchCard(false);
+        }
+
+        // Play gift animation for gifts sent to this host's side (opposite side keeps gift strip only)
+        if (nextSession && nextSession.status !== 'ended') {
+          const pkGifts: PkLatestGift[] =
+            Array.isArray(nextSession.recentGifts) && nextSession.recentGifts.length > 0
+              ? nextSession.recentGifts
+              : nextSession.latestGift
+                ? [nextSession.latestGift]
+                : [];
+          for (const g of pkGifts) {
+            const gid = String(g?.id || '');
+            if (!gid || seenGiftAnimIdsRef.current.has(gid)) continue;
+            const createdMs = Number(g.createdAtMs || 0);
+            if (createdMs > 0 && (createdMs < joinedAtMsRef.current - 5000 || Date.now() - createdMs > 25_000)) {
+              seenGiftAnimIdsRef.current.add(gid);
+              continue;
+            }
+            seenGiftAnimIdsRef.current.add(gid);
+            if (
+              g.animationUrl &&
+              shouldPlayPkGiftAnimation({
+                gift: g,
+                session: nextSession,
+                roomPrimaryHostUid: hostUid,
+                currentUid: hostUid,
+              })
+            ) {
+              enqueueGiftAnim({
+                id: gid,
+                giftId: g.giftId,
+                giftName: g.giftName || 'Gift',
+                animationUrl: String(g.animationUrl),
+                animationType: (g.animationType || 'auto') as 'webm' | 'svga' | 'auto',
+                opacity: typeof g.opacity === 'number' ? g.opacity : 0.9,
+                volume: typeof g.volume === 'number' ? g.volume : 1,
+              });
+            }
+          }
+        } else if (Array.isArray(d.recentGifts) && d.recentGifts.length > 0) {
+          for (const g of d.recentGifts) {
+            const gid = String(g?.id || '');
+            if (!gid || seenGiftAnimIdsRef.current.has(gid)) continue;
+            const createdMs = Number(g.createdAtMs || 0);
+            if (createdMs > 0 && (createdMs < joinedAtMsRef.current - 5000 || Date.now() - createdMs > 25_000)) {
+              seenGiftAnimIdsRef.current.add(gid);
+              continue;
+            }
+            seenGiftAnimIdsRef.current.add(gid);
+            if (g.animationUrl) {
+              enqueueGiftAnim({
+                id: gid,
+                giftId: g.giftId,
+                giftName: g.giftName || 'Gift',
+                animationUrl: String(g.animationUrl),
+                animationType: (g.animationType || 'auto') as 'webm' | 'svga' | 'auto',
+                opacity: typeof g.opacity === 'number' ? g.opacity : 0.9,
+                volume: typeof g.volume === 'number' ? g.volume : 1,
+              });
+            }
+          }
         }
 
         // If our effective Agora channel changed (e.g. partner disconnected us back to our own solo channel), auto-switch cleanly
@@ -1084,8 +1198,103 @@ export default function LiveBroadcast({ title, onClose, notify, onVisitProfile, 
     }
   };
 
+  const flushPkDoubleTaps = useCallback(async () => {
+    dtFlushTimerRef.current = null;
+    const session = cohostSessionRef.current;
+    const leftCount = pendingDoubleTapsRef.current.left;
+    const rightCount = pendingDoubleTapsRef.current.right;
+    const leftPtsBatch = pendingDoubleTapPtsRef.current.left;
+    const rightPtsBatch = pendingDoubleTapPtsRef.current.right;
+    pendingDoubleTapsRef.current = { left: 0, right: 0 };
+    pendingDoubleTapPtsRef.current = { left: 0, right: 0 };
+
+    if (!session || session.status !== 'pk_active') {
+      optimisticTapDeltaRef.current = { left: 0, right: 0 };
+      return;
+    }
+
+    const sides: Array<{ side: 'left' | 'right'; count: number; ptsBatch: number }> = [];
+    if (leftCount > 0) sides.push({ side: 'left', count: Math.min(5, leftCount), ptsBatch: leftPtsBatch });
+    if (rightCount > 0) sides.push({ side: 'right', count: Math.min(5, rightCount), ptsBatch: rightPtsBatch });
+    if (sides.length === 0) return;
+
+    try {
+      const firebaseToken = await auth.currentUser?.getIdToken();
+      if (!firebaseToken) {
+        optimisticTapDeltaRef.current.left = Math.max(0, optimisticTapDeltaRef.current.left - leftPtsBatch);
+        optimisticTapDeltaRef.current.right = Math.max(0, optimisticTapDeltaRef.current.right - rightPtsBatch);
+        return;
+      }
+      for (const item of sides) {
+        const idempotencyKey = `dt_${item.side}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        try {
+          const r = await api.post('/api/live/pk/double-tap', {
+            firebaseToken,
+            sessionId: session.id,
+            side: item.side,
+            eventsCount: item.count,
+            heartsAdded: item.count,
+            idempotencyKey,
+          });
+          optimisticTapDeltaRef.current[item.side] = Math.max(
+            0,
+            optimisticTapDeltaRef.current[item.side] - item.ptsBatch
+          );
+          if (r.data?.accepted && typeof r.data?.leftScore === 'number' && typeof r.data?.rightScore === 'number') {
+            const remL = optimisticTapDeltaRef.current.left;
+            const remR = optimisticTapDeltaRef.current.right;
+            setCohostSession((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    leftScore: Number(r.data.leftScore) + remL,
+                    rightScore: Number(r.data.rightScore) + remR,
+                    leftFloatingHearts: r.data.leftFloatingHearts ?? prev.leftFloatingHearts,
+                    rightFloatingHearts: r.data.rightFloatingHearts ?? prev.rightFloatingHearts,
+                  }
+                : prev
+            );
+          }
+        } catch {
+          optimisticTapDeltaRef.current[item.side] = Math.max(
+            0,
+            optimisticTapDeltaRef.current[item.side] - item.ptsBatch
+          );
+        }
+      }
+    } catch {
+      optimisticTapDeltaRef.current.left = Math.max(0, optimisticTapDeltaRef.current.left - leftPtsBatch);
+      optimisticTapDeltaRef.current.right = Math.max(0, optimisticTapDeltaRef.current.right - rightPtsBatch);
+    }
+  }, []);
+
+  const handlePkSideDoubleTap = useCallback(
+    (side: 'left' | 'right', pointsAdded: number = 1) => {
+      if (hasEndedRef.current) return;
+      const pts = Math.max(1, Math.floor(Number(pointsAdded || 1)));
+      setHearts((v) => [...v.slice(-18), Date.now() + Math.random()]);
+      pendingDoubleTapsRef.current[side] = Math.min(5, pendingDoubleTapsRef.current[side] + 1);
+      pendingDoubleTapPtsRef.current[side] += pts;
+      optimisticTapDeltaRef.current[side] += pts;
+      setCohostSession((prev) => {
+        if (!prev || prev.status !== 'pk_active') return prev;
+        return side === 'left'
+          ? { ...prev, leftScore: Math.max(0, Math.floor(Number(prev.leftScore || 0))) + pts }
+          : { ...prev, rightScore: Math.max(0, Math.floor(Number(prev.rightScore || 0))) + pts };
+      });
+      if (!dtFlushTimerRef.current) {
+        dtFlushTimerRef.current = window.setTimeout(() => {
+          void flushPkDoubleTaps();
+        }, 260);
+      }
+    },
+    [flushPkDoubleTaps]
+  );
+
   const handleDoubleTap = (e: React.MouseEvent<HTMLElement>) => {
-    if ((e.target as HTMLElement).closest('button,input,form,a')) return;
+    const el = e.target as HTMLElement;
+    if (el.closest('button,input,form,a')) return;
+    if (cohostSession?.status === 'pk_active' && el.closest('.pp-pk-half')) return;
     void sendHeart();
   };
 
@@ -1519,6 +1728,7 @@ export default function LiveBroadcast({ title, onClose, notify, onVisitProfile, 
             onCancelPreMatchCard={() => setShowPreMatchCard(false)}
             onRespondPk={(decision) => void respondPkChallenge(decision)}
             onReturnToCohost={() => void returnToCohostOnly()}
+            onSideDoubleTap={handlePkSideDoubleTap}
             onToggleMuteOpponent={() => void toggleMuteOpponent()}
           />
         </div>
@@ -2045,6 +2255,20 @@ export default function LiveBroadcast({ title, onClose, notify, onVisitProfile, 
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {activeGiftAnim?.animationUrl && (
+        <div className="party-gift-animation" key={activeGiftAnim.playKey}>
+          <GiftAnimationPlayer
+            animationUrl={activeGiftAnim.animationUrl}
+            animationType={activeGiftAnim.animationType || 'auto'}
+            opacity={activeGiftAnim.opacity ?? 0.9}
+            volume={activeGiftAnim.volume ?? 1}
+            muted={false}
+            onEnded={finishActiveGiftAnim}
+            onError={finishActiveGiftAnim}
+          />
         </div>
       )}
 

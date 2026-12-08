@@ -11,8 +11,8 @@ permissions:
   contents: read
 
 env:
-  APP_VERSION: 1.0.7
-  APP_VERSION_CODE: 8
+  APP_VERSION: 1.0.8
+  APP_VERSION_CODE: 9
   VITE_API_BASE_URL: https://api.pardaisparty.soulverseapps.com
 
 jobs:
@@ -80,7 +80,7 @@ jobs:
       - name: Upload Debug APK
         uses: actions/upload-artifact@v4
         with:
-          name: pardais-party-v1.0.7-code8-debug-apk
+          name: pardais-party-v1.0.8-code9-debug-apk
           path: android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 14
@@ -132,7 +132,7 @@ jobs:
         if: steps.signing.outputs.available == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: pardais-party-v1.0.7-code8-release-apk
+          name: pardais-party-v1.0.8-code9-release-apk
           path: android/app/build/outputs/apk/release/*.apk
           if-no-files-found: error
           retention-days: 30
@@ -141,7 +141,7 @@ jobs:
         if: steps.signing.outputs.available == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: pardais-party-v1.0.7-code8-release-aab
+          name: pardais-party-v1.0.8-code9-release-aab
           path: android/app/build/outputs/bundle/release/*.aab
           if-no-files-found: error
           retention-days: 30
