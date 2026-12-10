@@ -1,12 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-const APP_VERSION = '1.0.9';
-const VERSION_CODE = 10;
+const APP_VERSION = '1.1.0';
+const VERSION_CODE = 11;
 const MIN_SDK = 24;
 const COMPILE_SDK = 36;
 const TARGET_SDK = 36;
-const PLAY_BILLING_VERSION = '7.1.1';
+const PLAY_BILLING_VERSION = '8.0.0';
 
 const manifestPath = path.resolve('android/app/src/main/AndroidManifest.xml');
 const groovyPath = path.resolve('android/app/build.gradle');
@@ -292,7 +292,7 @@ public class MainActivity extends BridgeActivity {
 `;
   fs.writeFileSync(mainActivityPath, mainActivitySource);
 
-  // Generate official Google Play Billing Library v7 bridge class alongside MainActivity.java
+  // Generate official Google Play Billing Library v8 (8.0.0) bridge class alongside MainActivity.java
   const playBillingPath = path.resolve('android/app/src/main/java/com/pardaisparty/app/PardaisPlayBilling.java');
   const playBillingSource = `package com.pardaisparty.app;
 
@@ -311,7 +311,9 @@ import com.android.billingclient.api.ProductDetails;
 import com.android.billingclient.api.Purchase;
 import com.android.billingclient.api.PurchasesUpdatedListener;
 import com.android.billingclient.api.QueryProductDetailsParams;
+import com.android.billingclient.api.QueryProductDetailsResult;
 import com.android.billingclient.api.QueryPurchasesParams;
+import com.android.billingclient.api.UnfetchedProduct;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -337,6 +339,7 @@ public class PardaisPlayBilling implements PurchasesUpdatedListener {
             .enablePendingPurchases(
                 PendingPurchasesParams.newBuilder().enableOneTimeProducts().build()
             )
+            .enableAutoServiceReconnection()
             .build();
     }
 
@@ -497,7 +500,7 @@ public class PardaisPlayBilling implements PurchasesUpdatedListener {
             QueryProductDetailsParams params = QueryProductDetailsParams.newBuilder()
                 .setProductList(productList)
                 .build();
-            billingClient.queryProductDetailsAsync(params, (billingResult, productDetailsList) -> {
+            billingClient.queryProductDetailsAsync(params, (billingResult, queryProductDetailsResult) -> {
                 try {
                     JSONObject event = new JSONObject();
                     event.put("type", "products");
@@ -506,6 +509,9 @@ public class PardaisPlayBilling implements PurchasesUpdatedListener {
                     event.put("responseCode", billingResult.getResponseCode());
                     event.put("debugMessage", billingResult.getDebugMessage());
                     JSONArray out = new JSONArray();
+                    List<ProductDetails> productDetailsList = queryProductDetailsResult != null
+                        ? queryProductDetailsResult.getProductDetailsList()
+                        : null;
                     if (ok && productDetailsList != null) {
                         for (ProductDetails pd : productDetailsList) {
                             productCache.put(pd.getProductId(), pd);
@@ -520,7 +526,21 @@ public class PardaisPlayBilling implements PurchasesUpdatedListener {
                             out.put(item);
                         }
                     }
+                    JSONArray unfetchedOut = new JSONArray();
+                    List<UnfetchedProduct> unfetchedList = queryProductDetailsResult != null
+                        ? queryProductDetailsResult.getUnfetchedProductList()
+                        : null;
+                    if (unfetchedList != null) {
+                        for (UnfetchedProduct unfetched : unfetchedList) {
+                            JSONObject u = new JSONObject();
+                            u.put("productId", unfetched.getProductId() != null ? unfetched.getProductId() : "");
+                            u.put("productType", unfetched.getProductType() != null ? unfetched.getProductType() : "");
+                            u.put("statusCode", unfetched.getStatusCode());
+                            unfetchedOut.put(u);
+                        }
+                    }
                     event.put("products", out);
+                    event.put("unfetchedProducts", unfetchedOut);
                     emitEvent(event);
                 } catch (Exception ignored) {}
             });
@@ -555,7 +575,10 @@ public class PardaisPlayBilling implements PurchasesUpdatedListener {
             QueryProductDetailsParams params = QueryProductDetailsParams.newBuilder()
                 .setProductList(Collections.singletonList(single))
                 .build();
-            billingClient.queryProductDetailsAsync(params, (billingResult, list) -> {
+            billingClient.queryProductDetailsAsync(params, (billingResult, queryProductDetailsResult) -> {
+                List<ProductDetails> list = queryProductDetailsResult != null
+                    ? queryProductDetailsResult.getProductDetailsList()
+                    : null;
                 if (billingResult.getResponseCode() == BillingClient.BillingResponseCode.OK && list != null && !list.isEmpty()) {
                     ProductDetails pd = list.get(0);
                     productCache.put(pd.getProductId(), pd);
@@ -684,7 +707,12 @@ if (gradlePath.endsWith('.kts')) {
     .replace(/versionName\s*=\s*["'][^"']*["']/, `versionName = "${APP_VERSION}"`)
     .replace(/minSdk\s*=\s*\d+/, `minSdk = ${MIN_SDK}`)
     .replace(/compileSdk\s*=\s*\d+/, `compileSdk = ${COMPILE_SDK}`);
-  if (!appGradle.includes('com.android.billingclient:billing')) {
+  if (/com\.android\.billingclient:billing:[^"'\s)]+/.test(appGradle)) {
+    appGradle = appGradle.replace(
+      /com\.android\.billingclient:billing:[^"'\s)]+/g,
+      `com.android.billingclient:billing:${PLAY_BILLING_VERSION}`,
+    );
+  } else {
     appGradle = appGradle.replace(
       /(dependencies\s*\{)/,
       `$1\n    implementation("com.android.billingclient:billing:${PLAY_BILLING_VERSION}")`,
@@ -695,7 +723,12 @@ if (gradlePath.endsWith('.kts')) {
     .replace(/versionCode\s+\d+/, `versionCode ${VERSION_CODE}`)
     .replace(/versionName\s+["'][^"']*["']/, `versionName '${APP_VERSION}'`)
     .replace(/minSdkVersion\s+\d+/, `minSdkVersion ${MIN_SDK}`);
-  if (!appGradle.includes('com.android.billingclient:billing')) {
+  if (/com\.android\.billingclient:billing:[^"'\s)]+/.test(appGradle)) {
+    appGradle = appGradle.replace(
+      /com\.android\.billingclient:billing:[^"'\s)]+/g,
+      `com.android.billingclient:billing:${PLAY_BILLING_VERSION}`,
+    );
+  } else {
     appGradle = appGradle.replace(
       /(dependencies\s*\{)/,
       `$1\n    implementation 'com.android.billingclient:billing:${PLAY_BILLING_VERSION}'`,
@@ -731,6 +764,9 @@ if (gradlePath.endsWith('.kts')) {
 if (!new RegExp(`versionCode\\s*(?:=)?\\s*${VERSION_CODE}\\b`).test(appGradle) ||
     !new RegExp(`versionName\\s*(?:=)?\\s*["']${APP_VERSION}["']`).test(appGradle)) {
   throw new Error(`Could not set Android version ${APP_VERSION} / code ${VERSION_CODE}.`);
+}
+if (!appGradle.includes(`com.android.billingclient:billing:${PLAY_BILLING_VERSION}`)) {
+  throw new Error(`Could not enforce Play Billing Library ${PLAY_BILLING_VERSION} in ${gradlePath}.`);
 }
 fs.writeFileSync(gradlePath, appGradle);
 
@@ -859,5 +895,5 @@ for (const [key, expected] of [
   }
 }
 console.log(
-  `Android prepared: ${APP_VERSION} (code ${VERSION_CODE}), minSdk ${MIN_SDK}, compileSdk ${COMPILE_SDK}, targetSdk ${TARGET_SDK}, FirebaseAuthenticationPlugin registered, google-services.json synced for com.pardaisparty.app (project ${googleServices?.project_info?.project_id || 'unknown'}).`,
+  `Android prepared: ${APP_VERSION} (code ${VERSION_CODE}), minSdk ${MIN_SDK}, compileSdk ${COMPILE_SDK}, targetSdk ${TARGET_SDK}, Play Billing ${PLAY_BILLING_VERSION}, FirebaseAuthenticationPlugin registered, google-services.json synced for com.pardaisparty.app (project ${googleServices?.project_info?.project_id || 'unknown'}).`,
 );

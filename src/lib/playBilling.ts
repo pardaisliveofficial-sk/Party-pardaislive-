@@ -1,9 +1,9 @@
 /**
- * Pardais Party – Google Play Billing v7 Frontend Bridge (Capacitor Android)
+ * Pardais Party – Google Play Billing v8 (8.0.0) Frontend Bridge (Capacitor Android)
  *
  * Strictly enforces Google Play Billing compliance:
  * - Only active inside the native Android app (Capacitor Android + PardaisPlayBilling native interface).
- * - Queries real localized Google Play product prices from Play Console.
+ * - Queries real localized Google Play product prices from Play Console via QueryProductDetailsResult.
  * - Launches official Google Play Billing flow.
  * - NEVER credits coins on frontend success; callers must verify via POST /api/payments/google-play/verify
  *   and call consumeGooglePlayPurchase(purchaseToken) ONLY after server verification succeeds.
@@ -20,6 +20,12 @@ export interface GooglePlayProductDetails {
   priceCurrencyCode: string;
 }
 
+export interface GooglePlayUnfetchedProduct {
+  productId: string;
+  productType: string;
+  statusCode: number;
+}
+
 export interface GooglePlayPurchasePayload {
   state: 'PURCHASED' | 'PENDING' | 'UNSPECIFIED';
   productId: string;
@@ -30,7 +36,14 @@ export interface GooglePlayPurchasePayload {
 }
 
 export type PlayBillingEvent =
-  | { type: 'products'; ok: boolean; products: GooglePlayProductDetails[]; responseCode?: number; debugMessage?: string }
+  | {
+      type: 'products';
+      ok: boolean;
+      products: GooglePlayProductDetails[];
+      unfetchedProducts?: GooglePlayUnfetchedProduct[];
+      responseCode?: number;
+      debugMessage?: string;
+    }
   | { type: 'purchase_updated'; purchase: GooglePlayPurchasePayload }
   | { type: 'unconsumed_purchases'; ok: boolean; purchases: GooglePlayPurchasePayload[] }
   | { type: 'purchase_canceled'; responseCode: number; debugMessage: string }
