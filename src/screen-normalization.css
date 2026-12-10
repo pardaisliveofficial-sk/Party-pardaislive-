@@ -177,19 +177,37 @@ button{font-family:inherit}
 .level-badge-modal>header p{font-size:10px;color:#c9b9d2;margin:4px 0;line-height:1.5}
 .level-badge-modal>header>button{width:34px;height:34px;flex:none;border:1px solid #ffffff30;border-radius:50%;background:#2a1b34;color:white}
 .level-economy-summary{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px;margin:13px 0}
-.level-economy-summary>span{display:grid;gap:5px;padding:9px;border:1px solid #8e5b9366;border-radius:11px;background:#ffffff08}
-.level-economy-summary small{font-size:8px;color:#c5b5ce}.level-economy-summary b{font-size:10px;color:#f1cf7d;overflow-wrap:anywhere}
+.level-economy-summary.level-economy-summary-4{grid-template-columns:repeat(2,minmax(0,1fr))}
+@media(min-width:640px){.level-economy-summary.level-economy-summary-4{grid-template-columns:repeat(4,minmax(0,1fr))}}
+.level-economy-summary>span{display:grid;gap:4px;padding:9px 10px;border:1px solid #8e5b9366;border-radius:11px;background:#ffffff08}
+.level-economy-summary small{font-size:8.5px;color:#c5b5ce;text-transform:uppercase;letter-spacing:.04em}.level-economy-summary b{font-size:11px;color:#f1cf7d;overflow-wrap:anywhere}.level-economy-summary em{font-size:8.5px;color:#e2d7ec;font-style:normal}
 .level-gallery-subtitle{margin:15px 0 9px;font-size:12px;color:#f0d18c}
+.level-bands-table{display:grid;gap:4px;overflow-x:auto}
+.level-band-row{min-width:340px;display:grid;grid-template-columns:.85fr 1fr 1.05fr 1fr;align-items:center;gap:6px;padding:8px 10px;border:1px solid #ffffff16;border-radius:9px;background:#ffffff07;color:#fff;text-align:left;font-size:9.5px;cursor:pointer}
+.level-band-row.level-band-head{background:#2d1d42;color:#f1d18c;font-weight:800;cursor:default}
+.level-band-row.active-band{border-color:#e9be65;background:#482c42}
+.level-band-row strong{color:#f5d588}.level-band-row em{font-style:normal;color:#86efac;font-weight:700}
+.level-milestones-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(108px,1fr));gap:7px}
+.level-milestone-card{display:grid;gap:3px;padding:9px 8px;border:1px solid #ffffff1e;border-radius:11px;background:#ffffff08;color:#fff;text-align:left;cursor:pointer}
+.level-milestone-card .milestone-lv{font-size:9px;font-weight:900;color:#f1cf7d;letter-spacing:.04em}
+.level-milestone-card b{font-size:10.5px;color:#fff}.level-milestone-card small{font-size:8.5px;color:#c9b9d2}
+.level-milestone-card.reached{border-color:#34d39966;background:linear-gradient(145deg,#133227,#172429)}
+.level-milestone-card.reached .milestone-lv{color:#6ee7b7}
+.level-milestone-card.selected{border-color:#f2c66d;box-shadow:0 0 12px #dba74b33}
 .level-badge-grid{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:7px}
 .level-badge-card{min-width:0;display:grid;justify-items:center;align-content:start;gap:5px;padding:9px 3px;border:1px solid #ffffff20;border-radius:11px;background:linear-gradient(150deg,#271a32,#17121f);color:white}
 .level-badge-card.selected-level-badge{border-color:#f2c66d;background:linear-gradient(145deg,#49301d,#28172e);box-shadow:0 0 16px #dba74b33}
+.level-badge-card.current-user-badge{border-color:#34d399;box-shadow:0 0 14px #10b98133}
 .level-badge-card .profile-level-badge{width:39px;height:39px}.level-badge-card .profile-level-badge b{font-size:10px}.level-badge-card strong{font-size:9px;text-align:center}.level-badge-card small{font-size:8px;color:#c3b5cb;text-align:center}.level-badge-card em{font-size:8px;color:#f2cf78;font-style:normal}
 .selected-level-detail{display:flex;align-items:center;gap:13px;margin:14px 0;padding:13px;border:1px solid #b68a4a88;border-radius:14px;background:linear-gradient(120deg,#35213b,#21182b)}
-.selected-level-art{flex:none}.selected-level-copy{display:grid;gap:4px;min-width:0}.selected-level-copy h3{font-size:13px;margin:0}.selected-level-copy p,.selected-level-copy small{font-size:9px;color:#c8b9d0;margin:0}.selected-level-copy strong{font-size:11px;color:#f3cf79}
-.level-coin-table{display:grid;gap:4px;overflow-x:auto}.level-coin-row{min-width:520px;display:grid;grid-template-columns:1.2fr 1fr 1fr 1fr;align-items:center;gap:7px;padding:8px;border:1px solid #ffffff13;border-radius:8px;background:#ffffff06;color:white;text-align:left;font-size:9px}
-.level-coin-row.level-coin-head{position:sticky;top:0;background:#352342;color:#f1d18c;font-weight:800}.level-coin-row.selected-coin-level{border-color:#e9be65;background:#4a2d3e}
+.selected-level-art{flex:none}.selected-level-copy{display:grid;gap:4px;min-width:0}.selected-level-copy h3{font-size:13px;margin:0}.selected-level-copy p,.selected-level-copy small{font-size:9.5px;color:#c8b9d0;margin:0}.selected-level-copy p b{color:#fff}.selected-level-copy strong{font-size:11px;color:#f3cf79}
+.level-coin-table{display:grid;gap:4px;overflow-x:auto}.level-coin-row{min-width:340px;display:grid;grid-template-columns:1.15fr 1fr 1.05fr 1fr;align-items:center;gap:7px;padding:8px;border:1px solid #ffffff13;border-radius:8px;background:#ffffff06;color:white;text-align:left;font-size:9px;cursor:pointer}
+.level-coin-row.level-coin-head{position:sticky;top:0;background:#352342;color:#f1d18c;font-weight:800;cursor:default}.level-coin-row.selected-coin-level{border-color:#e9be65;background:#4a2d3e}.level-coin-row.current-user-level{border-color:#34d39988;background:#163029}
 .level-table-badge{display:flex;align-items:center;gap:6px}.level-table-badge .profile-level-badge{width:25px;height:25px}.level-table-badge .profile-level-badge b{font-size:7px}
 .level-badge-note{font-size:9px;line-height:1.6;color:#b9a9c4;margin:12px 0 0}
+.level-rules-card{margin-top:14px;padding:11px 12px;border:1px solid #8e5b9355;border-radius:12px;background:#ffffff07}
+.level-rules-card b{display:block;font-size:10.5px;color:#f1cf7d;margin-bottom:6px}
+.level-rules-card ul{margin:0;padding-left:16px;display:grid;gap:4px;font-size:9px;line-height:1.5;color:#d6c8df}
 .vip-gallery-preview{display:flex;align-items:center;gap:12px;margin:14px 0;padding:13px;border:1px solid #9a659f;border-radius:14px;background:#ffffff08}
 .vip-avatar-stage{position:relative;width:64px;height:64px;flex:none;display:grid;place-items:center}.vip-avatar-stage .vip-avatar-photo{position:absolute;width:43px;height:43px;display:grid;place-items:center;border-radius:50%;background:linear-gradient(135deg,#9d2fc5,#d532a6);font-size:18px}
 .vip-gallery-preview>div:last-child{display:grid;gap:5px}.vip-gallery-preview b{font-size:12px}.vip-gallery-preview small{font-size:9px;color:#c3b4ce}.vip-gallery-preview strong{font-size:9px;color:#f1cd7a}

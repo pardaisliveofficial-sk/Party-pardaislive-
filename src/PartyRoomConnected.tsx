@@ -2885,6 +2885,21 @@ export default function PartyRoomConnected({
           if (typeof response.data?.coinBalance === 'number') {
             setCoinBalance(response.data.coinBalance);
           }
+          if (
+            typeof response.data?.newLevel === 'number' ||
+            (response.data?.levelProgress && typeof response.data.levelProgress === 'object') ||
+            typeof response.data?.coinBalance === 'number'
+          ) {
+            window.dispatchEvent(
+              new CustomEvent('pardais:level-progress-updated', {
+                detail: {
+                  level: typeof response.data?.newLevel === 'number' ? response.data.newLevel : undefined,
+                  levelProgress: response.data?.levelProgress || null,
+                  coinBalance: typeof response.data?.coinBalance === 'number' ? response.data.coinBalance : undefined,
+                },
+              }),
+            );
+          }
           if (response.data?.leveledUp && response.data?.newLevel) {
             const newLv = Number(response.data.newLevel);
             setMyProfile((prev: any) => ({ ...prev, level: newLv }));

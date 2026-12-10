@@ -1059,6 +1059,21 @@ export default function LiveViewerConnected({ live, onMinimize, onClose, onOpenW
           volume: selectedGift.volume ?? 1,
         });
       }
+      if (
+        typeof r.data?.newLevel === 'number' ||
+        (r.data?.levelProgress && typeof r.data.levelProgress === 'object') ||
+        typeof r.data?.coinBalance === 'number'
+      ) {
+        window.dispatchEvent(
+          new CustomEvent('pardais:level-progress-updated', {
+            detail: {
+              level: typeof r.data?.newLevel === 'number' ? r.data.newLevel : undefined,
+              levelProgress: r.data?.levelProgress || null,
+              coinBalance: typeof r.data?.coinBalance === 'number' ? r.data.coinBalance : undefined,
+            },
+          }),
+        );
+      }
       if (r.data?.gifterBoosterAwarded) {
         notify('🥊⚡ 50,000 Coins PK Milestone! You unlocked a 30s 3X Gifter Booster in PK Boosters!');
         void refreshLiveGiftWallet();

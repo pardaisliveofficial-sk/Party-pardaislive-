@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   Ban,
   Building2,
   Check,
+  ChevronRight,
   Coins,
   Crown,
   Diamond,
@@ -16,6 +17,7 @@ import {
   Lock,
   Medal,
   Megaphone,
+  Menu,
   Pencil,
   Plus,
   Radio,
@@ -47,12 +49,16 @@ import { isSuperAdminEmail } from '../lib/superAdmin';
 import GiftManagementStudio from './GiftManagementStudio';
 import EntryEffectStudio, { type AdminEntryEffectRecord } from './EntryEffectStudio';
 import FunnySoundStudio from './FunnySoundStudio';
+import CoinPaymentsStudio from './CoinPaymentsStudio';
+import AgencyCenterStudio from './AgencyCenterStudio';
+import { PullToRefresh, dispatchPullRefreshEvent } from './PullToRefresh';
 import type { FunnySoundRecord } from '../lib/funnySoundPlayer';
 import { COUNTRY_OPTIONS, LANGUAGE_OPTIONS, countryCodeToFlag } from '../lib/localeCatalog';
 
 type AdminTab =
   | 'dashboard'
   | 'finance'
+  | 'coin_payments'
   | 'users'
   | 'live_party'
   | 'pk_battles'
@@ -79,6 +85,7 @@ type Props = {
 const TABS: { id: AdminTab; label: string; icon: typeof LayoutDashboard }[] = [
   { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
   { id: 'finance', label: 'Finance', icon: TrendingUp },
+  { id: 'coin_payments', label: 'Coins & Billing', icon: Coins },
   { id: 'users', label: 'Users', icon: Users },
   { id: 'levels', label: 'Levels', icon: Medal },
   { id: 'ads', label: 'Ads', icon: Megaphone },
@@ -102,9 +109,19 @@ export function SuperAdminPanel({ onClose, onConfigUpdated, notify }: Props) {
   const authorized = isSuperAdminEmail(currentUser?.email);
 
   const [tab, setTab] = useState<AdminTab>('dashboard');
+  const [menuOpen, setMenuOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState('');
   const [busyKey, setBusyKey] = useState('');
+  const saBodyRef = useRef<HTMLDivElement | null>(null);
+  const activeTabMeta = TABS.find((item) => item.id === tab) || TABS[0];
+  const ActiveTabIcon = activeTabMeta.icon;
+
+  const selectAdminTab = useCallback((nextTab: AdminTab) => {
+    setTab(nextTab);
+    setMenuOpen(false);
+    saBodyRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
 
   // Dashboard
   const [stats, setStats] = useState<any>(null);
@@ -142,6 +159,12 @@ export function SuperAdminPanel({ onClose, onConfigUpdated, notify }: Props) {
   const [levelRows, setLevelRows] = useState<any[]>([]);
   const [levelRange, setLevelRange] = useState<'0-25' | '26-50' | '51-75' | '76-100'>('0-25');
   const [levelsSaving, setLevelsSaving] = useState(false);
+  const [levelEligibilityRules, setLevelEligibilityRules] = useState({
+    refundsQualify: false,
+    chargebacksQualify: false,
+    adminAddedCoinsQualify: false,
+    testCoinsQualify: false,
+  });
 
   // Ads Manager
   const [adsList, setAdsList] = useState<any[]>([]);
@@ -187,9 +210,7 @@ export function SuperAdminPanel({ onClose, onConfigUpdated, notify }: Props) {
   const [storeItems, setStoreItems] = useState<any[]>([]);
   const [newStore, setNewStore] = useState({ name: '', category: 'VIP Frames', coins: '25000', badge: 'VIP', description: '' });
 
-  // Agencies
-  const [agencies, setAgencies] = useState<any[]>([]);
-  const [newAgency, setNewAgency] = useState({ name: '', code: '', initials: '', type: 'Coin Seller', whatsapp: '' });
+  // Agencies are managed live inside AgencyCenterStudio
 
   // Gifts, Entry Effects & Funny Sounds
   const [gifts, setGifts] = useState<any[]>([]);
@@ -313,6 +334,14 @@ export function SuperAdminPanel({ onClose, onConfigUpdated, notify }: Props) {
         } else if (targetTab === 'levels') {
           const res = await adminPost('/api/super-admin/levels/get');
           setLevelRows(Array.isArray(res.data?.levels) ? res.data.levels : []);
+          if (res.data?.eligibilityRules && typeof res.data.eligibilityRules === 'object') {
+            setLevelEligibilityRules({
+              refundsQualify: Boolean(res.data.eligibilityRules.refundsQualify),
+              chargebacksQualify: Boolean(res.data.eligibilityRules.chargebacksQualify),
+              adminAddedCoinsQualify: Boolean(res.data.eligibilityRules.adminAddedCoinsQualify),
+              testCoinsQualify: Boolean(res.data.eligibilityRules.testCoinsQualify),
+            });
+          }
         } else if (targetTab === 'ads') {
           const res = await adminPost('/api/super-admin/ads/list');
           setAdsList(Array.isArray(res.data?.ads) ? res.data.ads : []);
@@ -349,9 +378,8 @@ export function SuperAdminPanel({ onClose, onConfigUpdated, notify }: Props) {
         } else if (targetTab === 'store') {
           const res = await adminPost('/api/super-admin/store/list');
           setStoreItems(Array.isArray(res.data?.items) ? res.data.items : []);
-        } else if (targetTab === 'agencies') {
-          const res = await adminPost('/api/super-admin/agencies/list');
-          setAgencies(Array.isArray(res.data?.agencies) ? res.data.agencies : []);
+        } else if (targetTab === 'agencies' || targetTab === 'coin_payments') {
+          dispatchPullRefreshEvent('super-admin');
         } else if (targetTab === 'gifts') {
           const res = await adminPost('/api/super-admin/gifts/list');
           const list = Array.isArray(res.data?.gifts) ? res.data.gifts : [];
@@ -507,12 +535,21 @@ export function SuperAdminPanel({ onClose, onConfigUpdated, notify }: Props) {
       <section className="pp-sa-shell" onClick={(e) => e.stopPropagation()}>
         <header className="pp-sa-header">
           <div className="pp-sa-brand">
-            <span className="pp-sa-crown">
-              <Crown size={18} />
-            </span>
-            <div>
-              <span className="pp-sa-eyebrow">PARDAIS PARTY · MASTER CONTROL</span>
-              <h2>Super Admin Console</h2>
+            <button
+              type="button"
+              className="pp-sa-menu-btn"
+              aria-label="Open Super Admin Menu"
+              aria-expanded={menuOpen}
+              onClick={() => setMenuOpen((prev) => !prev)}
+            >
+              <Menu size={20} />
+            </button>
+            <div className="pp-sa-title-block">
+              <span className="pp-sa-eyebrow">SUPER ADMIN · MASTER CONTROL</span>
+              <h2 className="pp-sa-active-title">
+                <ActiveTabIcon size={16} />
+                <span>{activeTabMeta.label}</span>
+              </h2>
               <small>{currentUser?.email}</small>
             </div>
           </div>
@@ -537,21 +574,67 @@ export function SuperAdminPanel({ onClose, onConfigUpdated, notify }: Props) {
           </div>
         </header>
 
-        <nav className="pp-sa-tabs" aria-label="Super Admin Sections">
-          {TABS.map(({ id, label, icon: Icon }) => (
-            <button
-              type="button"
-              key={id}
-              className={tab === id ? 'active' : ''}
-              onClick={() => setTab(id)}
+        {menuOpen && (
+          <div
+            className="pp-sa-drawer-backdrop"
+            onClick={() => setMenuOpen(false)}
+          >
+            <aside
+              className="pp-sa-drawer"
+              aria-label="Super Admin Navigation Menu"
+              onClick={(e) => e.stopPropagation()}
             >
-              <Icon size={14} />
-              <span>{label}</span>
-            </button>
-          ))}
-        </nav>
+              <div className="pp-sa-drawer-header">
+                <div className="pp-sa-drawer-brand">
+                  <span className="pp-sa-crown">
+                    <Crown size={17} />
+                  </span>
+                  <div>
+                    <strong>Super Admin Menu</strong>
+                    <small>{TABS.length} Control Sections</small>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="pp-sa-drawer-close"
+                  aria-label="Close menu"
+                  onClick={() => setMenuOpen(false)}
+                >
+                  <X size={18} />
+                </button>
+              </div>
+              <nav className="pp-sa-drawer-list" aria-label="Super Admin Sections">
+                {TABS.map(({ id, label, icon: Icon }) => {
+                  const isActive = tab === id;
+                  return (
+                    <button
+                      type="button"
+                      key={id}
+                      className={`pp-sa-drawer-item ${isActive ? 'active' : ''}`}
+                      onClick={() => selectAdminTab(id)}
+                    >
+                      <span className="pp-sa-drawer-item-left">
+                        <Icon size={17} />
+                        <span>{label}</span>
+                      </span>
+                      <ChevronRight size={15} className="pp-sa-drawer-chevron" />
+                    </button>
+                  );
+                })}
+              </nav>
+            </aside>
+          </div>
+        )}
 
-        <div className="pp-sa-body">
+        <div className="pp-sa-body" ref={saBodyRef}>
+          <PullToRefresh
+            targetRef={saBodyRef}
+            source="super-admin"
+            topOffset={76}
+            onRefresh={async () => {
+              await loadTab(tab);
+            }}
+          />
           {loadError && (
             <div className="pp-sa-error-banner" role="alert">
               <span>{loadError}</span>
@@ -1300,48 +1383,136 @@ export function SuperAdminPanel({ onClose, onConfigUpdated, notify }: Props) {
           )}
 
           {/* ==================== 2B. 0–100 LEVEL ECONOMY MANAGER ==================== */}
-          {tab === 'levels' && (
-            <div className="pp-sa-section">
-              <div className="pp-sa-card">
-                <div className="pp-sa-card-head">
-                  <h4><Medal size={15} /> 0–100 Level Spending Economy</h4>
-                  <span>1,000 Coins = PKR 100 · Lv.100 = 100M Coins</span>
-                </div>
-                <p className="pp-sa-helper-copy">
-                  Every new user starts at Level 0 (0 Coins). Only qualifying Live &amp; Party gift spending advances levels up to Level 100 (100,000,000 Coins = PKR 10,000,000). Admin credits, free wallet bonuses, and daily check-ins never alter level progress.
-                </p>
-                <div className="pp-sa-filter-row">
-                  {(['0-25', '26-50', '51-75', '76-100'] as const).map((r) => (
-                    <button
-                      key={r}
-                      type="button"
-                      className={levelRange === r ? 'active' : ''}
-                      onClick={() => setLevelRange(r)}
-                    >
-                      Levels {r}
-                    </button>
-                  ))}
-                </div>
+          {tab === 'levels' && (() => {
+            let runningAll = 0;
+            const computedAll = levelRows.map((row: any, idx: number) => {
+              const lvl = Number(row.level ?? idx);
+              const step = lvl === 0 ? 0 : Math.max(100, Math.floor(Number(row.stepCoins || 0)));
+              runningAll += step;
+              return { ...row, level: lvl, stepCoins: step, totalCoins: runningAll, pkrValue: Math.round(runningAll / 10) };
+            });
+            const lv100Row = computedAll[100];
+            const bandRanges = [
+              { label: '1–10', start: 1, end: 10 },
+              { label: '11–20', start: 11, end: 20 },
+              { label: '21–30', start: 21, end: 30 },
+              { label: '31–50', start: 31, end: 50 },
+              { label: '51–70', start: 51, end: 70 },
+              { label: '71–90', start: 71, end: 90 },
+              { label: '91–100', start: 91, end: 100 },
+            ];
+            const bandSummaries = bandRanges.map((b) => {
+              let bandTotal = 0;
+              for (let lv = b.start; lv <= b.end; lv++) {
+                bandTotal += Number(computedAll[lv]?.stepCoins || 0);
+              }
+              return {
+                ...b,
+                perLevel: Math.round(bandTotal / (b.end - b.start + 1)),
+                bandTotal,
+                pkrValue: Math.round(bandTotal / 10),
+              };
+            });
+            const milestoneLevels = [10, 20, 30, 50, 70, 90, 100];
+            const [startStr, endStr] = levelRange.split('-');
+            const start = Number(startStr);
+            const end = Number(endStr);
 
-                <div className="pp-sa-level-table">
-                  <div className="pp-sa-level-row is-head">
-                    <b>Lvl</b>
-                    <b>Step Coins</b>
-                    <b>Total Coins</b>
-                    <b>PKR Value</b>
+            return (
+              <div className="pp-sa-section">
+                <div className="pp-sa-card">
+                  <div className="pp-sa-card-head">
+                    <h4><Medal size={15} /> 0–100 Level Spending Economy</h4>
+                    <span>1,000 Coins = Rs. 100 · Lv.100 = {Number(lv100Row?.totalCoins || 100000000).toLocaleString()} Coins</span>
                   </div>
-                  {(() => {
-                    const [startStr, endStr] = levelRange.split('-');
-                    const start = Number(startStr);
-                    const end = Number(endStr);
-                    let running = 0;
-                    const computed = levelRows.map((row: any, idx: number) => {
-                      const lvl = Number(row.level ?? idx);
-                      const step = lvl === 0 ? 0 : Math.max(100, Math.floor(Number(row.stepCoins || 0)));
-                      running += step;
-                      return { ...row, level: lvl, stepCoins: step, totalCoins: running, pkrValue: Math.round(running / 10) };
-                    });
-                    return computed
+                  <p className="pp-sa-helper-copy">
+                    Official Chart: 1,000 Coins = Rs. 100 (1 Coin = Rs. 0.10) · Max Level 100 = {Number(lv100Row?.totalCoins || 100000000).toLocaleString()} Coins (Rs. {Number(lv100Row?.pkrValue || 10000000).toLocaleString()}). Progress is calculated from eligible cumulative lifetime gifting spend starting at Level 0, never from wallet balance.
+                  </p>
+
+                  {/* Official Level Bands Summary */}
+                  <div className="pp-sa-level-table" style={{ marginBottom: 12 }}>
+                    <div className="pp-sa-level-row is-head">
+                      <b>Band</b>
+                      <b>Coins/Lvl</b>
+                      <b>Band Total</b>
+                      <b>PKR Value</b>
+                    </div>
+                    {bandSummaries.map((b) => (
+                      <div key={b.label} className="pp-sa-level-row">
+                        <strong>{b.label}</strong>
+                        <span>{b.perLevel.toLocaleString()}</span>
+                        <span>{b.bandTotal.toLocaleString()}</span>
+                        <em>Rs. {b.pkrValue.toLocaleString()}</em>
+                      </div>
+                    ))}
+                  </div>
+
+                  {/* Milestone Checkpoints */}
+                  <div className="pp-sa-kpi-grid" style={{ marginBottom: 12 }}>
+                    {milestoneLevels.map((lv) => {
+                      const row = computedAll[lv];
+                      return (
+                        <div key={lv} className="pp-sa-kpi-card">
+                          <span>Level {lv} Checkpoint</span>
+                          <strong>{Number(row?.totalCoins || 0).toLocaleString()} Coins</strong>
+                          <small>Rs. {Number(row?.pkrValue || 0).toLocaleString()}</small>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* Eligibility Policy Rules */}
+                  <div className="pp-sa-subcard" style={{ marginBottom: 12 }}>
+                    <strong style={{ display: 'block', fontSize: 12, marginBottom: 6 }}>
+                      Coin Eligibility Policy (Wallet Balance Always Excluded)
+                    </strong>
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))', gap: 8 }}>
+                      {(
+                        [
+                          ['refundsQualify', 'Refunded coins qualify'],
+                          ['chargebacksQualify', 'Chargeback coins qualify'],
+                          ['adminAddedCoinsQualify', 'Admin-added coins qualify'],
+                          ['testCoinsQualify', 'Test coins qualify'],
+                        ] as const
+                      ).map(([key, label]) => (
+                        <label
+                          key={key}
+                          style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, cursor: 'pointer' }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={Boolean(levelEligibilityRules[key])}
+                            onChange={(e) =>
+                              setLevelEligibilityRules((prev) => ({ ...prev, [key]: e.target.checked }))
+                            }
+                          />
+                          <span>{label}</span>
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="pp-sa-filter-row">
+                    {(['0-25', '26-50', '51-75', '76-100'] as const).map((r) => (
+                      <button
+                        key={r}
+                        type="button"
+                        className={levelRange === r ? 'active' : ''}
+                        onClick={() => setLevelRange(r)}
+                      >
+                        Levels {r}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="pp-sa-level-table">
+                    <div className="pp-sa-level-row is-head">
+                      <b>Lvl</b>
+                      <b>Coins to Reach</b>
+                      <b>Cumulative</b>
+                      <b>PKR Value</b>
+                    </div>
+                    {computedAll
                       .filter((r: any) => r.level >= start && r.level <= end)
                       .map((r: any) => (
                         <div key={r.level} className="pp-sa-level-row">
@@ -1363,55 +1534,74 @@ export function SuperAdminPanel({ onClose, onConfigUpdated, notify }: Props) {
                           <span>{r.totalCoins.toLocaleString()}</span>
                           <em>Rs. {r.pkrValue.toLocaleString()}</em>
                         </div>
-                      ));
-                  })()}
-                </div>
+                      ))}
+                  </div>
 
-                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 10 }}>
-                  <button
-                    type="button"
-                    className="pp-sa-btn is-primary"
-                    disabled={levelsSaving || !levelRows.length}
-                    onClick={async () => {
-                      setLevelsSaving(true);
-                      try {
-                        const res = await adminPost('/api/super-admin/levels/save', { levels: levelRows });
-                        if (Array.isArray(res.data?.levels)) setLevelRows(res.data.levels);
-                        notify('0–100 Level thresholds saved & synced across the app!');
-                        onConfigUpdated?.();
-                      } catch (e) {
-                        notify(e instanceof Error ? e.message : 'Could not save level thresholds.');
-                      } finally {
-                        setLevelsSaving(false);
-                      }
-                    }}
-                  >
-                    <Save size={14} /> {levelsSaving ? 'Saving 0–100 Level Config…' : 'Save 0–100 Level Thresholds'}
-                  </button>
-                  <button
-                    type="button"
-                    className="pp-sa-btn"
-                    disabled={levelsSaving}
-                    onClick={async () => {
-                      setLevelsSaving(true);
-                      try {
-                        const res = await adminPost('/api/super-admin/levels/save', { resetToOfficial: true });
-                        if (Array.isArray(res.data?.levels)) setLevelRows(res.data.levels);
-                        notify('Official 0–100 Level Chart (Lv.0 = 0, Lv.100 = 100M Coins) applied & synced!');
-                        onConfigUpdated?.();
-                      } catch (e) {
-                        notify(e instanceof Error ? e.message : 'Could not reset level chart.');
-                      } finally {
-                        setLevelsSaving(false);
-                      }
-                    }}
-                  >
-                    Load Official 0–100 Chart
-                  </button>
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 10 }}>
+                    <button
+                      type="button"
+                      className="pp-sa-btn is-primary"
+                      disabled={levelsSaving || !levelRows.length}
+                      onClick={async () => {
+                        setLevelsSaving(true);
+                        try {
+                          const res = await adminPost('/api/super-admin/levels/save', {
+                            levels: levelRows,
+                            eligibilityRules: levelEligibilityRules,
+                          });
+                          if (Array.isArray(res.data?.levels)) setLevelRows(res.data.levels);
+                          if (res.data?.eligibilityRules) {
+                            setLevelEligibilityRules({
+                              refundsQualify: Boolean(res.data.eligibilityRules.refundsQualify),
+                              chargebacksQualify: Boolean(res.data.eligibilityRules.chargebacksQualify),
+                              adminAddedCoinsQualify: Boolean(res.data.eligibilityRules.adminAddedCoinsQualify),
+                              testCoinsQualify: Boolean(res.data.eligibilityRules.testCoinsQualify),
+                            });
+                          }
+                          notify('0–100 Level thresholds & eligibility rules saved and synced across the app!');
+                          onConfigUpdated?.();
+                        } catch (e) {
+                          notify(e instanceof Error ? e.message : 'Could not save level thresholds.');
+                        } finally {
+                          setLevelsSaving(false);
+                        }
+                      }}
+                    >
+                      <Save size={14} /> {levelsSaving ? 'Saving 0–100 Level Config…' : 'Save 0–100 Level Thresholds'}
+                    </button>
+                    <button
+                      type="button"
+                      className="pp-sa-btn"
+                      disabled={levelsSaving}
+                      onClick={async () => {
+                        setLevelsSaving(true);
+                        try {
+                          const res = await adminPost('/api/super-admin/levels/save', { resetToOfficial: true });
+                          if (Array.isArray(res.data?.levels)) setLevelRows(res.data.levels);
+                          if (res.data?.eligibilityRules) {
+                            setLevelEligibilityRules({
+                              refundsQualify: Boolean(res.data.eligibilityRules.refundsQualify),
+                              chargebacksQualify: Boolean(res.data.eligibilityRules.chargebacksQualify),
+                              adminAddedCoinsQualify: Boolean(res.data.eligibilityRules.adminAddedCoinsQualify),
+                              testCoinsQualify: Boolean(res.data.eligibilityRules.testCoinsQualify),
+                            });
+                          }
+                          notify('Official 0–100 Level Chart (Lv.0 = 0, Lv.100 = 100M Coins) applied & synced!');
+                          onConfigUpdated?.();
+                        } catch (e) {
+                          notify(e instanceof Error ? e.message : 'Could not reset level chart.');
+                        } finally {
+                          setLevelsSaving(false);
+                        }
+                      }}
+                    >
+                      Load Official 0–100 Chart
+                    </button>
+                  </div>
                 </div>
               </div>
-            </div>
-          )}
+            );
+          })()}
 
           {/* ==================== 2C. PERSISTENT ADS MANAGER ==================== */}
           {tab === 'ads' && (
@@ -1892,82 +2082,11 @@ export function SuperAdminPanel({ onClose, onConfigUpdated, notify }: Props) {
 
           {/* ==================== 6. AGENCY MANAGEMENT ==================== */}
           {tab === 'agencies' && (
-            <div className="pp-sa-section">
-              <form
-                className="pp-sa-card pp-sa-form"
-                onSubmit={async (e) => {
-                  e.preventDefault();
-                  if (!newAgency.name.trim()) return;
-                  await adminPost('/api/super-admin/agencies/save', { ...newAgency, status: 'ACTIVE', active: true });
-                  setNewAgency({ name: '', code: '', initials: '', type: 'Coin Seller', whatsapp: '' });
-                  notify('Official agency added & synced to Home!');
-                  onConfigUpdated?.();
-                  void loadTab('agencies');
-                }}
-              >
-                <h4><Plus size={14} /> Add Official Agency</h4>
-                <input
-                  className="pp-sa-input"
-                  value={newAgency.name}
-                  onChange={(e) => setNewAgency({ ...newAgency, name: e.target.value })}
-                  placeholder="Agency Name"
-                  required
-                />
-                <div className="pp-sa-btn-grid">
-                  <input
-                    className="pp-sa-input"
-                    value={newAgency.code}
-                    onChange={(e) => setNewAgency({ ...newAgency, code: e.target.value.toUpperCase() })}
-                    placeholder="Agency ID (e.g. PP-AG1099)"
-                  />
-                  <input
-                    className="pp-sa-input"
-                    value={newAgency.whatsapp}
-                    onChange={(e) => setNewAgency({ ...newAgency, whatsapp: e.target.value })}
-                    placeholder="WhatsApp (+92...)"
-                  />
-                </div>
-                <button type="submit" className="pp-sa-btn is-primary">Save Official Agency</button>
-              </form>
-
-              <div className="pp-sa-list">
-                {agencies.map((ag) => (
-                  <div key={ag.id} className="pp-sa-item-row">
-                    <div>
-                      <b>{ag.name}</b>
-                      <small>#{ag.code || ag.id} · {ag.type || 'Coin Seller'} · {ag.status}</small>
-                    </div>
-                    <div className="pp-sa-row-actions">
-                      <button
-                        type="button"
-                        className="pp-sa-mini-btn"
-                        onClick={async () => {
-                          const nextStatus = ag.status === 'ACTIVE' ? 'PAUSED' : 'ACTIVE';
-                          await adminPost('/api/super-admin/agencies/save', { ...ag, status: nextStatus, active: nextStatus === 'ACTIVE' });
-                          notify(`Agency ${nextStatus}.`);
-                          onConfigUpdated?.();
-                          void loadTab('agencies');
-                        }}
-                      >
-                        {ag.status === 'ACTIVE' ? 'Pause' : 'Activate'}
-                      </button>
-                      <button
-                        type="button"
-                        className="pp-sa-mini-btn is-danger"
-                        onClick={async () => {
-                          await adminPost('/api/super-admin/agencies/delete', { id: ag.id });
-                          notify('Agency deleted.');
-                          onConfigUpdated?.();
-                          void loadTab('agencies');
-                        }}
-                      >
-                        <Trash2 size={13} />
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
+            <AgencyCenterStudio
+              adminPost={adminPost}
+              notify={notify}
+              onConfigUpdated={onConfigUpdated}
+            />
           )}
 
           {/* ==================== 7. GIFT MANAGEMENT ==================== */}
@@ -3132,6 +3251,10 @@ export function SuperAdminPanel({ onClose, onConfigUpdated, notify }: Props) {
                 )}
               </div>
             </div>
+          )}
+
+          {tab === 'coin_payments' && (
+            <CoinPaymentsStudio notify={notify} />
           )}
         </div>
       </section>

@@ -513,6 +513,19 @@ export default function ChatScreen({
     [notify],
   );
 
+  useEffect(() => {
+    const onPullRefresh = () => {
+      void loadInbox();
+      if (activeRef.current) {
+        void loadMessages(activeRef.current, true);
+      } else {
+        void loadDirectory();
+      }
+    };
+    window.addEventListener('pardais:pull-refresh', onPullRefresh);
+    return () => window.removeEventListener('pardais:pull-refresh', onPullRefresh);
+  }, [loadInbox, loadMessages, loadDirectory]);
+
   const stopOwnTyping = useCallback(() => {
     if (ownTypingTimerRef.current !== null) {
       window.clearTimeout(ownTypingTimerRef.current);

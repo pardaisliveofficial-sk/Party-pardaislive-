@@ -70,6 +70,25 @@ import {
   storeFunnySoundAudio,
 } from './funnySoundCatalog.ts';
 import {
+  CUSTOM_COIN_MAX,
+  CUSTOM_COIN_MIN,
+  CUSTOM_COIN_STEP,
+  OFFICIAL_COINS_PER_PKR,
+  getCoinPackagesCatalog,
+  resolveCoinPackageByProductId,
+  resolveWebsiteCoinPurchase,
+} from './coinPackages.ts';
+import {
+  getGooglePlayBillingConfigStatus,
+  hashPurchaseToken,
+  verifyGooglePlayProductPurchase,
+} from './googlePlayBilling.ts';
+import {
+  computeHostLiveMinutesMap,
+  inferAgencyCategory,
+  listRealAgencies,
+} from './agencySystem.ts';
+import {
   dispatchNotification,
   emitToUser,
   getOrCreateVapidKeys,
@@ -7736,12 +7755,19 @@ export const handler = router({
       const earningDiamonds = Math.max(0, Math.floor(Number(profile.earningDiamonds ?? profile.diamondsBalance ?? profile.walletDiamonds ?? 0)));
       const kycStatus = String(profile.kycStatus || (profile.verifiedTag ? 'approved' : 'none'));
       const verifiedTag = Boolean(profile.verifiedTag || kycStatus === 'approved');
-      const [transactionsSnap, withdrawsSnap, notificationsSnap, withdrawConfig] = await Promise.all([
+      const [transactionsSnap, withdrawsSnap, notificationsSnap, withdrawConfig, levelConfig] = await Promise.all([
         db.collection('ppWalletTransactions').where('uid', '==', user.uid).limit(120).get(),
         db.collection('ppWithdrawRequests').where('uid', '==', user.uid).limit(40).get(),
         db.collection('ppUserNotifications').where('uid', '==', user.uid).limit(30).get(),
         getWithdrawConfig(db),
+        getLevelConfig(db),
       ]);
+      const qualifyingSpent = Math.max(
+        0,
+        Math.floor(Number(profile.totalQualifyingCoinsSpent ?? profile.totalCoinsGifted ?? 0)),
+      );
+      const effectiveLevel = resolveUserLevel(profile, 0);
+      const levelProgress = computeLevelProgress(qualifyingSpent, levelConfig.levels, effectiveLevel);
       const allTransactions = transactionsSnap.docs
         .map(d => {
           const x = d.data() || {};
@@ -7817,6 +7843,9 @@ export const handler = router({
       return json({
         coinBalance,
         earningDiamonds,
+        level: levelProgress.level,
+        totalQualifyingCoinsSpent: qualifyingSpent,
+        levelProgress,
         kycStatus,
         verifiedTag,
         minWithdrawDiamonds: withdrawConfig.minWithdrawDiamonds,
@@ -8901,49 +8930,78 @@ export const handler = router({
     try {
       const user = await verifiedUser(ctx);
       const { db } = await services();
-      const [userSnap, agenciesSnap, txSnap] = await Promise.all([
+      const [userSnap, realAgencies, reqSnap, txSnap, liveMinsMap] = await Promise.all([
         db.collection('ppUsers').doc(user.uid).get(),
-        db.collection('ppAgencies').limit(100).get().catch(() => ({ docs: [] })),
+        listRealAgencies(db),
+        db.collection('ppAgencyRequests').where('uid', '==', user.uid).limit(20).get().catch(() => ({ docs: [] })),
         db.collection('ppWalletTransactions').where('uid', '==', user.uid).limit(50).get().catch(() => ({ docs: [] })),
+        computeHostLiveMinutesMap(db),
       ]);
       const u: any = userSnap.data() || {};
-      const allAgencies = agenciesSnap.docs
-        .map((d: any) => ({ docId: d.id, ...(d.data() || {}) }))
-        .filter((a: any) => a.active !== false && String(a.status || 'ACTIVE') !== 'DELETED')
-        .map((a: any) => ({
-          id: String(a.code || a.id || a.docId),
-          docId: String(a.docId || a.id),
-          name: String(a.name || 'Official Agency'),
-          initials: String(a.initials || 'AG').slice(0, 3).toUpperCase(),
-          type: String(a.type || 'Coin Seller'),
-          status: String(a.status || 'ACTIVE'),
-          whatsapp: String(a.whatsapp || ''),
-          ownerUid: String(a.ownerUid || ''),
-        }));
+      const allAgencies = realAgencies.filter((a) => !a.isLegacyMock && a.active && !a.frozen);
 
+      const ownedAgencyId = String(u.ownedAgencyId || '').trim().toLowerCase();
+      const userAgencyId = String(u.agencyId || '').trim().toLowerCase();
       const userAgencyCode = String(u.agencyCode || '').trim().toUpperCase();
-      const myAgency = allAgencies.find(
-        (a: any) =>
-          (a.ownerUid && a.ownerUid === user.uid) ||
-          (userAgencyCode && a.id.toUpperCase() === userAgencyCode)
-      ) || null;
+
+      const myAgency =
+        realAgencies.find(
+          (a) =>
+            (a.ownerUid && a.ownerUid === user.uid) ||
+            (ownedAgencyId && a.id.toLowerCase() === ownedAgencyId),
+        ) || null;
+
+      const myHostAgency =
+        realAgencies.find(
+          (a) =>
+            (userAgencyId && a.id.toLowerCase() === userAgencyId) ||
+            (userAgencyCode && a.code.toUpperCase() === userAgencyCode),
+        ) || null;
 
       let rosterHosts: any[] = [];
+      let agencyLedger: any[] = [];
       if (myAgency) {
-        const hostSnap = await db.collection('ppUsers').where('agencyCode', '==', myAgency.id).limit(100).get().catch(() => ({ docs: [] }));
-        rosterHosts = hostSnap.docs.map((h: any) => {
-          const hd = h.data() || {};
-          return {
-            uid: h.id,
-            name: String(hd.displayName || hd.name || 'Host'),
-            publicId: String(hd.publicId || h.id.slice(0, 8).toUpperCase()),
-            level: resolveUserLevel(hd, 0),
-            earningDiamonds: Math.max(0, Number(hd.earningDiamonds ?? hd.diamondsBalance ?? 0)),
-          };
-        });
+        const [usersSnap, agTxSnap] = await Promise.all([
+          db.collection('ppUsers').limit(500).get().catch(() => ({ docs: [] })),
+          db.collection('ppAgencyTransactions').where('agencyId', '==', myAgency.id).limit(50).get().catch(() => ({ docs: [] })),
+        ]);
+        rosterHosts = usersSnap.docs
+          .filter((h: any) => {
+            const hd = h.data() || {};
+            return (
+              String(hd.agencyId || '').trim().toLowerCase() === myAgency.id.toLowerCase() ||
+              String(hd.agencyCode || '').trim().toLowerCase() === myAgency.code.toLowerCase()
+            );
+          })
+          .map((h: any) => {
+            const hd = h.data() || {};
+            const liveMinutes = Math.round((Math.max(0, Number(hd.totalLiveMinutes || 0)) + (liveMinsMap.get(h.id) || 0)) * 10) / 10;
+            return {
+              uid: h.id,
+              name: String(hd.displayName || hd.name || 'Host'),
+              publicId: String(hd.permanentId || hd.publicId || h.id.slice(0, 8).toUpperCase()),
+              level: resolveUserLevel(hd, 0),
+              earningDiamonds: Math.max(0, Number(hd.earningDiamonds ?? hd.diamondsBalance ?? 0)),
+              liveHours: Math.round((liveMinutes / 60) * 10) / 10,
+              releaseRequested: Boolean(hd.agencyReleaseRequested),
+            };
+          });
+        agencyLedger = agTxSnap.docs
+          .map((d: any) => {
+            const t = d.data() || {};
+            return {
+              id: d.id,
+              type: String(t.type || 'Agency'),
+              note: String(t.note || t.type || ''),
+              amount: Number(t.coinDelta || 0),
+              currency: 'Coins',
+              createdAt: t.createdAt?.toDate?.()?.toISOString?.() || null,
+            };
+          })
+          .sort((a: any, b: any) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || ''));
       }
 
-      const transfers = txSnap.docs
+      const walletTransfers = txSnap.docs
         .map((d: any) => ({ id: d.id, ...(d.data() || {}) }))
         .filter((t: any) => /agency|commission|recharge|gift|withdraw/i.test(String(t.type || t.category || '')))
         .sort((a: any, b: any) => (b.createdAt?.toDate?.()?.getTime?.() || 0) - (a.createdAt?.toDate?.()?.getTime?.() || 0))
@@ -8957,15 +9015,153 @@ export const handler = router({
           createdAt: t.createdAt?.toDate?.()?.toISOString?.() || null,
         }));
 
+      const myRequests = reqSnap.docs
+        .map((d: any) => {
+          const r = d.data() || {};
+          return {
+            id: d.id,
+            requestType: String(r.requestType || 'agency_application'),
+            category: inferAgencyCategory(r),
+            agencyName: String(r.agencyName || ''),
+            status: String(r.status || 'pending').toLowerCase(),
+            reviewNote: String(r.reviewNote || ''),
+            approvedAgencyCode: String(r.approvedAgencyCode || ''),
+            createdAt: r.createdAt?.toDate?.()?.toISOString?.() || null,
+          };
+        })
+        .sort((a: any, b: any) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || ''));
+
       return json({
         myAgency,
-        agencyCoinBalance: Math.max(0, Number(u.agencyCoinBalance ?? 0)),
+        myHostAgency,
+        agencyReleaseRequested: Boolean(u.agencyReleaseRequested),
+        agencyCoinBalance: myAgency ? myAgency.coinBalance : Math.max(0, Number(u.agencyCoinBalance ?? 0)),
         hostEarningsDiamonds: Math.max(0, Number(u.earningDiamonds ?? u.diamondsBalance ?? 0)),
         rosterHosts,
-        transfers,
-        officialAgencies: allAgencies,
+        transfers: agencyLedger.length > 0 ? agencyLedger : walletTransfers,
+        myRequests,
+        officialAgencies: allAgencies.map((a) => ({
+          id: a.code,
+          docId: a.id,
+          code: a.code,
+          name: a.name,
+          initials: a.initials,
+          category: a.category,
+          type: a.type,
+          level: a.level,
+          status: a.status,
+          whatsapp: a.whatsapp,
+          country: a.country,
+          ownerUid: a.ownerUid,
+          commissionPercent: a.commissionPercent,
+        })),
       });
     } catch (e) { return error(e instanceof Error ? e.message : 'Could not load Agency Center.', 500); }
+  }],
+  'POST /api/agencies/apply': [async (ctx) => {
+    try {
+      const user = await verifiedUser(ctx);
+      const body = (ctx.body || {}) as {
+        category?: string;
+        agencyName?: string;
+        whatsapp?: string;
+        country?: string;
+        experienceNote?: string;
+      };
+      const agencyName = String(body.agencyName || '').trim().slice(0, 90);
+      if (agencyName.length < 2) {
+        return error('Please enter a valid Agency Name (at least 2 characters).', 400);
+      }
+      const category = inferAgencyCategory({ category: body.category });
+      const { db } = await services();
+      await enforceUserAccess(db, user, ctx, 'general');
+
+      // Prevent duplicate pending application for same user & category
+      const existingSnap = await db.collection('ppAgencyRequests').where('uid', '==', user.uid).limit(20).get().catch(() => ({ docs: [] }));
+      const hasPending = existingSnap.docs.some((d: any) => {
+        const r = d.data() || {};
+        return r.requestType === 'agency_application' && r.status === 'pending' && inferAgencyCategory(r) === category;
+      });
+      if (hasPending) {
+        return error(`You already have a pending ${category === 'host_agency' ? 'Host Agency' : 'Coin Agency'} request under review.`, 400);
+      }
+
+      const userSnap = await db.collection('ppUsers').doc(user.uid).get();
+      const u = userSnap.data() || {};
+      const now = new Date();
+      const docRef = await db.collection('ppAgencyRequests').add({
+        requestType: 'agency_application',
+        category,
+        type: category === 'host_agency' ? 'Host Agency' : 'Coin Agency',
+        uid: user.uid,
+        applicantName: String(u.displayName || u.name || user.name || 'Member'),
+        applicantPermanentId: String(u.permanentId || u.publicId || ''),
+        applicantEmail: String(user.email || u.email || ''),
+        agencyName,
+        whatsapp: String(body.whatsapp || '').trim().slice(0, 40),
+        country: String(body.country || u.countryCode || '').trim().slice(0, 40),
+        experienceNote: String(body.experienceNote || '').trim().slice(0, 400),
+        status: 'pending',
+        createdAt: now,
+        updatedAt: now,
+      });
+
+      return json({ ok: true, requestId: docRef.id, status: 'pending', category, agencyName });
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : 'Could not submit agency application.';
+      return error(msg, msg === 'Sign in is required.' ? 401 : 400);
+    }
+  }],
+  'POST /api/agencies/host-release-request': [async (ctx) => {
+    try {
+      const user = await verifiedUser(ctx);
+      const body = (ctx.body || {}) as { reason?: string };
+      const reason = String(body.reason || 'Host requested release from agency').trim().slice(0, 300);
+      const { db } = await services();
+      await enforceUserAccess(db, user, ctx, 'general');
+
+      const userSnap = await db.collection('ppUsers').doc(user.uid).get();
+      const u = userSnap.data() || {};
+      const agencyId = String(u.agencyId || '').trim();
+      const agencyCode = String(u.agencyCode || '').trim();
+      const agencyName = String(u.agencyName || '').trim();
+      if (!agencyId && !agencyCode && !agencyName) {
+        return error('Your account is not currently linked to a Host Agency.', 400);
+      }
+
+      const now = new Date();
+      await db.collection('ppUsers').doc(user.uid).set(
+        {
+          agencyReleaseRequested: true,
+          agencyReleaseReason: reason,
+          updatedAt: now,
+        },
+        { merge: true },
+      );
+
+      const docRef = await db.collection('ppAgencyRequests').add({
+        requestType: 'host_release',
+        category: 'host_agency',
+        uid: user.uid,
+        hostName: String(u.displayName || u.name || user.name || 'Host'),
+        applicantName: String(u.displayName || u.name || user.name || 'Host'),
+        applicantPermanentId: String(u.permanentId || u.publicId || ''),
+        applicantEmail: String(user.email || u.email || ''),
+        agencyId,
+        agencyCode,
+        agencyName,
+        reason,
+        experienceNote: reason,
+        status: 'pending',
+        createdAt: now,
+        updatedAt: now,
+      });
+
+      return json({ ok: true, requestId: docRef.id, status: 'pending' });
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : 'Could not submit host release request.';
+      return error(msg, msg === 'Sign in is required.' ? 401 : 400);
+    }
   }],
   'POST /api/reels/user-profile': [async (ctx) => {
     try {
@@ -10154,8 +10350,471 @@ export const handler = router({
       return json(result);
     } catch (e) { return error(e instanceof Error ? e.message : 'Could not exchange Diamonds.', 400); }
   }],
+  'GET /api/payments/coin-packages': [async () => {
+    try {
+      const { db } = await services();
+      const packages = await getCoinPackagesCatalog(db, { includeInactive: false });
+      const safepay = getSafepayConfig();
+      const googlePlay = getGooglePlayBillingConfigStatus();
+      return json({
+        currency: 'PKR',
+        conversionRate: {
+          pkrBase: 10000,
+          coinsBase: 100000,
+          coinsPerPkr: OFFICIAL_COINS_PER_PKR,
+        },
+        packages,
+        customCoins: {
+          enabledOnWebsite: true,
+          enabledOnPlayStoreAndroid: false,
+          minCoins: CUSTOM_COIN_MIN,
+          maxCoins: CUSTOM_COIN_MAX,
+          step: CUSTOM_COIN_STEP,
+          coinsPerPkr: OFFICIAL_COINS_PER_PKR,
+        },
+        providers: {
+          googlePlay: {
+            packageName: googlePlay.packageName,
+            serverVerificationConfigured: googlePlay.configured,
+          },
+          safepay: {
+            configured: safepay.configured,
+            environment: safepay.env,
+          },
+          jazzcash: { enabledOnWebsite: true },
+          easypaisa: { enabledOnWebsite: true },
+          bankTransfer: { enabledOnWebsite: true },
+        },
+      });
+    } catch (e) {
+      return error(e instanceof Error ? e.message : 'Could not load coin packages.', 500);
+    }
+  }],
+  'POST /api/payments/google-play/verify': [async (ctx) => {
+    try {
+      const user = await verifiedUser(ctx);
+      const body = (ctx.body || {}) as {
+        packageName?: string;
+        productId?: string;
+        purchaseToken?: string;
+        orderId?: string;
+        localizedPrice?: string;
+        currencyCode?: string;
+      };
+      const packageName = String(body.packageName || '').trim();
+      const productId = String(body.productId || '').trim();
+      const purchaseToken = String(body.purchaseToken || '').trim();
+      const clientOrderId = String(body.orderId || '').trim().slice(0, 120);
+      const localizedPrice = String(body.localizedPrice || '').trim().slice(0, 48);
+      const currencyCode = String(body.currencyCode || 'PKR').trim().toUpperCase().slice(0, 8) || 'PKR';
+
+      if (!packageName || !productId || !purchaseToken) {
+        return error('packageName, productId, and purchaseToken are required.', 400);
+      }
+
+      const { db } = await services();
+      await enforceUserAccess(db, user, ctx, 'wallet');
+
+      const pkg = await resolveCoinPackageByProductId(db, productId, {
+        allowInactive: true,
+        requirePlayStore: false,
+      });
+      if (!pkg) {
+        return error(`Unknown Google Play coin product: ${productId}.`, 400);
+      }
+
+      const tokenHash = hashPurchaseToken(purchaseToken);
+      const gpRef = db.collection('ppGooglePlayPurchases').doc(tokenHash);
+      const existingSnap = await gpRef.get();
+      if (existingSnap.exists) {
+        const existing = existingSnap.data() || {};
+        if (existing.credited === true) {
+          if (String(existing.uid || '') !== user.uid) {
+            return error('This Google Play purchase token has already been claimed by another account.', 409);
+          }
+          const userSnap = await db.collection('ppUsers').doc(user.uid).get();
+          const userData = userSnap.data() || {};
+          const coinBalance = Math.max(0, Math.floor(Number(userData.coinBalance ?? userData.coinsBalance ?? 0)));
+          return json({
+            ok: true,
+            status: 'paid',
+            credited: true,
+            alreadyCredited: true,
+            shouldConsume: true,
+            productId: pkg.productId,
+            coins: Number(existing.coins || pkg.coins),
+            amountPkr: Number(existing.amountPkr || pkg.pricePkr),
+            coinBalance,
+            orderId: String(existing.googlePlayOrderId || existing.orderId || clientOrderId),
+            isTestPurchase: Boolean(existing.isTestPurchase),
+          });
+        }
+      }
+
+      // Server-side verification against official Google Play Developer API v3
+      const verification = await verifyGooglePlayProductPurchase({
+        packageName,
+        productId: pkg.googlePlayProductId || productId,
+        purchaseToken,
+      });
+
+      const orderDocId = `gp_${tokenHash.slice(0, 28)}`;
+      const orderRef = db.collection('ppPaymentOrders').doc(orderDocId);
+      const now = new Date();
+
+      if (verification.status === 'pending') {
+        await Promise.all([
+          gpRef.set(
+            {
+              purchaseTokenHash: tokenHash,
+              uid: user.uid,
+              packageName,
+              productId: pkg.productId,
+              googlePlayProductId: pkg.googlePlayProductId,
+              googlePlayOrderId: verification.orderId || clientOrderId,
+              coins: pkg.coins,
+              amountPkr: pkg.pricePkr,
+              localizedPrice,
+              currency: currencyCode,
+              status: 'pending',
+              purchaseState: verification.purchaseState,
+              consumptionState: verification.consumptionState,
+              acknowledgementState: verification.acknowledgementState,
+              purchaseType: verification.purchaseType,
+              isTestPurchase: verification.isTestPurchase,
+              credited: false,
+              updatedAt: now,
+              createdAt: existingSnap.exists ? existingSnap.data()?.createdAt || now : now,
+            },
+            { merge: true },
+          ),
+          orderRef.set(
+            {
+              orderId: orderDocId,
+              googlePlayOrderId: verification.orderId || clientOrderId,
+              purchaseTokenHash: tokenHash,
+              uid: user.uid,
+              provider: 'google_play',
+              environment: verification.isTestPurchase ? 'internal_test' : 'production',
+              packageId: pkg.productId,
+              googlePlayProductId: pkg.googlePlayProductId,
+              isCustom: false,
+              coins: pkg.coins,
+              amountPkr: pkg.pricePkr,
+              localizedPrice,
+              currency: currencyCode,
+              status: 'pending',
+              isTestPurchase: verification.isTestPurchase,
+              credited: false,
+              updatedAt: now,
+              createdAt: now,
+            },
+            { merge: true },
+          ),
+        ]);
+        return json({
+          ok: true,
+          status: 'pending',
+          credited: false,
+          shouldConsume: false,
+          productId: pkg.productId,
+          coins: pkg.coins,
+          orderId: verification.orderId || clientOrderId,
+          message: 'Your Google Play purchase is pending payment confirmation. Coins will be credited automatically once Google Play marks it completed.',
+        });
+      }
+
+      if (verification.status !== 'purchased') {
+        const failStatus = verification.status === 'canceled' ? 'cancelled' : 'failed';
+        await orderRef.set(
+          {
+            orderId: orderDocId,
+            googlePlayOrderId: verification.orderId || clientOrderId,
+            purchaseTokenHash: tokenHash,
+            uid: user.uid,
+            provider: 'google_play',
+            packageId: pkg.productId,
+            coins: pkg.coins,
+            amountPkr: pkg.pricePkr,
+            localizedPrice,
+            currency: currencyCode,
+            status: failStatus,
+            failureReason: verification.errorMessage || `Google Play purchaseState=${verification.purchaseState}`,
+            credited: false,
+            updatedAt: now,
+            createdAt: now,
+          },
+          { merge: true },
+        );
+        return error(
+          verification.errorMessage || 'Google Play could not verify this purchase as completed.',
+          400,
+        );
+      }
+
+      // Atomic Firestore transaction: prevents concurrent double-credit and protects diamonds/levels
+      const txResult = await db.runTransaction(async (tx) => {
+        const freshGpSnap = await tx.get(gpRef);
+        const freshGp = freshGpSnap.exists ? freshGpSnap.data() || {} : {};
+        const userRef = db.collection('ppUsers').doc(user.uid);
+        const userSnap = await tx.get(userRef);
+        const userData = userSnap.exists ? userSnap.data() || {} : {};
+        const currentCoins = Math.max(0, Math.floor(Number(userData.coinBalance ?? userData.coinsBalance ?? 0)));
+
+        if (freshGp.credited === true) {
+          if (String(freshGp.uid || '') !== user.uid) {
+            throw new Error('CONFLICT_OTHER_USER');
+          }
+          return {
+            alreadyCredited: true,
+            coins: Number(freshGp.coins || pkg.coins),
+            amountPkr: Number(freshGp.amountPkr || pkg.pricePkr),
+            coinBalance: currentCoins,
+            googlePlayOrderId: String(freshGp.googlePlayOrderId || verification.orderId || clientOrderId),
+          };
+        }
+
+        const coinsToAdd = Math.max(1, Math.floor(Number(pkg.coins)));
+        const amountPkr = Math.max(1, Math.round(Number(pkg.pricePkr)));
+        const nextCoins = currentCoins + coinsToAdd;
+        const verifiedAt = new Date();
+        const gpOrderId = verification.orderId || clientOrderId || orderDocId;
+
+        tx.set(
+          userRef,
+          {
+            coinBalance: nextCoins,
+            updatedAt: verifiedAt,
+          },
+          { merge: true },
+        );
+
+        tx.set(
+          gpRef,
+          {
+            purchaseTokenHash: tokenHash,
+            uid: user.uid,
+            packageName,
+            productId: pkg.productId,
+            googlePlayProductId: pkg.googlePlayProductId,
+            googlePlayOrderId: gpOrderId,
+            coins: coinsToAdd,
+            amountPkr,
+            localizedPrice,
+            currency: currencyCode,
+            regionCode: verification.regionCode,
+            purchaseState: verification.purchaseState,
+            consumptionState: verification.consumptionState,
+            acknowledgementState: verification.acknowledgementState,
+            purchaseType: verification.purchaseType,
+            purchaseTimeMillis: verification.purchaseTimeMillis,
+            isTestPurchase: verification.isTestPurchase,
+            status: 'paid',
+            credited: true,
+            creditedAt: verifiedAt,
+            updatedAt: verifiedAt,
+            createdAt: freshGp.createdAt || verifiedAt,
+          },
+          { merge: true },
+        );
+
+        tx.set(
+          orderRef,
+          {
+            orderId: orderDocId,
+            googlePlayOrderId: gpOrderId,
+            purchaseTokenHash: tokenHash,
+            uid: user.uid,
+            userDisplayName: String(userData.displayName || user.name || 'Member'),
+            userPermanentId: String(userData.permanentId || ''),
+            provider: 'google_play',
+            environment: verification.isTestPurchase ? 'internal_test' : 'production',
+            packageId: pkg.productId,
+            googlePlayProductId: pkg.googlePlayProductId,
+            isCustom: false,
+            coins: coinsToAdd,
+            amountPkr,
+            localizedPrice,
+            currency: currencyCode,
+            regionCode: verification.regionCode,
+            status: 'paid',
+            isTestPurchase: verification.isTestPurchase,
+            credited: true,
+            paidAt: verifiedAt,
+            verifiedVia: 'google_play_developer_api',
+            providerReference: gpOrderId,
+            updatedAt: verifiedAt,
+            createdAt: freshGp.createdAt || verifiedAt,
+          },
+          { merge: true },
+        );
+
+        const walletTxRef = db.collection('ppWalletTransactions').doc(`gp_${tokenHash.slice(0, 24)}`);
+        tx.set(walletTxRef, {
+          transactionId: walletTxRef.id,
+          uid: user.uid,
+          walletType: 'gifting',
+          type: 'google_play_purchase',
+          amount: coinsToAdd,
+          coinDelta: coinsToAdd,
+          diamondDelta: 0,
+          amountPkr,
+          localizedPrice,
+          currency: currencyCode,
+          previousBalance: currentCoins,
+          newBalance: nextCoins,
+          status: 'completed',
+          qualifyingSpend: false,
+          relatedId: orderDocId,
+          provider: 'google_play',
+          providerReference: gpOrderId,
+          isTestPurchase: verification.isTestPurchase,
+          description: `Purchased +${coinsToAdd.toLocaleString()} Coins via Google Play (${localizedPrice || `Rs. ${amountPkr.toLocaleString()}`})`,
+          note: verification.isTestPurchase
+            ? `Google Play Test Purchase (+${coinsToAdd.toLocaleString()} Coins)`
+            : `Google Play Coin Top-up (+${coinsToAdd.toLocaleString()} Coins)`,
+          createdAt: verifiedAt,
+        });
+
+        return {
+          alreadyCredited: false,
+          coins: coinsToAdd,
+          amountPkr,
+          coinBalance: nextCoins,
+          googlePlayOrderId: gpOrderId,
+        };
+      });
+
+      if (!txResult.alreadyCredited) {
+        void dispatchNotification(db, {
+          uid: user.uid,
+          category: 'official',
+          type: 'Wallet',
+          title: 'Coins Credited via Google Play',
+          body: `+${txResult.coins.toLocaleString()} Gifting Coins have been verified and added to your wallet.`,
+        });
+      }
+
+      return json({
+        ok: true,
+        status: 'paid',
+        credited: true,
+        alreadyCredited: txResult.alreadyCredited,
+        shouldConsume: true,
+        productId: pkg.productId,
+        coins: txResult.coins,
+        amountPkr: txResult.amountPkr,
+        coinBalance: txResult.coinBalance,
+        orderId: txResult.googlePlayOrderId,
+        isTestPurchase: verification.isTestPurchase,
+      });
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : 'Could not verify Google Play purchase.';
+      if (msg === 'CONFLICT_OTHER_USER') {
+        return error('This Google Play purchase token has already been claimed by another account.', 409);
+      }
+      const statusCode =
+        msg === 'Sign in is required.'
+          ? 401
+          : msg.includes('not configured on the server')
+            ? 503
+            : 400;
+      return error(msg, statusCode);
+    }
+  }],
+  'POST /api/payments/website-order': [async (ctx) => {
+    try {
+      const user = await verifiedUser(ctx);
+      const body = (ctx.body || {}) as {
+        provider?: string;
+        packageId?: string;
+        productId?: string;
+        customCoins?: number | string;
+        referenceNote?: string;
+      };
+      const rawProvider = String(body.provider || '').trim().toLowerCase();
+      const providerMap: Record<string, 'jazzcash' | 'easypaisa' | 'bank_transfer'> = {
+        jazzcash: 'jazzcash',
+        easypaisa: 'easypaisa',
+        bank_transfer: 'bank_transfer',
+        'bank transfer': 'bank_transfer',
+      };
+      const provider = providerMap[rawProvider];
+      if (!provider) {
+        return error('Provider must be jazzcash, easypaisa, or bank_transfer.', 400);
+      }
+
+      const { db } = await services();
+      await enforceUserAccess(db, user, ctx, 'wallet');
+
+      const resolved = await resolveWebsiteCoinPurchase(db, {
+        packageId: body.packageId,
+        productId: body.productId,
+        customCoins: body.customCoins,
+      });
+      if (!resolved.ok) {
+        return error(resolved.error, 400);
+      }
+
+      const userSnap = await db.collection('ppUsers').doc(user.uid).get();
+      const userData = userSnap.data() || {};
+      const orderId = `web_${provider.slice(0, 2)}_${Date.now()}_${randomUUID().replace(/-/g, '').slice(0, 8)}`;
+      const now = new Date();
+      await db.collection('ppPaymentOrders').doc(orderId).set({
+        orderId,
+        uid: user.uid,
+        userDisplayName: String(userData.displayName || user.name || 'Member'),
+        userPermanentId: String(userData.permanentId || ''),
+        provider,
+        environment: 'website',
+        packageId: resolved.id,
+        isCustom: resolved.isCustom,
+        coins: resolved.coins,
+        amountPkr: resolved.pricePkr,
+        amountPaisas: resolved.pricePkr * 100,
+        currency: 'PKR',
+        status: 'pending',
+        credited: false,
+        referenceNote: String(body.referenceNote || '').trim().slice(0, 200),
+        createdAt: now,
+        updatedAt: now,
+      });
+
+      return json({
+        ok: true,
+        orderId,
+        provider,
+        packageId: resolved.id,
+        coins: resolved.coins,
+        amountPkr: resolved.pricePkr,
+        status: 'pending',
+      });
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : 'Could not create website coin order.';
+      return error(msg, msg === 'Sign in is required.' ? 401 : 400);
+    }
+  }],
   'GET /api/payments/safepay/config': [async () => {
     const cfg = getSafepayConfig();
+    let livePackages = SAFEPAY_COIN_PACKAGES;
+    try {
+      const { db } = await services();
+      const catalog = await getCoinPackagesCatalog(db, { includeInactive: false });
+      const websitePkgs = catalog.filter((p) => p.websiteEnabled);
+      if (websitePkgs.length > 0) {
+        livePackages = websitePkgs.map((p) => ({
+          id: p.productId,
+          coins: p.coins,
+          amountPkr: p.pricePkr,
+          amountPaisas: p.pricePkr * 100,
+          label: p.coins.toLocaleString(),
+          priceLabel: `Rs. ${p.pricePkr.toLocaleString()}`,
+          popular: p.popular,
+        }));
+      }
+    } catch {
+      // Fallback to static official list if DB unavailable
+    }
     return json({
       provider: 'safepay',
       providerName: 'Safepay Pakistan',
@@ -10164,41 +10823,87 @@ export const handler = router({
       webhookConfigured: cfg.webhookConfigured,
       environment: cfg.env,
       supportedMethods: ['Visa', 'Mastercard', 'UnionPay', 'Pakistani Debit/Credit Cards'],
-      packages: SAFEPAY_COIN_PACKAGES,
+      packages: livePackages,
       customCoins: {
         enabled: true,
-        minCoins: SAFEPAY_MIN_CUSTOM_COINS,
-        maxCoins: SAFEPAY_MAX_CUSTOM_COINS,
-        step: SAFEPAY_CUSTOM_COIN_STEP,
-        coinsPerPkr: SAFEPAY_COINS_PER_PKR,
+        minCoins: CUSTOM_COIN_MIN,
+        maxCoins: CUSTOM_COIN_MAX,
+        step: CUSTOM_COIN_STEP,
+        coinsPerPkr: OFFICIAL_COINS_PER_PKR,
       },
     });
   }],
   'POST /api/payments/safepay/checkout': [async (ctx) => {
     try {
       const user = await verifiedUser(ctx);
-      const body = (ctx.body || {}) as { packageId?: string; customCoins?: number | string; coins?: number | string };
-      const resolved = resolveSafepayCoinPurchase({
-        packageId: body.packageId,
-        customCoins: body.customCoins,
-        coins: body.coins,
-      });
-      if (!resolved.ok) {
-        return error(resolved.error, 400);
-      }
-      const pkg = resolved.pkg;
+      const body = (ctx.body || {}) as {
+        packageId?: string;
+        productId?: string;
+        customCoins?: number | string;
+        coins?: number | string;
+        paymentMethod?: string;
+        mobileNumber?: string;
+      };
+      const rawMethod = String(body.paymentMethod || 'card').trim().toLowerCase();
+      const paymentMethod: 'card' | 'easypaisa' | 'jazzcash' | 'bank_transfer' =
+        rawMethod === 'easypaisa' || rawMethod === 'jazzcash' || rawMethod === 'bank_transfer'
+          ? rawMethod
+          : 'card';
 
-      const cfg = getSafepayConfig();
-      if (!cfg.configured) {
-        return error(
-          'Safepay card checkout is not configured yet. Add SAFEPAY_API_KEY and SAFEPAY_SECRET_KEY in your server environment variables.',
-          503,
-        );
+      // Validate Pakistani mobile wallet number when provided for Easypaisa / JazzCash
+      let normalizedMobile = '';
+      if (body.mobileNumber !== undefined && String(body.mobileNumber).trim() !== '') {
+        const digits = String(body.mobileNumber).replace(/[\s\-()]/g, '');
+        if (/^03\d{9}$/.test(digits)) {
+          normalizedMobile = `+92${digits.slice(1)}`;
+        } else if (/^\+923\d{9}$/.test(digits)) {
+          normalizedMobile = digits;
+        } else if (/^923\d{9}$/.test(digits)) {
+          normalizedMobile = `+${digits}`;
+        } else {
+          return error('Please enter a valid 11-digit Pakistani mobile number (e.g. 03001234567).', 400);
+        }
+      } else if (paymentMethod === 'easypaisa' || paymentMethod === 'jazzcash') {
+        return error(`Please enter your ${paymentMethod === 'easypaisa' ? 'Easypaisa' : 'JazzCash'} mobile number to receive the payment OTP.`, 400);
       }
 
       const { db } = await services();
       await enforceUserAccess(db, user, ctx, 'wallet');
 
+      const resolved = await resolveWebsiteCoinPurchase(db, {
+        packageId: body.packageId,
+        productId: body.productId,
+        customCoins: body.customCoins !== undefined ? body.customCoins : body.coins,
+      });
+      if (!resolved.ok) {
+        return error(resolved.error, 400);
+      }
+      const pkg = {
+        id: resolved.id,
+        coins: resolved.coins,
+        amountPkr: resolved.pricePkr,
+        amountPaisas: resolved.pricePkr * 100,
+        isCustom: resolved.isCustom,
+      };
+
+      const cfg = getSafepayConfig();
+      if (!cfg.configured) {
+        const methodName =
+          paymentMethod === 'easypaisa'
+            ? 'Easypaisa'
+            : paymentMethod === 'jazzcash'
+              ? 'JazzCash'
+              : paymentMethod === 'bank_transfer'
+                ? 'Bank Transfer'
+                : 'Card';
+        return error(
+          `${methodName} online payment API is not connected yet. Please try again once the payment gateway is activated.`,
+          503,
+        );
+      }
+
+      const userSnap = await db.collection('ppUsers').doc(user.uid).get();
+      const userData = userSnap.data() || {};
       const orderId = `sp_${Date.now()}_${randomUUID().replace(/-/g, '').slice(0, 10)}`;
       const origin = resolveSafePublicOrigin(ctx.headers);
       const redirectUrl = `${origin}/?payment=safepay&orderId=${encodeURIComponent(orderId)}&status=success`;
@@ -10209,13 +10914,19 @@ export const handler = router({
         orderId,
         redirectUrl,
         cancelUrl,
+        paymentMethod,
+        mobileNumber: normalizedMobile || undefined,
       });
 
       const now = new Date();
       await db.collection('ppPaymentOrders').doc(orderId).set({
         orderId,
         uid: user.uid,
+        userDisplayName: String(userData.displayName || user.name || 'Member'),
+        userPermanentId: String(userData.permanentId || ''),
         provider: 'safepay',
+        paymentMethod,
+        mobileLast4: normalizedMobile ? normalizedMobile.slice(-4) : '',
         environment: session.env,
         packageId: pkg.id,
         isCustom: Boolean(pkg.isCustom),
@@ -10235,14 +10946,15 @@ export const handler = router({
         tracker: session.tracker,
         checkoutUrl: session.checkoutUrl,
         packageId: pkg.id,
+        paymentMethod,
         coins: pkg.coins,
         amountPkr: pkg.amountPkr,
         currency: 'PKR',
         environment: session.env,
       });
     } catch (e) {
-      const msg = e instanceof Error ? e.message : 'Could not start Safepay card checkout.';
-      const statusCode = msg === 'Sign in is required.' ? 401 : 400;
+      const msg = e instanceof Error ? e.message : 'Payment gateway connection failed. Please try again later.';
+      const statusCode = msg === 'Sign in is required.' ? 401 : 502;
       return error(msg, statusCode);
     }
   }],
@@ -10383,8 +11095,8 @@ export const handler = router({
             provider: 'safepay',
             providerTracker: tracker,
             providerReference: providerStatus.reference || tracker,
-            description: `Purchased +${coinsToAdd.toLocaleString()} Coins via Safepay Card (Rs. ${amountPkr.toLocaleString()})`,
-            note: `Safepay Card Top-up (+${coinsToAdd.toLocaleString()} Coins)`,
+            description: `Purchased +${coinsToAdd.toLocaleString()} Coins via Online Payment (Rs. ${amountPkr.toLocaleString()})`,
+            note: `Online Coin Top-up (+${coinsToAdd.toLocaleString()} Coins)`,
             createdAt: now,
           });
 
@@ -10401,7 +11113,7 @@ export const handler = router({
             uid: user.uid,
             category: 'official',
             type: 'Wallet',
-            title: 'Coins Credited via Safepay',
+            title: 'Coins Credited to Your Wallet',
             body: `+${creditResult.coins.toLocaleString()} Gifting Coins (Rs. ${creditResult.amountPkr.toLocaleString()}) have been added to your wallet.`,
           });
         }
@@ -10603,8 +11315,8 @@ export const handler = router({
             provider: 'safepay',
             providerTracker: tracker || String(freshOrder.tracker || ''),
             providerReference,
-            description: `Purchased +${coinsToAdd.toLocaleString()} Coins via Safepay Card (Rs. ${amountPkr.toLocaleString()})`,
-            note: `Safepay Card Top-up (+${coinsToAdd.toLocaleString()} Coins)`,
+            description: `Purchased +${coinsToAdd.toLocaleString()} Coins via Online Payment (Rs. ${amountPkr.toLocaleString()})`,
+            note: `Online Coin Top-up (+${coinsToAdd.toLocaleString()} Coins)`,
             createdAt: now,
           });
 
@@ -10622,7 +11334,7 @@ export const handler = router({
             uid: txResult.uid,
             category: 'official',
             type: 'Wallet',
-            title: 'Coins Credited via Safepay',
+            title: 'Coins Credited to Your Wallet',
             body: `+${txResult.coins.toLocaleString()} Gifting Coins (Rs. ${txResult.amountPkr.toLocaleString()}) have been added to your wallet.`,
           });
         }

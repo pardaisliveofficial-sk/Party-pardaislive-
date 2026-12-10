@@ -9,13 +9,44 @@ export interface LevelRow {
   tier: string;
 }
 
+export interface LevelBandSummary {
+  label: string;
+  startLevel: number;
+  endLevel: number;
+  coinsPerLevel: number;
+  totalCoinsInBand: number;
+  pkrValueOfBand: number;
+}
+
+export interface LevelMilestoneCheckpoint {
+  level: number;
+  cumulativeCoins: number;
+  pkrValue: number;
+}
+
+export interface LevelEligibilityRules {
+  calculateFromEligibleGiftingOnly: boolean;
+  excludeWalletBalance: boolean;
+  refundsQualify: boolean;
+  chargebacksQualify: boolean;
+  adminAddedCoinsQualify: boolean;
+  testCoinsQualify: boolean;
+}
+
 export interface LevelConfigDocument {
   schemaVersion: number;
+  maxLevel: number;
   coinsPerPkr: number;
+  pkrPerCoin: number;
   pkrPer100kCoins: number;
+  level100TotalCoins: number;
+  level100PkrValue: number;
   version: number;
   updatedAt: string | null;
   updatedBy: string;
+  eligibilityRules: LevelEligibilityRules;
+  bands: LevelBandSummary[];
+  milestones: LevelMilestoneCheckpoint[];
   levels: LevelRow[];
 }
 
@@ -34,8 +65,76 @@ export interface LevelProgressResult {
 }
 
 export const LEVEL_SCHEMA_VERSION = 2; // v2 = Official 0-100 chart (101 rows, Lv 0 = 0 Coins, Lv 100 = 100,000,000 Coins)
-export const COINS_PER_PKR = 10; // 1,000 Coins = PKR 100 | 100,000 Coins = PKR 10,000
+export const MAX_LEVEL = 100;
+export const COINS_PER_PKR = 10; // 1,000 Coins = PKR 100 | 1 Coin = PKR 0.10 | 100,000 Coins = PKR 10,000
+export const PKR_PER_COIN = 0.1;
 export const PKR_PER_100K_COINS = 10000;
+
+export const LEVEL_BAND_RANGES: ReadonlyArray<{ label: string; startLevel: number; endLevel: number }> = [
+  { label: '1–10', startLevel: 1, endLevel: 10 },
+  { label: '11–20', startLevel: 11, endLevel: 20 },
+  { label: '21–30', startLevel: 21, endLevel: 30 },
+  { label: '31–50', startLevel: 31, endLevel: 50 },
+  { label: '51–70', startLevel: 51, endLevel: 70 },
+  { label: '71–90', startLevel: 71, endLevel: 90 },
+  { label: '91–100', startLevel: 91, endLevel: 100 },
+];
+
+export const MILESTONE_CHECKPOINT_LEVELS: readonly number[] = [10, 20, 30, 50, 70, 90, 100];
+
+export const DEFAULT_ELIGIBILITY_RULES: LevelEligibilityRules = {
+  calculateFromEligibleGiftingOnly: true,
+  excludeWalletBalance: true,
+  refundsQualify: false,
+  chargebacksQualify: false,
+  adminAddedCoinsQualify: false,
+  testCoinsQualify: false,
+};
+
+export function sanitizeEligibilityRules(raw: any): LevelEligibilityRules {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  return {
+    calculateFromEligibleGiftingOnly: true,
+    excludeWalletBalance: true,
+    refundsQualify: Boolean(src.refundsQualify === true),
+    chargebacksQualify: Boolean(src.chargebacksQualify === true),
+    adminAddedCoinsQualify: Boolean(src.adminAddedCoinsQualify === true),
+    testCoinsQualify: Boolean(src.testCoinsQualify === true),
+  };
+}
+
+export function buildLevelBands(rows: LevelRow[] = DEFAULT_LEVEL_ROWS): LevelBandSummary[] {
+  const table = rows.length === 101 ? rows : DEFAULT_LEVEL_ROWS;
+  return LEVEL_BAND_RANGES.map(({ label, startLevel, endLevel }) => {
+    let totalCoinsInBand = 0;
+    const count = Math.max(1, endLevel - startLevel + 1);
+    for (let lv = startLevel; lv <= endLevel; lv++) {
+      totalCoinsInBand += Math.max(0, Math.floor(Number(table[lv]?.stepCoins || 0)));
+    }
+    const coinsPerLevel = Math.round(totalCoinsInBand / count);
+    const pkrValueOfBand = Math.round((totalCoinsInBand / COINS_PER_PKR) * 100) / 100;
+    return {
+      label,
+      startLevel,
+      endLevel,
+      coinsPerLevel,
+      totalCoinsInBand,
+      pkrValueOfBand,
+    };
+  });
+}
+
+export function buildMilestoneCheckpoints(rows: LevelRow[] = DEFAULT_LEVEL_ROWS): LevelMilestoneCheckpoint[] {
+  const table = rows.length === 101 ? rows : DEFAULT_LEVEL_ROWS;
+  return MILESTONE_CHECKPOINT_LEVELS.map((lv) => {
+    const row = table[lv] || DEFAULT_LEVEL_ROWS[lv];
+    return {
+      level: lv,
+      cumulativeCoins: Math.max(0, Math.floor(Number(row?.cumulativeCoins || 0))),
+      pkrValue: Number(row?.pkrValue ?? Math.round((Number(row?.cumulativeCoins || 0) / COINS_PER_PKR) * 100) / 100),
+    };
+  });
+}
 
 export function getTierNameForLevel(level: number): string {
   if (level <= 0) return 'Starter';
@@ -53,7 +152,7 @@ export function getTierNameForLevel(level: number): string {
 
 /**
  * Official Pardais Party 0–100 Level Coin Chart (101 rows: Level 0 through Level 100).
- * Rate: 1,000 Coins = PKR 100 (10 Coins = PKR 1) | Level 100 = 100,000,000 Coins = PKR 10,000,000 (1 Crore)
+ * Rate: 1,000 Coins = PKR 100 (1 Coin = PKR 0.10 / 10 Coins = PKR 1) | Level 100 = 100,000,000 Coins = PKR 10,000,000 (1 Crore)
  *
  * - Level 0:       0 Coins (starting level for every new user)
  * - Levels 1–10:   60,000 Coins/level  -> Level 10  =    600,000 Coins (PKR 60,000)
@@ -163,26 +262,43 @@ export async function getLevelConfig(db: any): Promise<LevelConfigDocument> {
     if (snap.exists) {
       const data = snap.data() || {};
       const sv = Number(data.schemaVersion || 1);
+      const levels = normalizeLevelRows(data.levels, sv);
+      const maxRow = levels[100] || DEFAULT_LEVEL_ROWS[100];
       return {
         schemaVersion: LEVEL_SCHEMA_VERSION,
+        maxLevel: MAX_LEVEL,
         coinsPerPkr: COINS_PER_PKR,
+        pkrPerCoin: PKR_PER_COIN,
         pkrPer100kCoins: PKR_PER_100K_COINS,
+        level100TotalCoins: maxRow.cumulativeCoins,
+        level100PkrValue: maxRow.pkrValue,
         version: Math.max(1, Number(data.version || 1)),
         updatedAt: data.updatedAt?.toDate?.()?.toISOString?.() || (typeof data.updatedAt === 'string' ? data.updatedAt : null),
         updatedBy: String(data.updatedBy || ''),
-        levels: normalizeLevelRows(data.levels, sv),
+        eligibilityRules: sanitizeEligibilityRules(data.eligibilityRules),
+        bands: buildLevelBands(levels),
+        milestones: buildMilestoneCheckpoints(levels),
+        levels,
       };
     }
   } catch {
     // Fall back safely to official 0-100 table
   }
+  const defaultMaxRow = DEFAULT_LEVEL_ROWS[100];
   return {
     schemaVersion: LEVEL_SCHEMA_VERSION,
+    maxLevel: MAX_LEVEL,
     coinsPerPkr: COINS_PER_PKR,
+    pkrPerCoin: PKR_PER_COIN,
     pkrPer100kCoins: PKR_PER_100K_COINS,
+    level100TotalCoins: defaultMaxRow.cumulativeCoins,
+    level100PkrValue: defaultMaxRow.pkrValue,
     version: 1,
     updatedAt: null,
     updatedBy: 'system',
+    eligibilityRules: { ...DEFAULT_ELIGIBILITY_RULES },
+    bands: buildLevelBands(DEFAULT_LEVEL_ROWS),
+    milestones: buildMilestoneCheckpoints(DEFAULT_LEVEL_ROWS),
     levels: DEFAULT_LEVEL_ROWS,
   };
 }

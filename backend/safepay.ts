@@ -11,26 +11,32 @@ export interface SafepayCoinPackage {
   isCustom?: boolean;
 }
 
-// Canonical server-side pricing table (Rs. 1 = 10 Coins; 10,000 Coins = Rs. 1,000).
+// Canonical server-side pricing table (Rs. 1 = 10 Coins; 100,000 Coins = Rs. 10,000).
 // Prices and coin amounts are ALWAYS resolved and validated on the server.
 export const SAFEPAY_COINS_PER_PKR = 10;
-export const SAFEPAY_MIN_CUSTOM_COINS = 1000; // Rs. 100 minimum
-export const SAFEPAY_MAX_CUSTOM_COINS = 5_000_000; // Rs. 500,000 maximum
-export const SAFEPAY_CUSTOM_COIN_STEP = 10; // Exact whole PKR amount
+export const SAFEPAY_MIN_CUSTOM_COINS = 500; // Rs. 50 minimum
+export const SAFEPAY_MAX_CUSTOM_COINS = 1_000_000; // Rs. 100,000 maximum
+export const SAFEPAY_CUSTOM_COIN_STEP = 500; // Increments of 500 Coins
 
 export const SAFEPAY_COIN_PACKAGES: readonly SafepayCoinPackage[] = [
-  { id: 'pkg_5000', coins: 5000, amountPkr: 500, amountPaisas: 50000, label: '5,000', priceLabel: 'Rs. 500' },
-  { id: 'pkg_10000', coins: 10000, amountPkr: 1000, amountPaisas: 100000, label: '10,000', priceLabel: 'Rs. 1,000', popular: true },
-  { id: 'pkg_25000', coins: 25000, amountPkr: 2500, amountPaisas: 250000, label: '25,000', priceLabel: 'Rs. 2,500' },
-  { id: 'pkg_50000', coins: 50000, amountPkr: 5000, amountPaisas: 500000, label: '50,000', priceLabel: 'Rs. 5,000' },
-  { id: 'pkg_100000', coins: 100000, amountPkr: 10000, amountPaisas: 1000000, label: '100,000', priceLabel: 'Rs. 10,000' },
-  { id: 'pkg_250000', coins: 250000, amountPkr: 25000, amountPaisas: 2500000, label: '250,000', priceLabel: 'Rs. 25,000' },
+  { id: 'coins_500', coins: 500, amountPkr: 50, amountPaisas: 5000, label: '500', priceLabel: 'Rs. 50' },
+  { id: 'coins_1000', coins: 1000, amountPkr: 100, amountPaisas: 10000, label: '1,000', priceLabel: 'Rs. 100' },
+  { id: 'coins_2500', coins: 2500, amountPkr: 250, amountPaisas: 25000, label: '2,500', priceLabel: 'Rs. 250' },
+  { id: 'coins_5000', coins: 5000, amountPkr: 500, amountPaisas: 50000, label: '5,000', priceLabel: 'Rs. 500' },
+  { id: 'coins_10000', coins: 10000, amountPkr: 1000, amountPaisas: 100000, label: '10,000', priceLabel: 'Rs. 1,000', popular: true },
+  { id: 'coins_25000', coins: 25000, amountPkr: 2500, amountPaisas: 250000, label: '25,000', priceLabel: 'Rs. 2,500' },
+  { id: 'coins_50000', coins: 50000, amountPkr: 5000, amountPaisas: 500000, label: '50,000', priceLabel: 'Rs. 5,000', popular: true },
+  { id: 'coins_100000', coins: 100000, amountPkr: 10000, amountPaisas: 1000000, label: '100,000', priceLabel: 'Rs. 10,000' },
+  { id: 'coins_250000', coins: 250000, amountPkr: 25000, amountPaisas: 2500000, label: '250,000', priceLabel: 'Rs. 25,000' },
+  { id: 'coins_500000', coins: 500000, amountPkr: 50000, amountPaisas: 5000000, label: '500,000', priceLabel: 'Rs. 50,000' },
+  { id: 'coins_1000000', coins: 1000000, amountPkr: 100000, amountPaisas: 10000000, label: '1,000,000', priceLabel: 'Rs. 100,000' },
 ] as const;
 
 export function findSafepayCoinPackage(packageIdOrCoins: string | number | undefined): SafepayCoinPackage | null {
   if (packageIdOrCoins === undefined || packageIdOrCoins === null) return null;
-  const raw = String(packageIdOrCoins).trim();
-  const byId = SAFEPAY_COIN_PACKAGES.find((pkg) => pkg.id === raw);
+  const raw = String(packageIdOrCoins).trim().toLowerCase();
+  const normalized = raw.startsWith('pkg_') ? `coins_${raw.slice(4)}` : raw;
+  const byId = SAFEPAY_COIN_PACKAGES.find((pkg) => pkg.id === normalized);
   if (byId) return byId;
   const numeric = Number(raw);
   if (Number.isFinite(numeric) && numeric > 0) {
@@ -44,9 +50,10 @@ export function resolveSafepayCoinPurchase(input: {
   customCoins?: number | string;
   coins?: number | string;
 }): { ok: true; pkg: SafepayCoinPackage } | { ok: false; error: string } {
-  const rawPackageId = String(input.packageId || '').trim();
+  const rawPackageId = String(input.packageId || '').trim().toLowerCase();
   if (rawPackageId && rawPackageId !== 'custom') {
-    const preset = SAFEPAY_COIN_PACKAGES.find((pkg) => pkg.id === rawPackageId);
+    const normalized = rawPackageId.startsWith('pkg_') ? `coins_${rawPackageId.slice(4)}` : rawPackageId;
+    const preset = SAFEPAY_COIN_PACKAGES.find((pkg) => pkg.id === normalized);
     if (!preset) {
       return { ok: false, error: 'Please select a valid official Coin package.' };
     }
@@ -78,7 +85,7 @@ export function resolveSafepayCoinPurchase(input: {
   if (parsedCoins % SAFEPAY_CUSTOM_COIN_STEP !== 0) {
     return {
       ok: false,
-      error: `Custom Coins must be a multiple of ${SAFEPAY_CUSTOM_COIN_STEP} (${SAFEPAY_COINS_PER_PKR} Coins = Rs. 1).`,
+      error: `Custom Coins must be in increments of ${SAFEPAY_CUSTOM_COIN_STEP.toLocaleString()} Coins (${SAFEPAY_COINS_PER_PKR} Coins = Rs. 1).`,
     };
   }
 
@@ -141,6 +148,8 @@ export interface CreateSafepayCheckoutInput {
   orderId: string;
   redirectUrl: string;
   cancelUrl: string;
+  paymentMethod?: 'card' | 'easypaisa' | 'jazzcash' | 'bank_transfer';
+  mobileNumber?: string;
 }
 
 export interface CreateSafepayCheckoutResult {
@@ -172,7 +181,7 @@ export async function createSafepayCheckoutSession(
 ): Promise<CreateSafepayCheckoutResult> {
   const cfg = getSafepayConfig();
   if (!cfg.configured) {
-    throw new Error('Safepay merchant credentials are not configured on the server.');
+    throw new Error('Payment gateway API is not connected yet. Please configure Safepay API keys on the server.');
   }
 
   // Step 1: Initialize payment tracker session (Safepay Payments v3 API, PKR in paisas)
@@ -242,7 +251,7 @@ export async function createSafepayCheckoutSession(
     throw new Error('Safepay did not return a checkout authorization token.');
   }
 
-  // Step 3: Build Safepay hosted checkout URL
+  // Step 3: Build Safepay hosted checkout URL (handles Card, Easypaisa, JazzCash OTP & Bank checkout)
   const checkoutUrl = new URL(cfg.checkoutBaseUrl);
   checkoutUrl.searchParams.set('env', cfg.env);
   checkoutUrl.searchParams.set('beacon', tracker);
@@ -251,6 +260,9 @@ export async function createSafepayCheckoutSession(
   checkoutUrl.searchParams.set('order_id', input.orderId);
   checkoutUrl.searchParams.set('redirect_url', input.redirectUrl);
   checkoutUrl.searchParams.set('cancel_url', input.cancelUrl);
+  if (input.mobileNumber) {
+    checkoutUrl.searchParams.set('phone', input.mobileNumber);
+  }
 
   return {
     tracker,

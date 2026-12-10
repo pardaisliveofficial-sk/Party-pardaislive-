@@ -1,11 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-const APP_VERSION = '1.0.8';
-const VERSION_CODE = 9;
+const APP_VERSION = '1.0.9';
+const VERSION_CODE = 10;
 const MIN_SDK = 24;
 const COMPILE_SDK = 36;
 const TARGET_SDK = 36;
+const PLAY_BILLING_VERSION = '7.1.1';
 
 const manifestPath = path.resolve('android/app/src/main/AndroidManifest.xml');
 const groovyPath = path.resolve('android/app/build.gradle');
@@ -32,6 +33,7 @@ for (const permission of [
   'android.permission.WAKE_LOCK',
   'android.permission.FOREGROUND_SERVICE',
   'android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK',
+  'com.android.vending.BILLING',
 ]) {
   if (!manifest.includes(`android:name="${permission}"`)) {
     manifest = manifest.replace(/<manifest\b[^>]*>/, match => `${match}\n    <uses-permission android:name="${permission}" />`);
@@ -113,6 +115,7 @@ public class MainActivity extends BridgeActivity {
     private volatile boolean liveSessionActive = false;
     private volatile String liveSessionTitle = "Pardais Party Live";
     private int lastReportedKbDp = -1;
+    private PardaisPlayBilling playBilling;
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
@@ -122,8 +125,19 @@ public class MainActivity extends BridgeActivity {
         ensureRuntimeMediaPermissions();
         if (this.bridge != null && this.bridge.getWebView() != null) {
             this.bridge.getWebView().addJavascriptInterface(new PardaisAndroidBridge(), "PardaisAndroidBridge");
+            playBilling = new PardaisPlayBilling(this, this.bridge.getWebView());
+            this.bridge.getWebView().addJavascriptInterface(playBilling, "PardaisPlayBilling");
         }
         setupKeyboardHeightObserver();
+    }
+
+    @Override
+    public void onDestroy() {
+        if (playBilling != null) {
+            playBilling.destroy();
+            playBilling = null;
+        }
+        super.onDestroy();
     }
 
     private void emitKeyboardHeightToWeb(int kbPx) {
@@ -277,6 +291,385 @@ public class MainActivity extends BridgeActivity {
 }
 `;
   fs.writeFileSync(mainActivityPath, mainActivitySource);
+
+  // Generate official Google Play Billing Library v7 bridge class alongside MainActivity.java
+  const playBillingPath = path.resolve('android/app/src/main/java/com/pardaisparty/app/PardaisPlayBilling.java');
+  const playBillingSource = `package com.pardaisparty.app;
+
+import android.app.Activity;
+import android.webkit.JavascriptInterface;
+import android.webkit.WebView;
+import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
+import com.android.billingclient.api.BillingClient;
+import com.android.billingclient.api.BillingClientStateListener;
+import com.android.billingclient.api.BillingFlowParams;
+import com.android.billingclient.api.BillingResult;
+import com.android.billingclient.api.ConsumeParams;
+import com.android.billingclient.api.PendingPurchasesParams;
+import com.android.billingclient.api.ProductDetails;
+import com.android.billingclient.api.Purchase;
+import com.android.billingclient.api.PurchasesUpdatedListener;
+import com.android.billingclient.api.QueryProductDetailsParams;
+import com.android.billingclient.api.QueryPurchasesParams;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+public class PardaisPlayBilling implements PurchasesUpdatedListener {
+    private final Activity activity;
+    private final WebView webView;
+    private final BillingClient billingClient;
+    private final Map<String, ProductDetails> productCache = new ConcurrentHashMap<>();
+    private final Object connectLock = new Object();
+    private final List<Runnable> pendingReadyCallbacks = new ArrayList<>();
+    private volatile boolean isConnecting = false;
+
+    public PardaisPlayBilling(Activity activity, WebView webView) {
+        this.activity = activity;
+        this.webView = webView;
+        this.billingClient = BillingClient.newBuilder(activity)
+            .setListener(this)
+            .enablePendingPurchases(
+                PendingPurchasesParams.newBuilder().enableOneTimeProducts().build()
+            )
+            .build();
+    }
+
+    public void destroy() {
+        try {
+            if (billingClient.isReady()) {
+                billingClient.endConnection();
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void emitEvent(JSONObject detail) {
+        if (webView == null || activity == null) return;
+        final String js = "window.dispatchEvent(new CustomEvent('pardais:play-billing-event',{detail:" + detail.toString() + "}));";
+        activity.runOnUiThread(() -> webView.evaluateJavascript(js, null));
+    }
+
+    private void withBillingReady(Runnable onReady, Runnable onFailed) {
+        if (billingClient.isReady()) {
+            onReady.run();
+            return;
+        }
+        boolean shouldStart = false;
+        synchronized (connectLock) {
+            pendingReadyCallbacks.add(onReady);
+            if (!isConnecting) {
+                isConnecting = true;
+                shouldStart = true;
+            }
+        }
+        if (!shouldStart) return;
+
+        billingClient.startConnection(new BillingClientStateListener() {
+            @Override
+            public void onBillingSetupFinished(@NonNull BillingResult billingResult) {
+                List<Runnable> callbacks;
+                synchronized (connectLock) {
+                    isConnecting = false;
+                    callbacks = new ArrayList<>(pendingReadyCallbacks);
+                    pendingReadyCallbacks.clear();
+                }
+                if (billingResult.getResponseCode() == BillingClient.BillingResponseCode.OK) {
+                    for (Runnable cb : callbacks) {
+                        cb.run();
+                    }
+                } else if (onFailed != null) {
+                    onFailed.run();
+                }
+            }
+
+            @Override
+            public void onBillingServiceDisconnected() {
+                synchronized (connectLock) {
+                    isConnecting = false;
+                }
+            }
+        });
+    }
+
+    private JSONObject serializePurchase(Purchase purchase) {
+        JSONObject obj = new JSONObject();
+        try {
+            String state = "UNSPECIFIED";
+            if (purchase.getPurchaseState() == Purchase.PurchaseState.PURCHASED) {
+                state = "PURCHASED";
+            } else if (purchase.getPurchaseState() == Purchase.PurchaseState.PENDING) {
+                state = "PENDING";
+            }
+            List<String> products = purchase.getProducts();
+            String productId = (products != null && !products.isEmpty()) ? products.get(0) : "";
+            obj.put("state", state);
+            obj.put("productId", productId);
+            obj.put("purchaseToken", purchase.getPurchaseToken() != null ? purchase.getPurchaseToken() : "");
+            obj.put("orderId", purchase.getOrderId() != null ? purchase.getOrderId() : "");
+            obj.put("packageName", purchase.getPackageName() != null ? purchase.getPackageName() : activity.getPackageName());
+            obj.put("purchaseTime", purchase.getPurchaseTime());
+        } catch (Exception ignored) {}
+        return obj;
+    }
+
+    @Override
+    public void onPurchasesUpdated(@NonNull BillingResult billingResult, @Nullable List<Purchase> purchases) {
+        int code = billingResult.getResponseCode();
+        if (code == BillingClient.BillingResponseCode.OK && purchases != null) {
+            for (Purchase p : purchases) {
+                try {
+                    JSONObject event = new JSONObject();
+                    event.put("type", "purchase_updated");
+                    event.put("purchase", serializePurchase(p));
+                    emitEvent(event);
+                } catch (Exception ignored) {}
+            }
+            return;
+        }
+        if (code == BillingClient.BillingResponseCode.USER_CANCELED) {
+            try {
+                JSONObject event = new JSONObject();
+                event.put("type", "purchase_canceled");
+                event.put("responseCode", code);
+                event.put("debugMessage", billingResult.getDebugMessage());
+                emitEvent(event);
+            } catch (Exception ignored) {}
+            return;
+        }
+        if (code == BillingClient.BillingResponseCode.ITEM_ALREADY_OWNED) {
+            queryUnconsumedPurchases();
+            return;
+        }
+        try {
+            JSONObject event = new JSONObject();
+            event.put("type", "purchase_error");
+            event.put("responseCode", code);
+            event.put("debugMessage", billingResult.getDebugMessage());
+            emitEvent(event);
+        } catch (Exception ignored) {}
+    }
+
+    @JavascriptInterface
+    public boolean isAvailable() {
+        return true;
+    }
+
+    @JavascriptInterface
+    public String getPackageName() {
+        return activity.getPackageName();
+    }
+
+    @JavascriptInterface
+    public void queryProducts(String productIdsJson) {
+        List<QueryProductDetailsParams.Product> productList = new ArrayList<>();
+        try {
+            JSONArray arr = new JSONArray(productIdsJson != null ? productIdsJson : "[]");
+            for (int i = 0; i < arr.length(); i++) {
+                String pid = arr.optString(i, "").trim();
+                if (!pid.isEmpty()) {
+                    productList.add(
+                        QueryProductDetailsParams.Product.newBuilder()
+                            .setProductId(pid)
+                            .setProductType(BillingClient.ProductType.INAPP)
+                            .build()
+                    );
+                }
+            }
+        } catch (Exception ignored) {}
+
+        if (productList.isEmpty()) {
+            try {
+                JSONObject event = new JSONObject();
+                event.put("type", "products");
+                event.put("ok", true);
+                event.put("products", new JSONArray());
+                emitEvent(event);
+            } catch (Exception ignored) {}
+            return;
+        }
+
+        withBillingReady(() -> {
+            QueryProductDetailsParams params = QueryProductDetailsParams.newBuilder()
+                .setProductList(productList)
+                .build();
+            billingClient.queryProductDetailsAsync(params, (billingResult, productDetailsList) -> {
+                try {
+                    JSONObject event = new JSONObject();
+                    event.put("type", "products");
+                    boolean ok = billingResult.getResponseCode() == BillingClient.BillingResponseCode.OK;
+                    event.put("ok", ok);
+                    event.put("responseCode", billingResult.getResponseCode());
+                    event.put("debugMessage", billingResult.getDebugMessage());
+                    JSONArray out = new JSONArray();
+                    if (ok && productDetailsList != null) {
+                        for (ProductDetails pd : productDetailsList) {
+                            productCache.put(pd.getProductId(), pd);
+                            ProductDetails.OneTimePurchaseOfferDetails offer = pd.getOneTimePurchaseOfferDetails();
+                            JSONObject item = new JSONObject();
+                            item.put("productId", pd.getProductId());
+                            item.put("title", pd.getTitle() != null ? pd.getTitle() : pd.getName());
+                            item.put("description", pd.getDescription() != null ? pd.getDescription() : "");
+                            item.put("formattedPrice", offer != null && offer.getFormattedPrice() != null ? offer.getFormattedPrice() : "");
+                            item.put("priceAmountMicros", offer != null ? offer.getPriceAmountMicros() : 0L);
+                            item.put("priceCurrencyCode", offer != null && offer.getPriceCurrencyCode() != null ? offer.getPriceCurrencyCode() : "PKR");
+                            out.put(item);
+                        }
+                    }
+                    event.put("products", out);
+                    emitEvent(event);
+                } catch (Exception ignored) {}
+            });
+        }, () -> {
+            try {
+                JSONObject event = new JSONObject();
+                event.put("type", "products");
+                event.put("ok", false);
+                event.put("debugMessage", "Google Play Billing service could not connect.");
+                event.put("products", new JSONArray());
+                emitEvent(event);
+            } catch (Exception ignored) {}
+        });
+    }
+
+    @JavascriptInterface
+    public void launchPurchase(String productId, String obfuscatedAccountId) {
+        final String pid = productId != null ? productId.trim() : "";
+        final String accountId = obfuscatedAccountId != null ? obfuscatedAccountId.trim() : "";
+        if (pid.isEmpty()) return;
+
+        withBillingReady(() -> {
+            ProductDetails cached = productCache.get(pid);
+            if (cached != null) {
+                launchWithDetails(cached, accountId);
+                return;
+            }
+            QueryProductDetailsParams.Product single = QueryProductDetailsParams.Product.newBuilder()
+                .setProductId(pid)
+                .setProductType(BillingClient.ProductType.INAPP)
+                .build();
+            QueryProductDetailsParams params = QueryProductDetailsParams.newBuilder()
+                .setProductList(Collections.singletonList(single))
+                .build();
+            billingClient.queryProductDetailsAsync(params, (billingResult, list) -> {
+                if (billingResult.getResponseCode() == BillingClient.BillingResponseCode.OK && list != null && !list.isEmpty()) {
+                    ProductDetails pd = list.get(0);
+                    productCache.put(pd.getProductId(), pd);
+                    launchWithDetails(pd, accountId);
+                } else {
+                    try {
+                        JSONObject event = new JSONObject();
+                        event.put("type", "purchase_error");
+                        event.put("responseCode", billingResult.getResponseCode());
+                        event.put("debugMessage", "Product " + pid + " is not available on Google Play yet.");
+                        emitEvent(event);
+                    } catch (Exception ignored) {}
+                }
+            });
+        }, () -> {
+            try {
+                JSONObject event = new JSONObject();
+                event.put("type", "purchase_error");
+                event.put("responseCode", BillingClient.BillingResponseCode.SERVICE_UNAVAILABLE);
+                event.put("debugMessage", "Google Play Billing service unavailable.");
+                emitEvent(event);
+            } catch (Exception ignored) {}
+        });
+    }
+
+    private void launchWithDetails(ProductDetails pd, String obfuscatedAccountId) {
+        activity.runOnUiThread(() -> {
+            BillingFlowParams.ProductDetailsParams pdParams = BillingFlowParams.ProductDetailsParams.newBuilder()
+                .setProductDetails(pd)
+                .build();
+            BillingFlowParams.Builder flowBuilder = BillingFlowParams.newBuilder()
+                .setProductDetailsParamsList(Collections.singletonList(pdParams));
+            if (obfuscatedAccountId != null && !obfuscatedAccountId.isEmpty()) {
+                flowBuilder.setObfuscatedAccountId(obfuscatedAccountId);
+            }
+            BillingResult result = billingClient.launchBillingFlow(activity, flowBuilder.build());
+            if (result.getResponseCode() != BillingClient.BillingResponseCode.OK) {
+                try {
+                    JSONObject event = new JSONObject();
+                    event.put("type", "purchase_error");
+                    event.put("responseCode", result.getResponseCode());
+                    event.put("debugMessage", result.getDebugMessage());
+                    emitEvent(event);
+                } catch (Exception ignored) {}
+            }
+        });
+    }
+
+    @JavascriptInterface
+    public void queryUnconsumedPurchases() {
+        withBillingReady(() -> {
+            QueryPurchasesParams params = QueryPurchasesParams.newBuilder()
+                .setProductType(BillingClient.ProductType.INAPP)
+                .build();
+            billingClient.queryPurchasesAsync(params, (billingResult, purchases) -> {
+                try {
+                    JSONObject event = new JSONObject();
+                    event.put("type", "unconsumed_purchases");
+                    boolean ok = billingResult.getResponseCode() == BillingClient.BillingResponseCode.OK;
+                    event.put("ok", ok);
+                    JSONArray out = new JSONArray();
+                    if (ok && purchases != null) {
+                        for (Purchase p : purchases) {
+                            out.put(serializePurchase(p));
+                        }
+                    }
+                    event.put("purchases", out);
+                    emitEvent(event);
+                } catch (Exception ignored) {}
+            });
+        }, () -> {
+            try {
+                JSONObject event = new JSONObject();
+                event.put("type", "unconsumed_purchases");
+                event.put("ok", false);
+                event.put("purchases", new JSONArray());
+                emitEvent(event);
+            } catch (Exception ignored) {}
+        });
+    }
+
+    @JavascriptInterface
+    public void consumePurchase(String purchaseToken) {
+        final String token = purchaseToken != null ? purchaseToken.trim() : "";
+        if (token.isEmpty()) return;
+        withBillingReady(() -> {
+            ConsumeParams consumeParams = ConsumeParams.newBuilder()
+                .setPurchaseToken(token)
+                .build();
+            billingClient.consumeAsync(consumeParams, (billingResult, outToken) -> {
+                try {
+                    JSONObject event = new JSONObject();
+                    event.put("type", "purchase_consumed");
+                    event.put("purchaseToken", outToken != null ? outToken : token);
+                    event.put("ok", billingResult.getResponseCode() == BillingClient.BillingResponseCode.OK);
+                    event.put("responseCode", billingResult.getResponseCode());
+                    event.put("debugMessage", billingResult.getDebugMessage());
+                    emitEvent(event);
+                } catch (Exception ignored) {}
+            });
+        }, () -> {
+            try {
+                JSONObject event = new JSONObject();
+                event.put("type", "purchase_consumed");
+                event.put("purchaseToken", token);
+                event.put("ok", false);
+                event.put("responseCode", BillingClient.BillingResponseCode.SERVICE_UNAVAILABLE);
+                emitEvent(event);
+            } catch (Exception ignored) {}
+        });
+    }
+}
+`;
+  fs.writeFileSync(playBillingPath, playBillingSource);
 }
 
 const gradlePath = fs.existsSync(groovyPath) ? groovyPath : ktsPath;
@@ -291,11 +684,23 @@ if (gradlePath.endsWith('.kts')) {
     .replace(/versionName\s*=\s*["'][^"']*["']/, `versionName = "${APP_VERSION}"`)
     .replace(/minSdk\s*=\s*\d+/, `minSdk = ${MIN_SDK}`)
     .replace(/compileSdk\s*=\s*\d+/, `compileSdk = ${COMPILE_SDK}`);
+  if (!appGradle.includes('com.android.billingclient:billing')) {
+    appGradle = appGradle.replace(
+      /(dependencies\s*\{)/,
+      `$1\n    implementation("com.android.billingclient:billing:${PLAY_BILLING_VERSION}")`,
+    );
+  }
 } else {
   appGradle = appGradle
     .replace(/versionCode\s+\d+/, `versionCode ${VERSION_CODE}`)
     .replace(/versionName\s+["'][^"']*["']/, `versionName '${APP_VERSION}'`)
     .replace(/minSdkVersion\s+\d+/, `minSdkVersion ${MIN_SDK}`);
+  if (!appGradle.includes('com.android.billingclient:billing')) {
+    appGradle = appGradle.replace(
+      /(dependencies\s*\{)/,
+      `$1\n    implementation 'com.android.billingclient:billing:${PLAY_BILLING_VERSION}'`,
+    );
+  }
   if (!appGradle.includes('signingConfigs') && /buildTypes\s*\{/.test(appGradle)) {
     const signingBlock = `signingConfigs {
         release {
@@ -399,17 +804,22 @@ if (fs.existsSync(stringsXmlPath)) {
   fs.writeFileSync(stringsXmlPath, stringsXml);
 }
 
-// Keep Capacitor + FirebaseAuthenticationPlugin classes intact in Release APK / Play Store AAB (R8/ProGuard)
+// Keep Capacitor + FirebaseAuthenticationPlugin + Google Play Billing classes intact in Release APK / Play Store AAB (R8/ProGuard)
 const keepRules = `
-# Pardais Party: Keep Capacitor plugins & Google Sign-In classes for Release APK and Play Store AAB
+# Pardais Party: Keep Capacitor plugins, Google Sign-In & Play Billing classes for Release APK and Play Store AAB
 -keep class io.capawesome.capacitorjs.plugins.firebase.authentication.** { *; }
 -keep class com.getcapacitor.** { *; }
 -keep class com.google.android.libraries.identity.googleid.** { *; }
 -keep class androidx.credentials.** { *; }
+-keep class com.android.billingclient.** { *; }
+-keep class com.pardaisparty.app.PardaisPlayBilling { *; }
+-keepclassmembers class com.pardaisparty.app.PardaisPlayBilling {
+    @android.webkit.JavascriptInterface <methods>;
+}
 `;
 if (fs.existsSync(proguardPath)) {
   const existingProguard = fs.readFileSync(proguardPath, 'utf8');
-  if (!existingProguard.includes('io.capawesome.capacitorjs.plugins.firebase.authentication')) {
+  if (!existingProguard.includes('com.android.billingclient')) {
     fs.writeFileSync(proguardPath, existingProguard + '\n' + keepRules);
   }
 } else {

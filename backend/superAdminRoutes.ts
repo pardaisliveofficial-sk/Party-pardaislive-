@@ -1,11 +1,17 @@
 import { randomUUID } from 'node:crypto';
 import { json, error, type RouteContext, type RouteMap } from './httpRouter.ts';
 import {
+  buildLevelBands,
+  buildMilestoneCheckpoints,
   computeLevelProgress,
+  DEFAULT_ELIGIBILITY_RULES,
   DEFAULT_LEVEL_ROWS,
   getLevelConfig,
   LEVEL_SCHEMA_VERSION,
+  MAX_LEVEL,
+  PKR_PER_COIN,
   resolveUserLevel,
+  sanitizeEligibilityRules,
   validateAndSanitizeLevelRows,
 } from './levelEconomy.ts';
 import { dispatchNotification } from './realtimeHub.ts';
@@ -41,6 +47,24 @@ import {
   ensureDefaultFunnySoundsSeeded,
   normalizeFunnySoundDoc,
 } from './funnySoundCatalog.ts';
+import {
+  getCoinPackagesCatalog,
+  resetDefaultCoinPackages,
+  saveCoinPackageConfig,
+} from './coinPackages.ts';
+import {
+  fetchGooglePlayVoidedPurchases,
+  getGooglePlayBillingConfigStatus,
+} from './googlePlayBilling.ts';
+import {
+  LEGACY_MOCK_AGENCY_IDS,
+  computeHostLiveMinutesMap,
+  findUserByIdentifier,
+  inferAgencyCategory,
+  listRealAgencies,
+  normalizeAgencyDoc,
+  recordAgencyTransaction,
+} from './agencySystem.ts';
 
 export const SUPER_ADMIN_EMAILS = new Set<string>([
   'saifkhokhar657@gmail.com',
@@ -115,14 +139,7 @@ const DEFAULT_APIS_CONFIG = {
   webhookUrl: '',
 };
 
-const DEFAULT_AGENCIES = [
-  { id: 'pp-ag1024', code: 'PP-AG1024', name: 'Pardais Party Official Agency', initials: 'PP', status: 'ACTIVE', type: 'Coin Seller', whatsapp: '', active: true },
-  { id: 'pp-ag1025', code: 'PP-AG1025', name: 'Royal Star Coin Agency', initials: 'RS', status: 'ACTIVE', type: 'Coin Seller', whatsapp: '', active: true },
-  { id: 'pp-ag1026', code: 'PP-AG1026', name: 'Elite Coins Agency', initials: 'EC', status: 'ACTIVE', type: 'Coin Seller', whatsapp: '', active: true },
-  { id: 'pp-ag1027', code: 'PP-AG1027', name: 'Global Top-up Agency', initials: 'GT', status: 'ACTIVE', type: 'Coin Seller', whatsapp: '', active: true },
-  { id: 'pp-ag1028', code: 'PP-AG1028', name: 'Diamond Club Agency', initials: 'DC', status: 'ACTIVE', type: 'Host & Coin Agency', whatsapp: '', active: true },
-];
-
+// Mock agencies intentionally removed — only real Admin-created or approved agencies exist in ppAgencies.
 const DEFAULT_STORE_ITEMS = [
   { id: 'store-vip-gold-frame', name: 'Royal Gold VIP Frame', category: 'VIP Frames', coins: 25000, badge: 'VIP', description: 'Animated golden crown avatar border', active: true },
   { id: 'store-celestial-entry', name: 'Celestial Phoenix Entry', category: 'Entry Effects', coins: 50000, badge: 'EPIC', description: 'Grand entrance spotlight on Party Room join', active: true },
@@ -257,20 +274,6 @@ export function createSuperAdminRoutes({ verifiedUser, services, databaseId }: D
     }
   }
 
-  async function ensureSeededAgencies(db: any) {
-    const snap = await db.collection('ppAgencies').limit(100).get();
-    if (!snap.empty) {
-      return snap.docs.map((d: any) => ({ id: d.id, ...(d.data() || {}) }));
-    }
-    const batch = db.batch();
-    const now = new Date();
-    for (const ag of DEFAULT_AGENCIES) {
-      batch.set(db.collection('ppAgencies').doc(ag.id), { ...ag, createdAt: now, updatedAt: now });
-    }
-    await batch.commit();
-    return DEFAULT_AGENCIES;
-  }
-
   async function ensureSeededStore(db: any) {
     const snap = await db.collection('ppStoreCatalog').limit(100).get();
     if (!snap.empty) {
@@ -292,13 +295,13 @@ export function createSuperAdminRoutes({ verifiedUser, services, databaseId }: D
         const [settingsSnap, aboutSnap, agenciesList, storeList] = await Promise.all([
           db.collection('ppAdminConfig').doc('appSettings').get(),
           db.collection('ppAdminConfig').doc('aboutApp').get(),
-          ensureSeededAgencies(db),
+          listRealAgencies(db),
           ensureSeededStore(db),
         ]);
         const appSettings = { ...DEFAULT_APP_SETTINGS, ...(settingsSnap.exists ? settingsSnap.data() || {} : {}) };
         const aboutApp = { ...DEFAULT_ABOUT_APP, ...(aboutSnap.exists ? aboutSnap.data() || {} : {}) };
         const agencies = agenciesList
-          .filter((a: any) => a.active !== false && String(a.status || 'ACTIVE') !== 'DELETED')
+          .filter((a: any) => !a.isLegacyMock && a.active !== false && !a.frozen && String(a.status || 'ACTIVE') !== 'DELETED')
           .map((a: any) => ({
             id: String(a.code || a.id),
             docId: String(a.id),
@@ -1404,12 +1407,75 @@ export function createSuperAdminRoutes({ verifiedUser, services, databaseId }: D
       }
     }],
 
+    // ==================== COMPLETE REAL AGENCY CENTER (COIN & HOST AGENCIES) ====================
     'POST /api/super-admin/agencies/list': [async (ctx) => {
       try {
         await requireSuperAdmin(ctx);
         const { db } = await services();
-        const agencies = await ensureSeededAgencies(db);
-        return json({ agencies });
+        const [rawAgencies, usersSnap, reqSnap, liveMinsMap] = await Promise.all([
+          listRealAgencies(db),
+          db.collection('ppUsers').limit(500).get().catch(() => ({ docs: [] as any[] })),
+          db.collection('ppAgencyRequests').limit(200).get().catch(() => ({ docs: [] as any[] })),
+          computeHostLiveMinutesMap(db),
+        ]);
+
+        const hostStatsByAgency = new Map<string, { hostCount: number; totalEarningsDiamonds: number; totalLiveMinutes: number; releaseRequests: number }>();
+        for (const uDoc of usersSnap.docs) {
+          const u = uDoc.data() || {};
+          const keys = [String(u.agencyId || '').trim().toLowerCase(), String(u.agencyCode || '').trim().toLowerCase()].filter(Boolean);
+          if (keys.length === 0) continue;
+          const earned = Math.max(0, Math.floor(Number(u.earningDiamonds ?? u.diamondsBalance ?? 0)));
+          const mins = Math.max(0, Number(u.totalLiveMinutes || 0)) + (liveMinsMap.get(uDoc.id) || 0);
+          const rel = Boolean(u.agencyReleaseRequested);
+          const uniqueKeys = Array.from(new Set(keys));
+          for (const key of uniqueKeys) {
+            const cur = hostStatsByAgency.get(key) || { hostCount: 0, totalEarningsDiamonds: 0, totalLiveMinutes: 0, releaseRequests: 0 };
+            cur.hostCount += 1;
+            cur.totalEarningsDiamonds += earned;
+            cur.totalLiveMinutes = Math.round((cur.totalLiveMinutes + mins) * 10) / 10;
+            if (rel) cur.releaseRequests += 1;
+            hostStatsByAgency.set(key, cur);
+          }
+        }
+
+        const agencies = rawAgencies.map((ag) => {
+          const byId = hostStatsByAgency.get(ag.id.toLowerCase());
+          const byCode = hostStatsByAgency.get(ag.code.toLowerCase());
+          const stats = byId || byCode || { hostCount: 0, totalEarningsDiamonds: 0, totalLiveMinutes: 0, releaseRequests: 0 };
+          return {
+            ...ag,
+            hostCount: stats.hostCount,
+            totalHostEarningsDiamonds: stats.totalEarningsDiamonds,
+            totalHostLiveHours: Math.round((stats.totalLiveMinutes / 60) * 10) / 10,
+            totalHostLiveMinutes: stats.totalLiveMinutes,
+            hostReleaseRequestsCount: stats.releaseRequests,
+          };
+        });
+
+        const pendingRequestsCount = reqSnap.docs.filter((d: any) => String(d.data()?.status || 'pending').toLowerCase() === 'pending').length;
+        const legacyMockCount = agencies.filter((a) => a.isLegacyMock).length;
+
+        return json({ agencies, pendingRequestsCount, legacyMockCount });
+      } catch (e) {
+        return handleAdminError(e);
+      }
+    }],
+
+    'POST /api/super-admin/agencies/purge-mocks': [async (ctx) => {
+      try {
+        const admin = await requireSuperAdmin(ctx);
+        const { db } = await services();
+        const removed: string[] = [];
+        for (const mockId of LEGACY_MOCK_AGENCY_IDS) {
+          const ref = db.collection('ppAgencies').doc(mockId);
+          const snap = await ref.get();
+          if (snap.exists) {
+            await ref.delete();
+            removed.push(mockId);
+          }
+        }
+        await logAudit(db, admin, 'agency_purge_mocks', 'ppAgencies', `Removed ${removed.length} legacy mock agencies: ${removed.join(', ') || 'none'}`);
+        return json({ ok: true, removedCount: removed.length, removed });
       } catch (e) {
         return handleAdminError(e);
       }
@@ -1418,28 +1484,44 @@ export function createSuperAdminRoutes({ verifiedUser, services, databaseId }: D
     'POST /api/super-admin/agencies/save': [async (ctx) => {
       try {
         const admin = await requireSuperAdmin(ctx);
-        const body = (ctx.body || {}) as {
-          id?: string;
-          code?: string;
-          name?: string;
-          initials?: string;
-          type?: string;
-          whatsapp?: string;
-          status?: string;
-          active?: boolean;
-        };
+        const body = (ctx.body || {}) as Record<string, any>;
         const name = String(body.name || '').trim().slice(0, 90);
         if (!name) return error('Agency name is required.', 400);
         const { db } = await services();
+
+        const category = inferAgencyCategory({ category: body.category, type: body.type });
+        const prefix = category === 'host_agency' ? 'PP-HA' : 'PP-CA';
         const code =
           String(body.code || '')
             .trim()
             .toUpperCase()
             .replace(/[^A-Z0-9-]/g, '')
-            .slice(0, 24) || `PP-AG${Math.floor(1000 + Math.random() * 9000)}`;
-        const id = String(body.id || '').trim() || code.toLowerCase();
+            .slice(0, 24) || `${prefix}${Math.floor(1000 + Math.random() * 9000)}`;
+        const id =
+          String(body.id || '')
+            .trim()
+            .replace(/[^a-zA-Z0-9_-]/g, '') || code.toLowerCase();
+
+        const existingRef = db.collection('ppAgencies').doc(id);
+        const existingSnap = await existingRef.get();
+        const existing = existingSnap.exists ? existingSnap.data() || {} : {};
+
+        let ownerUid = String(body.ownerUid ?? existing.ownerUid ?? '').trim();
+        let ownerName = String(body.ownerName ?? existing.ownerName ?? '').trim();
+        let ownerPermanentId = String(body.ownerPermanentId ?? existing.ownerPermanentId ?? '').trim();
+        const ownerLookup = String(body.ownerLookup || '').trim();
+        if (ownerLookup) {
+          const found = await findUserByIdentifier(db, ownerLookup);
+          if (!found) {
+            return error(`Could not find user "${ownerLookup}" by Permanent ID, UID, or username.`, 404);
+          }
+          ownerUid = found.uid;
+          ownerName = String(found.data.displayName || found.data.name || found.data.username || 'Owner');
+          ownerPermanentId = String(found.data.permanentId || found.data.publicId || '');
+        }
+
         const initials =
-          String(body.initials || '')
+          String(body.initials || existing.initials || '')
             .trim()
             .toUpperCase()
             .slice(0, 3) ||
@@ -1450,21 +1532,79 @@ export function createSuperAdminRoutes({ verifiedUser, services, databaseId }: D
             .join('')
             .toUpperCase() ||
           'AG';
-        const status = String(body.status || 'ACTIVE').toUpperCase() === 'PAUSED' ? 'PAUSED' : 'ACTIVE';
-        const payload = {
+
+        const frozen = body.frozen !== undefined ? Boolean(body.frozen) : Boolean(existing.frozen);
+        const coinsSuspended = body.coinsSuspended !== undefined ? Boolean(body.coinsSuspended) : Boolean(existing.coinsSuspended);
+        const rawStatus = String(body.status || existing.status || 'ACTIVE').trim().toUpperCase();
+        const status = frozen ? 'FROZEN' : ['ACTIVE', 'PAUSED', 'SUSPENDED', 'FROZEN'].includes(rawStatus) ? rawStatus : 'ACTIVE';
+        const level = Math.max(1, Math.min(10, Math.floor(Number(body.level ?? existing.level ?? 1))));
+        const commissionPercent = Math.max(
+          0,
+          Math.min(100, Number(body.commissionPercent ?? existing.commissionPercent ?? (category === 'host_agency' ? 15 : 5))),
+        );
+        const monthlyTargetDiamonds = Math.max(0, Math.floor(Number(body.monthlyTargetDiamonds ?? existing.monthlyTargetDiamonds ?? 0)));
+        const monthlyTargetHours = Math.max(0, Number(body.monthlyTargetHours ?? existing.monthlyTargetHours ?? 0));
+        const now = new Date();
+
+        const payload: Record<string, any> = {
           id,
           code,
           name,
           initials,
-          type: String(body.type || 'Coin Seller').trim().slice(0, 40),
-          whatsapp: String(body.whatsapp || '').trim().slice(0, 40),
+          category,
+          type: category === 'host_agency' ? 'Host Agency' : 'Coin Agency',
+          level,
+          commissionPercent,
+          monthlyTargetDiamonds,
+          monthlyTargetHours,
+          ownerUid,
+          ownerName,
+          ownerPermanentId,
+          whatsapp: String(body.whatsapp ?? existing.whatsapp ?? '').trim().slice(0, 40),
+          country: String(body.country ?? existing.country ?? '').trim().slice(0, 40),
           status,
-          active: body.active !== false && status === 'ACTIVE',
-          updatedAt: new Date(),
+          frozen,
+          coinsSuspended,
+          active: !frozen && body.active !== false && status === 'ACTIVE',
+          coinBalance: Math.max(0, Math.floor(Number(existing.coinBalance || 0))),
+          totalCoinsAdded: Math.max(0, Math.floor(Number(existing.totalCoinsAdded || 0))),
+          totalCoinsDeducted: Math.max(0, Math.floor(Number(existing.totalCoinsDeducted || 0))),
+          totalCoinsSold: Math.max(0, Math.floor(Number(existing.totalCoinsSold || 0))),
+          updatedAt: now,
         };
-        await db.collection('ppAgencies').doc(id).set(payload, { merge: true });
-        await logAudit(db, admin, 'agency_save', id, `Saved agency ${name} (${code}, ${status})`);
-        return json({ ok: true, agency: payload });
+        if (!existingSnap.exists) {
+          payload.createdAt = now;
+          payload.createdBy = admin.email;
+        }
+
+        await existingRef.set(payload, { merge: true });
+
+        if (ownerUid) {
+          await db.collection('ppUsers').doc(ownerUid).set(
+            {
+              ownedAgencyId: id,
+              ownedAgencyCode: code,
+              ownedAgencyName: name,
+              updatedAt: now,
+            },
+            { merge: true },
+          );
+        }
+
+        if (!existingSnap.exists) {
+          await recordAgencyTransaction(db, {
+            agencyId: id,
+            agencyCode: code,
+            agencyName: name,
+            category,
+            type: 'agency_created',
+            note: `Agency created (Level ${level}, Commission ${commissionPercent}%)`,
+            actorEmail: admin.email,
+          });
+        }
+
+        await logAudit(db, admin, 'agency_save', id, `Saved ${payload.type} ${name} (${code}, Lv.${level}, ${commissionPercent}%, ${status})`);
+        return json({ ok: true, agency: normalizeAgencyDoc(id, payload) });
       } catch (e) {
         return handleAdminError(e);
       }
@@ -1476,9 +1616,696 @@ export function createSuperAdminRoutes({ verifiedUser, services, databaseId }: D
         const id = String((ctx.body || {}).id || '').trim();
         if (!id) return error('Agency ID is required.', 400);
         const { db } = await services();
-        await db.collection('ppAgencies').doc(id).delete();
-        await logAudit(db, admin, 'agency_delete', id, `Deleted agency ${id}`);
+        const docRef = db.collection('ppAgencies').doc(id);
+        const snap = await docRef.get();
+        const agData = snap.exists ? snap.data() || {} : {};
+        const code = String(agData.code || '').trim();
+
+        await docRef.delete();
+
+        // Also unlink any users referencing this deleted agency so no stale badges remain
+        const usersSnap = await db.collection('ppUsers').limit(500).get().catch(() => ({ docs: [] as any[] }));
+        const now = new Date();
+        for (const uDoc of usersSnap.docs) {
+          const u = uDoc.data() || {};
+          const matchHost =
+            (u.agencyId && String(u.agencyId) === id) ||
+            (code && u.agencyCode && String(u.agencyCode).toUpperCase() === code.toUpperCase());
+          const matchOwner = u.ownedAgencyId && String(u.ownedAgencyId) === id;
+          if (matchHost || matchOwner) {
+            const patch: Record<string, any> = { updatedAt: now };
+            if (matchHost) {
+              patch.agencyId = '';
+              patch.agencyCode = '';
+              patch.agencyName = '';
+              patch.agencyReleaseRequested = false;
+            }
+            if (matchOwner) {
+              patch.ownedAgencyId = '';
+              patch.ownedAgencyCode = '';
+              patch.ownedAgencyName = '';
+            }
+            await db.collection('ppUsers').doc(uDoc.id).set(patch, { merge: true });
+          }
+        }
+
+        await logAudit(db, admin, 'agency_delete', id, `Permanently deleted agency ${agData.name || id} (${code || id})`);
         return json({ ok: true, id });
+      } catch (e) {
+        return handleAdminError(e);
+      }
+    }],
+
+    'POST /api/super-admin/agencies/detail': [async (ctx) => {
+      try {
+        await requireSuperAdmin(ctx);
+        const agencyId = String((ctx.body || {}).agencyId || '').trim();
+        if (!agencyId) return error('agencyId is required.', 400);
+        const { db } = await services();
+        const snap = await db.collection('ppAgencies').doc(agencyId).get();
+        if (!snap.exists) return error('Agency not found.', 404);
+        const agency = normalizeAgencyDoc(snap.id, snap.data());
+
+        const [txSnap, usersSnap, liveMinsMap] = await Promise.all([
+          db.collection('ppAgencyTransactions').where('agencyId', '==', agencyId).limit(150).get().catch(() => ({ docs: [] as any[] })),
+          db.collection('ppUsers').limit(500).get().catch(() => ({ docs: [] as any[] })),
+          computeHostLiveMinutesMap(db),
+        ]);
+
+        const transactions = txSnap.docs
+          .map((d: any) => {
+            const t = d.data() || {};
+            return {
+              id: d.id,
+              type: String(t.type || ''),
+              coinDelta: Number(t.coinDelta || 0),
+              previousBalance: Number(t.previousBalance || 0),
+              newBalance: Number(t.newBalance || 0),
+              note: String(t.note || ''),
+              actorEmail: String(t.actorEmail || ''),
+              targetUid: String(t.targetUid || ''),
+              targetName: String(t.targetName || ''),
+              createdAt: toIso(t.createdAt),
+            };
+          })
+          .sort((a: any, b: any) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || ''));
+
+        const hosts = usersSnap.docs
+          .filter((d: any) => {
+            const u = d.data() || {};
+            return (
+              String(u.agencyId || '').trim().toLowerCase() === agency.id.toLowerCase() ||
+              String(u.agencyCode || '').trim().toLowerCase() === agency.code.toLowerCase()
+            );
+          })
+          .map((d: any) => {
+            const u = d.data() || {};
+            const liveMinutes = Math.round((Math.max(0, Number(u.totalLiveMinutes || 0)) + (liveMinsMap.get(d.id) || 0)) * 10) / 10;
+            return {
+              uid: d.id,
+              displayName: String(u.displayName || u.name || u.username || 'Host'),
+              username: String(u.username || ''),
+              permanentId: String(u.permanentId || u.publicId || d.id.slice(0, 8).toUpperCase()),
+              photoURL: String(u.photoURL || ''),
+              level: resolveUserLevel(u, 0),
+              earningDiamonds: Math.max(0, Math.floor(Number(u.earningDiamonds ?? u.diamondsBalance ?? 0))),
+              liveMinutes,
+              liveHours: Math.round((liveMinutes / 60) * 10) / 10,
+              releaseRequested: Boolean(u.agencyReleaseRequested),
+              releaseReason: String(u.agencyReleaseReason || ''),
+              joinedAt: toIso(u.agencyJoinedAt),
+            };
+          })
+          .sort((a: any, b: any) => Number(b.releaseRequested) - Number(a.releaseRequested) || b.earningDiamonds - a.earningDiamonds);
+
+        const totalHostEarningsDiamonds = hosts.reduce((acc: number, h: any) => acc + h.earningDiamonds, 0);
+        const totalHostLiveMinutes = Math.round(hosts.reduce((acc: number, h: any) => acc + h.liveMinutes, 0) * 10) / 10;
+        const estimatedAgencyCommissionDiamonds = Math.floor((totalHostEarningsDiamonds * agency.commissionPercent) / 100);
+
+        return json({
+          agency,
+          hosts,
+          transactions,
+          metrics: {
+            hostCount: hosts.length,
+            totalHostEarningsDiamonds,
+            totalHostLiveMinutes,
+            totalHostLiveHours: Math.round((totalHostLiveMinutes / 60) * 10) / 10,
+            estimatedAgencyCommissionDiamonds,
+            targetDiamondProgressPct:
+              agency.monthlyTargetDiamonds > 0
+                ? Math.min(100, Math.round((totalHostEarningsDiamonds / agency.monthlyTargetDiamonds) * 100))
+                : 0,
+            targetHoursProgressPct:
+              agency.monthlyTargetHours > 0
+                ? Math.min(100, Math.round(((totalHostLiveMinutes / 60) / agency.monthlyTargetHours) * 100))
+                : 0,
+          },
+        });
+      } catch (e) {
+        return handleAdminError(e);
+      }
+    }],
+
+    'POST /api/super-admin/agencies/coins': [async (ctx) => {
+      try {
+        const admin = await requireSuperAdmin(ctx);
+        const body = (ctx.body || {}) as { agencyId?: string; action?: 'add' | 'deduct'; amount?: number; reason?: string };
+        const agencyId = String(body.agencyId || '').trim();
+        const action = body.action === 'deduct' ? 'deduct' : 'add';
+        const amount = Math.floor(Number(body.amount || 0));
+        const reason = String(body.reason || (action === 'add' ? 'Admin coin top-up to agency' : 'Admin coin deduction from agency')).trim().slice(0, 240);
+        if (!agencyId) return error('agencyId is required.', 400);
+        if (!Number.isSafeInteger(amount) || amount <= 0 || amount > 500_000_000) {
+          return error('Amount must be a positive integer.', 400);
+        }
+
+        const { db } = await services();
+        const agencyRef = db.collection('ppAgencies').doc(agencyId);
+
+        const result = await db.runTransaction(async (tx: any) => {
+          const snap = await tx.get(agencyRef);
+          if (!snap.exists) throw new Error('Agency not found.');
+          const ag = normalizeAgencyDoc(snap.id, snap.data());
+          const prevBal = ag.coinBalance;
+          if (action === 'deduct' && prevBal < amount) {
+            throw new Error(`Insufficient agency balance (${prevBal.toLocaleString()} Coins available).`);
+          }
+          const delta = action === 'add' ? amount : -amount;
+          const nextBal = Math.max(0, prevBal + delta);
+          const now = new Date();
+
+          tx.set(
+            agencyRef,
+            {
+              coinBalance: nextBal,
+              totalCoinsAdded: ag.totalCoinsAdded + (action === 'add' ? amount : 0),
+              totalCoinsDeducted: ag.totalCoinsDeducted + (action === 'deduct' ? amount : 0),
+              updatedAt: now,
+            },
+            { merge: true },
+          );
+
+          if (ag.ownerUid) {
+            tx.set(
+              db.collection('ppUsers').doc(ag.ownerUid),
+              { agencyCoinBalance: nextBal, updatedAt: now },
+              { merge: true },
+            );
+          }
+
+          return { ag, prevBal, nextBal, delta };
+        });
+
+        await recordAgencyTransaction(db, {
+          agencyId: result.ag.id,
+          agencyCode: result.ag.code,
+          agencyName: result.ag.name,
+          category: result.ag.category,
+          type: action === 'add' ? 'coins_added' : 'coins_deducted',
+          coinDelta: result.delta,
+          previousBalance: result.prevBal,
+          newBalance: result.nextBal,
+          note: reason,
+          actorEmail: admin.email,
+        });
+
+        await logAudit(
+          db,
+          admin,
+          `agency_coins_${action}`,
+          result.ag.id,
+          `${action === 'add' ? '+' : '-'}${amount.toLocaleString()} Coins for agency ${result.ag.name} (${result.prevBal.toLocaleString()} -> ${result.nextBal.toLocaleString()}). Reason: ${reason}`,
+        );
+
+        if (result.ag.ownerUid) {
+          void dispatchNotification(db, {
+            uid: result.ag.ownerUid,
+            category: 'official',
+            type: 'Agency',
+            title: action === 'add' ? 'Agency Coins Added' : 'Agency Coins Adjusted',
+            body: `${action === 'add' ? '+' : '-'}${amount.toLocaleString()} Coins on ${result.ag.name}. New Agency Balance: ${result.nextBal.toLocaleString()} Coins.`,
+          });
+        }
+
+        return json({ ok: true, agencyId, coinBalance: result.nextBal, previousBalance: result.prevBal, delta: result.delta });
+      } catch (e) {
+        return handleAdminError(e);
+      }
+    }],
+
+    'POST /api/super-admin/agencies/control': [async (ctx) => {
+      try {
+        const admin = await requireSuperAdmin(ctx);
+        const body = (ctx.body || {}) as {
+          agencyId?: string;
+          action?: 'freeze' | 'unfreeze' | 'suspend_coins' | 'unsuspend_coins' | 'update_terms';
+          reason?: string;
+          name?: string;
+          level?: number;
+          commissionPercent?: number;
+          monthlyTargetDiamonds?: number;
+          monthlyTargetHours?: number;
+        };
+        const agencyId = String(body.agencyId || '').trim();
+        const action = String(body.action || '').trim();
+        const reason = String(body.reason || '').trim().slice(0, 240);
+        if (!agencyId || !action) return error('agencyId and action are required.', 400);
+
+        const { db } = await services();
+        const ref = db.collection('ppAgencies').doc(agencyId);
+        const snap = await ref.get();
+        if (!snap.exists) return error('Agency not found.', 404);
+        const ag = normalizeAgencyDoc(snap.id, snap.data());
+        const now = new Date();
+        const patch: Record<string, any> = { updatedAt: now };
+        let txType = action;
+        let txNote = reason;
+
+        if (action === 'freeze') {
+          patch.frozen = true;
+          patch.status = 'FROZEN';
+          patch.active = false;
+          txType = 'agency_frozen';
+          txNote = reason || 'Agency frozen by Super Admin';
+        } else if (action === 'unfreeze') {
+          patch.frozen = false;
+          patch.status = 'ACTIVE';
+          patch.active = true;
+          txType = 'agency_unfrozen';
+          txNote = reason || 'Agency unfrozen by Super Admin';
+        } else if (action === 'suspend_coins') {
+          patch.coinsSuspended = true;
+          txType = 'coins_suspended';
+          txNote = reason || 'Agency coin stock suspended by Super Admin';
+        } else if (action === 'unsuspend_coins') {
+          patch.coinsSuspended = false;
+          txType = 'coins_unsuspended';
+          txNote = reason || 'Agency coin stock restored by Super Admin';
+        } else if (action === 'update_terms') {
+          if (body.name && String(body.name).trim()) patch.name = String(body.name).trim().slice(0, 90);
+          if ((body as any).code && String((body as any).code).trim()) {
+            patch.code = String((body as any).code).trim().toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 24);
+          }
+          if ((body as any).whatsapp !== undefined) patch.whatsapp = String((body as any).whatsapp || '').trim().slice(0, 40);
+          if ((body as any).country !== undefined) patch.country = String((body as any).country || '').trim().slice(0, 40);
+          if (body.level !== undefined) patch.level = Math.max(1, Math.min(10, Math.floor(Number(body.level))));
+          if (body.commissionPercent !== undefined) {
+            patch.commissionPercent = Math.max(0, Math.min(100, Number(body.commissionPercent)));
+          }
+          if (body.monthlyTargetDiamonds !== undefined) {
+            patch.monthlyTargetDiamonds = Math.max(0, Math.floor(Number(body.monthlyTargetDiamonds)));
+          }
+          if (body.monthlyTargetHours !== undefined) {
+            patch.monthlyTargetHours = Math.max(0, Number(body.monthlyTargetHours));
+          }
+          txType = 'target_updated';
+          txNote =
+            reason ||
+            `Updated terms: Lv.${patch.level ?? ag.level}, Commission ${patch.commissionPercent ?? ag.commissionPercent}%, Target ${(patch.monthlyTargetDiamonds ?? ag.monthlyTargetDiamonds).toLocaleString()} Diamonds / ${patch.monthlyTargetHours ?? ag.monthlyTargetHours}h`;
+        } else {
+          return error('Unsupported agency control action.', 400);
+        }
+
+        await ref.set(patch, { merge: true });
+        const freshSnap = await ref.get();
+        const updated = normalizeAgencyDoc(agencyId, freshSnap.data());
+
+        await recordAgencyTransaction(db, {
+          agencyId: updated.id,
+          agencyCode: updated.code,
+          agencyName: updated.name,
+          category: updated.category,
+          type: txType,
+          previousBalance: updated.coinBalance,
+          newBalance: updated.coinBalance,
+          note: txNote,
+          actorEmail: admin.email,
+        });
+        await logAudit(db, admin, `agency_${txType}`, updated.id, `${updated.name}: ${txNote}`);
+
+        if (updated.ownerUid && ['agency_frozen', 'agency_unfrozen', 'coins_suspended', 'coins_unsuspended'].includes(txType)) {
+          void dispatchNotification(db, {
+            uid: updated.ownerUid,
+            category: 'official',
+            type: 'Agency',
+            title: `Agency Status Update (${updated.name})`,
+            body: txNote,
+          });
+        }
+
+        return json({ ok: true, agency: updated });
+      } catch (e) {
+        return handleAdminError(e);
+      }
+    }],
+
+    'POST /api/super-admin/agencies/hosts/add': [async (ctx) => {
+      try {
+        const admin = await requireSuperAdmin(ctx);
+        const body = (ctx.body || {}) as { agencyId?: string; userIdentifier?: string };
+        const agencyId = String(body.agencyId || '').trim();
+        const identifier = String(body.userIdentifier || '').trim();
+        if (!agencyId || !identifier) return error('agencyId and userIdentifier (Permanent ID, UID, or username) are required.', 400);
+
+        const { db } = await services();
+        const agSnap = await db.collection('ppAgencies').doc(agencyId).get();
+        if (!agSnap.exists) return error('Agency not found.', 404);
+        const ag = normalizeAgencyDoc(agSnap.id, agSnap.data());
+
+        const found = await findUserByIdentifier(db, identifier);
+        if (!found) return error(`User "${identifier}" was not found.`, 404);
+
+        const now = new Date();
+        await db.collection('ppUsers').doc(found.uid).set(
+          {
+            agencyId: ag.id,
+            agencyCode: ag.code,
+            agencyName: ag.name,
+            agencyJoinedAt: now,
+            agencyReleaseRequested: false,
+            agencyReleaseReason: '',
+            updatedAt: now,
+          },
+          { merge: true },
+        );
+
+        const hostName = String(found.data.displayName || found.data.username || found.uid);
+        await recordAgencyTransaction(db, {
+          agencyId: ag.id,
+          agencyCode: ag.code,
+          agencyName: ag.name,
+          category: ag.category,
+          type: 'host_added',
+          note: `Added host ${hostName} (${found.data.permanentId || found.data.publicId || found.uid}) to ${ag.name}`,
+          actorEmail: admin.email,
+          targetUid: found.uid,
+          targetName: hostName,
+        });
+        await logAudit(db, admin, 'agency_host_add', ag.id, `Linked host ${hostName} to ${ag.name} (${ag.code})`);
+        void dispatchNotification(db, {
+          uid: found.uid,
+          category: 'official',
+          type: 'Agency',
+          title: 'Joined Host Agency',
+          body: `You are now linked to Host Agency ${ag.name} (${ag.code}).`,
+        });
+        return json({ ok: true, uid: found.uid, hostName });
+      } catch (e) {
+        return handleAdminError(e);
+      }
+    }],
+
+    'POST /api/super-admin/agencies/hosts/remove': [async (ctx) => {
+      try {
+        const admin = await requireSuperAdmin(ctx);
+        const body = (ctx.body || {}) as { agencyId?: string; hostUid?: string; reason?: string };
+        const agencyId = String(body.agencyId || '').trim();
+        const hostUid = String(body.hostUid || '').trim();
+        const reason = String(body.reason || 'Host released/removed by Super Admin').trim().slice(0, 240);
+        if (!hostUid) return error('hostUid is required.', 400);
+
+        const { db } = await services();
+        const hostSnap = await db.collection('ppUsers').doc(hostUid).get();
+        if (!hostSnap.exists) return error('Host user not found.', 404);
+        const hostData = hostSnap.data() || {};
+        const resolvedAgencyId = agencyId || String(hostData.agencyId || '').trim();
+        const agSnap = resolvedAgencyId ? await db.collection('ppAgencies').doc(resolvedAgencyId).get() : null;
+        const ag = agSnap?.exists ? normalizeAgencyDoc(agSnap.id, agSnap.data()) : null;
+        const now = new Date();
+
+        await db.collection('ppUsers').doc(hostUid).set(
+          {
+            agencyId: '',
+            agencyCode: '',
+            agencyName: '',
+            agencyReleaseRequested: false,
+            agencyReleaseReason: '',
+            agencyReleasedAt: now,
+            updatedAt: now,
+          },
+          { merge: true },
+        );
+
+        // Mark any pending host_release requests from this host as approved
+        const reqSnap = await db
+          .collection('ppAgencyRequests')
+          .where('uid', '==', hostUid)
+          .limit(20)
+          .get()
+          .catch(() => ({ docs: [] as any[] }));
+        for (const rDoc of reqSnap.docs) {
+          const r = rDoc.data() || {};
+          if (r.requestType === 'host_release' && String(r.status || 'pending') === 'pending') {
+            await rDoc.ref.set(
+              { status: 'approved', reviewedBy: admin.email, reviewNote: reason, updatedAt: now },
+              { merge: true },
+            );
+          }
+        }
+
+        const hostName = String(hostData.displayName || hostData.username || hostUid);
+        if (ag) {
+          await recordAgencyTransaction(db, {
+            agencyId: ag.id,
+            agencyCode: ag.code,
+            agencyName: ag.name,
+            category: ag.category,
+            type: 'host_removed',
+            note: `Removed/released host ${hostName}: ${reason}`,
+            actorEmail: admin.email,
+            targetUid: hostUid,
+            targetName: hostName,
+          });
+        }
+        await logAudit(db, admin, 'agency_host_remove', resolvedAgencyId || hostUid, `Released host ${hostName} from ${ag?.name || hostData.agencyName || 'agency'}. Reason: ${reason}`);
+        void dispatchNotification(db, {
+          uid: hostUid,
+          category: 'official',
+          type: 'Agency',
+          title: 'Released from Host Agency',
+          body: `You have been released from ${ag?.name || hostData.agencyName || 'your Host Agency'} by Pardais Party Admin.`,
+        });
+        return json({ ok: true, hostUid, hostName });
+      } catch (e) {
+        return handleAdminError(e);
+      }
+    }],
+
+    'POST /api/super-admin/agencies/requests/list': [async (ctx) => {
+      try {
+        await requireSuperAdmin(ctx);
+        const statusFilter = String((ctx.body || {}).status || 'all').trim().toLowerCase();
+        const { db } = await services();
+        const snap = await db.collection('ppAgencyRequests').limit(200).get().catch(() => ({ docs: [] as any[] }));
+        const requests = snap.docs
+          .map((d: any) => {
+            const r = d.data() || {};
+            return {
+              id: d.id,
+              requestType: String(r.requestType || 'agency_application'),
+              category: inferAgencyCategory(r),
+              uid: String(r.uid || ''),
+              applicantName: String(r.applicantName || r.hostName || 'Member'),
+              applicantPermanentId: String(r.applicantPermanentId || r.hostPermanentId || ''),
+              applicantEmail: String(r.applicantEmail || ''),
+              agencyId: String(r.agencyId || ''),
+              agencyCode: String(r.agencyCode || ''),
+              agencyName: String(r.agencyName || ''),
+              whatsapp: String(r.whatsapp || ''),
+              country: String(r.country || ''),
+              experienceNote: String(r.experienceNote || r.reason || ''),
+              status: String(r.status || 'pending').toLowerCase(),
+              reviewedBy: String(r.reviewedBy || ''),
+              reviewNote: String(r.reviewNote || ''),
+              approvedAgencyId: String(r.approvedAgencyId || ''),
+              createdAt: toIso(r.createdAt),
+              updatedAt: toIso(r.updatedAt),
+            };
+          })
+          .filter((r: any) => !statusFilter || statusFilter === 'all' || r.status === statusFilter)
+          .sort((a: any, b: any) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || ''));
+
+        return json({ requests });
+      } catch (e) {
+        return handleAdminError(e);
+      }
+    }],
+
+    'POST /api/super-admin/agencies/requests/review': [async (ctx) => {
+      try {
+        const admin = await requireSuperAdmin(ctx);
+        const body = (ctx.body || {}) as {
+          requestId?: string;
+          decision?: 'approve' | 'reject';
+          reviewNote?: string;
+          level?: number;
+          commissionPercent?: number;
+          monthlyTargetDiamonds?: number;
+          monthlyTargetHours?: number;
+          initialCoins?: number;
+        };
+        const requestId = String(body.requestId || '').trim();
+        const decision = body.decision === 'approve' ? 'approve' : body.decision === 'reject' ? 'reject' : '';
+        if (!requestId || !decision) return error('requestId and decision (approve/reject) are required.', 400);
+
+        const { db } = await services();
+        const reqRef = db.collection('ppAgencyRequests').doc(requestId);
+        const reqSnap = await reqRef.get();
+        if (!reqSnap.exists) return error('Agency request not found.', 404);
+        const reqData = reqSnap.data() || {};
+        if (String(reqData.status || 'pending').toLowerCase() !== 'pending') {
+          return error('This request has already been reviewed.', 400);
+        }
+
+        const now = new Date();
+        const reviewNote = String(body.reviewNote || '').trim().slice(0, 240);
+
+        if (decision === 'reject') {
+          await reqRef.set({ status: 'rejected', reviewedBy: admin.email, reviewNote, updatedAt: now }, { merge: true });
+          if (reqData.requestType === 'host_release' && reqData.uid) {
+            await db.collection('ppUsers').doc(String(reqData.uid)).set(
+              { agencyReleaseRequested: false, updatedAt: now },
+              { merge: true },
+            );
+          }
+          await logAudit(db, admin, 'agency_request_reject', requestId, `Rejected ${reqData.requestType || 'agency'} request from ${reqData.applicantName || reqData.uid}`);
+          if (reqData.uid) {
+            void dispatchNotification(db, {
+              uid: String(reqData.uid),
+              category: 'official',
+              type: 'Agency',
+              title: 'Agency Request Update',
+              body: reviewNote || 'Your agency request was not approved at this time.',
+            });
+          }
+          return json({ ok: true, status: 'rejected', requestId });
+        }
+
+        // APPROVE HOST RELEASE REQUEST
+        if (reqData.requestType === 'host_release') {
+          const hostUid = String(reqData.uid || '').trim();
+          const agencyId = String(reqData.agencyId || '').trim();
+          if (hostUid) {
+            await db.collection('ppUsers').doc(hostUid).set(
+              {
+                agencyId: '',
+                agencyCode: '',
+                agencyName: '',
+                agencyReleaseRequested: false,
+                agencyReleaseReason: '',
+                agencyReleasedAt: now,
+                updatedAt: now,
+              },
+              { merge: true },
+            );
+          }
+          await reqRef.set({ status: 'approved', reviewedBy: admin.email, reviewNote: reviewNote || 'Host released by Admin', updatedAt: now }, { merge: true });
+          if (agencyId) {
+            await recordAgencyTransaction(db, {
+              agencyId,
+              agencyCode: String(reqData.agencyCode || ''),
+              agencyName: String(reqData.agencyName || ''),
+              category: 'host_agency',
+              type: 'host_removed',
+              note: `Approved host release request for ${reqData.hostName || reqData.applicantName || hostUid}`,
+              actorEmail: admin.email,
+              targetUid: hostUid,
+              targetName: String(reqData.hostName || reqData.applicantName || ''),
+            });
+          }
+          await logAudit(db, admin, 'host_release_approve', requestId, `Released host ${reqData.hostName || hostUid} from ${reqData.agencyName || agencyId}`);
+          if (hostUid) {
+            void dispatchNotification(db, {
+              uid: hostUid,
+              category: 'official',
+              type: 'Agency',
+              title: 'Host Release Approved',
+              body: `You have been released from ${reqData.agencyName || 'your Host Agency'}.`,
+            });
+          }
+          return json({ ok: true, status: 'approved', requestId });
+        }
+
+        // APPROVE AGENCY APPLICATION -> Create real Coin Agency or Host Agency in ppAgencies
+        const category = inferAgencyCategory(reqData);
+        const prefix = category === 'host_agency' ? 'PP-HA' : 'PP-CA';
+        const code = `${prefix}${Math.floor(1000 + Math.random() * 9000)}`;
+        const agencyId = code.toLowerCase();
+        const agencyName = String((body as any).agencyName || reqData.agencyName || `${reqData.applicantName || 'Member'} Agency`).trim().slice(0, 90);
+        const initials =
+          agencyName
+            .split(/\s+/)
+            .slice(0, 2)
+            .map((p) => p[0] || '')
+            .join('')
+            .toUpperCase() || 'AG';
+        const level = Math.max(1, Math.min(10, Math.floor(Number(body.level || 1))));
+        const commissionPercent = Math.max(0, Math.min(100, Number(body.commissionPercent ?? (category === 'host_agency' ? 15 : 5))));
+        const monthlyTargetDiamonds = Math.max(0, Math.floor(Number(body.monthlyTargetDiamonds || 0)));
+        const monthlyTargetHours = Math.max(0, Number(body.monthlyTargetHours || 0));
+        const initialCoins = Math.max(0, Math.floor(Number(body.initialCoins || 0)));
+
+        const agencyPayload = {
+          id: agencyId,
+          code,
+          name: agencyName,
+          initials,
+          category,
+          type: category === 'host_agency' ? 'Host Agency' : 'Coin Agency',
+          level,
+          commissionPercent,
+          monthlyTargetDiamonds,
+          monthlyTargetHours,
+          ownerUid: String(reqData.uid || ''),
+          ownerName: String(reqData.applicantName || ''),
+          ownerPermanentId: String(reqData.applicantPermanentId || ''),
+          whatsapp: String(reqData.whatsapp || ''),
+          country: String(reqData.country || ''),
+          status: 'ACTIVE',
+          frozen: false,
+          coinsSuspended: false,
+          active: true,
+          coinBalance: initialCoins,
+          totalCoinsAdded: initialCoins,
+          totalCoinsDeducted: 0,
+          totalCoinsSold: 0,
+          approvedBy: admin.email,
+          createdAt: now,
+          updatedAt: now,
+        };
+
+        await db.collection('ppAgencies').doc(agencyId).set(agencyPayload);
+        await reqRef.set(
+          {
+            status: 'approved',
+            approvedAgencyId: agencyId,
+            approvedAgencyCode: code,
+            reviewedBy: admin.email,
+            reviewNote: reviewNote || `Approved as ${code}`,
+            updatedAt: now,
+          },
+          { merge: true },
+        );
+
+        if (reqData.uid) {
+          await db.collection('ppUsers').doc(String(reqData.uid)).set(
+            {
+              ownedAgencyId: agencyId,
+              ownedAgencyCode: code,
+              ownedAgencyName: agencyName,
+              ...(initialCoins > 0 ? { agencyCoinBalance: initialCoins } : {}),
+              updatedAt: now,
+            },
+            { merge: true },
+          );
+        }
+
+        await recordAgencyTransaction(db, {
+          agencyId,
+          agencyCode: code,
+          agencyName,
+          category,
+          type: 'agency_approved',
+          coinDelta: initialCoins,
+          previousBalance: 0,
+          newBalance: initialCoins,
+          note: `Approved agency application (${agencyPayload.type}, Lv.${level}, ${commissionPercent}%)${initialCoins > 0 ? ` with +${initialCoins.toLocaleString()} starting Coins` : ''}`,
+          actorEmail: admin.email,
+        });
+
+        await logAudit(db, admin, 'agency_request_approve', agencyId, `Approved ${agencyPayload.type} ${agencyName} (${code}) for ${reqData.applicantName || reqData.uid}`);
+        if (reqData.uid) {
+          void dispatchNotification(db, {
+            uid: String(reqData.uid),
+            category: 'official',
+            type: 'Agency',
+            title: 'Agency Request Approved!',
+            body: `Congratulations! Your ${agencyPayload.type} "${agencyName}" (${code}) has been approved and is now active.`,
+          });
+        }
+
+        return json({ ok: true, status: 'approved', requestId, agency: normalizeAgencyDoc(agencyId, agencyPayload) });
       } catch (e) {
         return handleAdminError(e);
       }
@@ -2460,7 +3287,7 @@ export function createSuperAdminRoutes({ verifiedUser, services, databaseId }: D
     'POST /api/super-admin/levels/save': [async (ctx) => {
       try {
         const admin = await requireSuperAdmin(ctx);
-        const body = (ctx.body || {}) as { levels?: any[]; resetToOfficial?: boolean };
+        const body = (ctx.body || {}) as { levels?: any[]; resetToOfficial?: boolean; eligibilityRules?: any };
         const validated = body.resetToOfficial
           ? ({ ok: true as const, rows: DEFAULT_LEVEL_ROWS })
           : validateAndSanitizeLevelRows(body.levels || []);
@@ -2468,14 +3295,30 @@ export function createSuperAdminRoutes({ verifiedUser, services, databaseId }: D
         const { db } = await services();
         const ref = db.collection('ppAdminConfig').doc('levelConfig');
         const snap = await ref.get();
-        const prevVersion = snap.exists ? Number(snap.data()?.version || 1) : 1;
+        const prevData = snap.exists ? snap.data() || {} : {};
+        const prevVersion = Number(prevData.version || 1);
+        const eligibilityRules = body.resetToOfficial
+          ? { ...DEFAULT_ELIGIBILITY_RULES }
+          : body.eligibilityRules !== undefined
+            ? sanitizeEligibilityRules(body.eligibilityRules)
+            : sanitizeEligibilityRules(prevData.eligibilityRules);
+        const bands = buildLevelBands(validated.rows);
+        const milestones = buildMilestoneCheckpoints(validated.rows);
+        const maxRow = validated.rows[100] || DEFAULT_LEVEL_ROWS[100];
         const now = new Date();
         const payload = {
           key: 'levelConfig',
           schemaVersion: LEVEL_SCHEMA_VERSION,
+          maxLevel: MAX_LEVEL,
           coinsPerPkr: 10,
+          pkrPerCoin: PKR_PER_COIN,
           pkrPer100kCoins: 10000,
+          level100TotalCoins: maxRow.cumulativeCoins,
+          level100PkrValue: maxRow.pkrValue,
           version: prevVersion + 1,
+          eligibilityRules,
+          bands,
+          milestones,
           levels: validated.rows,
           updatedBy: String(admin.email || ''),
           updatedAt: now,
@@ -2817,6 +3660,449 @@ export function createSuperAdminRoutes({ verifiedUser, services, databaseId }: D
           `Updated PK rules: duration=${sanitized.matchDurationSec}s, auto3xStart=${sanitized.auto3xStartElapsedSec}s, auto3xDur=${sanitized.auto3xDurationSec}s, boosterDur=${sanitized.boosterDurationSec}s, hostWin>${sanitized.hostWinBoosterThresholdCoins}, gifterMilestone>=${sanitized.gifterMilestoneCoins}`
         );
         return json({ ok: true, pkConfig: sanitized });
+      } catch (e) {
+        return handleAdminError(e);
+      }
+    }],
+
+    // ==================== COIN PACKAGES & MULTI-PROVIDER PAYMENTS STUDIO ====================
+    'POST /api/super-admin/coin-packages/list': [async (ctx) => {
+      try {
+        await requireSuperAdmin(ctx);
+        const { db } = await services();
+        const packages = await getCoinPackagesCatalog(db, { includeInactive: true, forceRefresh: true });
+        return json({
+          packages,
+          googlePlay: getGooglePlayBillingConfigStatus(),
+        });
+      } catch (e) {
+        return handleAdminError(e);
+      }
+    }],
+
+    'POST /api/super-admin/coin-packages/save': [async (ctx) => {
+      try {
+        const admin = await requireSuperAdmin(ctx);
+        const body = (ctx.body || {}) as Record<string, any>;
+        const { db } = await services();
+        const saved = await saveCoinPackageConfig(
+          db,
+          {
+            productId: String(body.productId || ''),
+            googlePlayProductId: body.googlePlayProductId !== undefined ? String(body.googlePlayProductId) : undefined,
+            name: body.name !== undefined ? String(body.name) : undefined,
+            coins: Number(body.coins),
+            pricePkr: Number(body.pricePkr),
+            popular: body.popular !== undefined ? Boolean(body.popular) : undefined,
+            badgeText: body.badgeText !== undefined ? String(body.badgeText) : undefined,
+            active: body.active !== undefined ? Boolean(body.active) : undefined,
+            playStoreEnabled: body.playStoreEnabled !== undefined ? Boolean(body.playStoreEnabled) : undefined,
+            websiteEnabled: body.websiteEnabled !== undefined ? Boolean(body.websiteEnabled) : undefined,
+            displayOrder: body.displayOrder !== undefined ? Number(body.displayOrder) : undefined,
+          },
+          admin.email,
+        );
+        await logAudit(
+          db,
+          admin,
+          'coin_package_save',
+          saved.productId,
+          `Updated coin package ${saved.productId}: ${saved.coins.toLocaleString()} Coins = Rs. ${saved.pricePkr.toLocaleString()} (active=${saved.active}, popular=${saved.popular}, play=${saved.playStoreEnabled})`,
+        );
+        return json({ ok: true, pkg: saved });
+      } catch (e) {
+        return handleAdminError(e);
+      }
+    }],
+
+    'POST /api/super-admin/coin-packages/reset': [async (ctx) => {
+      try {
+        const admin = await requireSuperAdmin(ctx);
+        const { db } = await services();
+        const packages = await resetDefaultCoinPackages(db, admin.email);
+        await logAudit(
+          db,
+          admin,
+          'coin_packages_reset',
+          'ppCoinPackages',
+          'Reset all 11 official coin packages to default PKR pricing (10 Coins = Rs. 1)',
+        );
+        return json({ ok: true, packages });
+      } catch (e) {
+        return handleAdminError(e);
+      }
+    }],
+
+    'POST /api/super-admin/payments/overview': [async (ctx) => {
+      try {
+        await requireSuperAdmin(ctx);
+        const body = (ctx.body || {}) as { provider?: string; status?: string; query?: string; limit?: number };
+        const providerFilter = String(body.provider || 'all').trim().toLowerCase();
+        const statusFilter = String(body.status || 'all').trim().toLowerCase();
+        const q = String(body.query || '').trim().toLowerCase();
+        const maxRows = Math.min(250, Math.max(20, Number(body.limit || 120)));
+
+        const { db } = await services();
+        const snap = await db.collection('ppPaymentOrders').limit(500).get().catch(() => ({ docs: [] as any[] }));
+
+        const allOrders = snap.docs
+          .map((d: any) => {
+            const o = d.data() || {};
+            const provider = String(o.provider || 'safepay').trim().toLowerCase();
+            const status = String(o.status || 'pending').trim().toLowerCase();
+            return {
+              id: d.id,
+              orderId: String(o.orderId || d.id),
+              googlePlayOrderId: String(o.googlePlayOrderId || ''),
+              uid: String(o.uid || ''),
+              userDisplayName: String(o.userDisplayName || ''),
+              userPermanentId: String(o.userPermanentId || ''),
+              provider,
+              environment: String(o.environment || ''),
+              packageId: String(o.packageId || ''),
+              isCustom: Boolean(o.isCustom),
+              coins: Math.max(0, Math.floor(Number(o.coins || 0))),
+              amountPkr: Math.max(0, Math.round(Number(o.amountPkr || 0))),
+              localizedPrice: String(o.localizedPrice || ''),
+              currency: String(o.currency || 'PKR'),
+              status,
+              credited: Boolean(o.credited),
+              isTestPurchase: Boolean(o.isTestPurchase),
+              voidedDetected: Boolean(o.voidedDetected),
+              refundReason: String(o.refundReason || ''),
+              refundDeductedCoins: Number(o.refundDeductedCoins || 0),
+              providerReference: String(o.providerReference || o.tracker || ''),
+              referenceNote: String(o.referenceNote || ''),
+              createdAt: toIso(o.createdAt),
+              paidAt: toIso(o.paidAt),
+              refundedAt: toIso(o.refundedAt),
+              updatedAt: toIso(o.updatedAt),
+            };
+          })
+          .sort((a: any, b: any) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || ''));
+
+        let totalCoinSales = 0;
+        let totalPkrRevenue = 0;
+        let successfulCount = 0;
+        let pendingCount = 0;
+        let failedCount = 0;
+        let refundedCount = 0;
+        let testPurchasesCount = 0;
+        let voidedAlertCount = 0;
+
+        const providerSummary: Record<string, { count: number; paidCount: number; coins: number; pkr: number }> = {
+          google_play: { count: 0, paidCount: 0, coins: 0, pkr: 0 },
+          safepay: { count: 0, paidCount: 0, coins: 0, pkr: 0 },
+          jazzcash: { count: 0, paidCount: 0, coins: 0, pkr: 0 },
+          easypaisa: { count: 0, paidCount: 0, coins: 0, pkr: 0 },
+          bank_transfer: { count: 0, paidCount: 0, coins: 0, pkr: 0 },
+        };
+
+        for (const o of allOrders) {
+          if (!providerSummary[o.provider]) {
+            providerSummary[o.provider] = { count: 0, paidCount: 0, coins: 0, pkr: 0 };
+          }
+          providerSummary[o.provider].count += 1;
+          if (o.isTestPurchase) testPurchasesCount += 1;
+          if (o.voidedDetected && o.status !== 'refunded') voidedAlertCount += 1;
+
+          if (o.status === 'paid' || o.status === 'completed') {
+            successfulCount += 1;
+            if (!o.isTestPurchase) {
+              totalCoinSales += o.coins;
+              totalPkrRevenue += o.amountPkr;
+              providerSummary[o.provider].paidCount += 1;
+              providerSummary[o.provider].coins += o.coins;
+              providerSummary[o.provider].pkr += o.amountPkr;
+            }
+          } else if (o.status === 'pending') {
+            pendingCount += 1;
+          } else if (o.status === 'refunded') {
+            refundedCount += 1;
+          } else {
+            failedCount += 1;
+          }
+        }
+
+        const filtered = allOrders
+          .filter((o: any) => {
+            if (providerFilter && providerFilter !== 'all' && o.provider !== providerFilter) return false;
+            if (statusFilter && statusFilter !== 'all') {
+              if (statusFilter === 'failed' && !['failed', 'cancelled'].includes(o.status)) return false;
+              else if (statusFilter !== 'failed' && o.status !== statusFilter) return false;
+            }
+            if (q) {
+              const hay = `${o.orderId} ${o.googlePlayOrderId} ${o.uid} ${o.userDisplayName} ${o.userPermanentId} ${o.packageId} ${o.provider} ${o.providerReference}`.toLowerCase();
+              if (!hay.includes(q)) return false;
+            }
+            return true;
+          })
+          .slice(0, maxRows);
+
+        return json({
+          summary: {
+            totalOrders: allOrders.length,
+            totalCoinSales,
+            totalPkrRevenue,
+            successfulCount,
+            pendingCount,
+            failedCount,
+            refundedCount,
+            testPurchasesCount,
+            voidedAlertCount,
+          },
+          providerSummary,
+          googlePlay: getGooglePlayBillingConfigStatus(),
+          orders: filtered,
+        });
+      } catch (e) {
+        return handleAdminError(e);
+      }
+    }],
+
+    'POST /api/super-admin/payments/approve-manual': [async (ctx) => {
+      try {
+        const admin = await requireSuperAdmin(ctx);
+        const body = (ctx.body || {}) as { orderId?: string; referenceNote?: string };
+        const orderId = String(body.orderId || '').trim();
+        if (!orderId) return error('orderId is required.', 400);
+        const note = String(body.referenceNote || '').trim().slice(0, 200);
+        const { db } = await services();
+        const orderRef = db.collection('ppPaymentOrders').doc(orderId);
+
+        const result = await db.runTransaction(async (tx: any) => {
+          const snap = await tx.get(orderRef);
+          if (!snap.exists) throw new Error('Payment order not found.');
+          const order = snap.data() || {};
+          const provider = String(order.provider || '').toLowerCase();
+          if (!['jazzcash', 'easypaisa', 'bank_transfer'].includes(provider)) {
+            throw new Error('Only manual website orders (JazzCash, Easypaisa, Bank Transfer) can be manually approved.');
+          }
+          if (order.credited === true || order.status === 'paid') {
+            throw new Error('This order has already been credited.');
+          }
+          if (order.status === 'refunded') {
+            throw new Error('Cannot approve a refunded order.');
+          }
+          const uid = String(order.uid || '').trim();
+          const coinsToAdd = Math.max(0, Math.floor(Number(order.coins || 0)));
+          const amountPkr = Math.max(0, Math.round(Number(order.amountPkr || 0)));
+          if (!uid || coinsToAdd <= 0) throw new Error('Invalid order user or coin amount.');
+
+          const userRef = db.collection('ppUsers').doc(uid);
+          const userSnap = await tx.get(userRef);
+          const userData = userSnap.exists ? userSnap.data() || {} : {};
+          const currentCoins = Math.max(0, Math.floor(Number(userData.coinBalance ?? userData.coinsBalance ?? 0)));
+          const nextCoins = currentCoins + coinsToAdd;
+          const now = new Date();
+
+          tx.set(userRef, { coinBalance: nextCoins, updatedAt: now }, { merge: true });
+          tx.set(
+            orderRef,
+            {
+              status: 'paid',
+              credited: true,
+              paidAt: now,
+              updatedAt: now,
+              verifiedVia: 'super_admin_manual_approval',
+              approvedBy: admin.email,
+              referenceNote: note || String(order.referenceNote || ''),
+            },
+            { merge: true },
+          );
+
+          const walletTxRef = db.collection('ppWalletTransactions').doc(`man_${orderId.slice(0, 32)}`);
+          tx.set(walletTxRef, {
+            transactionId: walletTxRef.id,
+            uid,
+            walletType: 'gifting',
+            type: `${provider}_purchase`,
+            amount: coinsToAdd,
+            coinDelta: coinsToAdd,
+            diamondDelta: 0,
+            amountPkr,
+            currency: 'PKR',
+            previousBalance: currentCoins,
+            newBalance: nextCoins,
+            status: 'completed',
+            qualifyingSpend: false,
+            relatedId: orderId,
+            provider,
+            description: `Purchased +${coinsToAdd.toLocaleString()} Coins via ${provider.toUpperCase()} (Rs. ${amountPkr.toLocaleString()})`,
+            note: note || `Verified ${provider} top-up (+${coinsToAdd.toLocaleString()} Coins)`,
+            createdAt: now,
+          });
+
+          return { uid, coinsToAdd, amountPkr, nextCoins, provider };
+        });
+
+        await logAudit(
+          db,
+          admin,
+          'payment_manual_approve',
+          orderId,
+          `Approved ${result.provider} order ${orderId} (+${result.coinsToAdd.toLocaleString()} Coins, Rs. ${result.amountPkr.toLocaleString()}) for uid=${result.uid}`,
+        );
+        void dispatchNotification(db, {
+          uid: result.uid,
+          category: 'official',
+          type: 'Wallet',
+          title: 'Coins Credited to Your Wallet',
+          body: `+${result.coinsToAdd.toLocaleString()} Gifting Coins (Rs. ${result.amountPkr.toLocaleString()}) have been credited to your account.`,
+        });
+        return json({ ok: true, orderId, ...result });
+      } catch (e) {
+        return handleAdminError(e);
+      }
+    }],
+
+    'POST /api/super-admin/payments/refund': [async (ctx) => {
+      try {
+        const admin = await requireSuperAdmin(ctx);
+        const body = (ctx.body || {}) as { orderId?: string; reason?: string; deductCoins?: boolean };
+        const orderId = String(body.orderId || '').trim();
+        const reason = String(body.reason || 'Refund / chargeback reconciliation').trim().slice(0, 240);
+        const shouldDeduct = body.deductCoins !== false;
+        if (!orderId) return error('orderId is required.', 400);
+
+        const { db } = await services();
+        const orderRef = db.collection('ppPaymentOrders').doc(orderId);
+
+        const result = await db.runTransaction(async (tx: any) => {
+          const orderSnap = await tx.get(orderRef);
+          if (!orderSnap.exists) throw new Error('Payment order not found.');
+          const order = orderSnap.data() || {};
+          if (order.status === 'refunded') throw new Error('This order is already marked refunded.');
+
+          const uid = String(order.uid || '').trim();
+          const orderCoins = Math.max(0, Math.floor(Number(order.coins || 0)));
+          const wasCredited = Boolean(order.credited);
+          const now = new Date();
+          let deductedCoins = 0;
+          let previousBalance = 0;
+          let nextBalance = 0;
+
+          if (wasCredited && shouldDeduct && uid && orderCoins > 0) {
+            const userRef = db.collection('ppUsers').doc(uid);
+            const userSnap = await tx.get(userRef);
+            const userData = userSnap.exists ? userSnap.data() || {} : {};
+            previousBalance = Math.max(0, Math.floor(Number(userData.coinBalance ?? userData.coinsBalance ?? 0)));
+            deductedCoins = Math.min(previousBalance, orderCoins);
+            nextBalance = Math.max(0, previousBalance - deductedCoins);
+
+            // Preserve diamonds, levels, and all other balances untouched
+            tx.set(userRef, { coinBalance: nextBalance, updatedAt: now }, { merge: true });
+
+            const reversalTxRef = db.collection('ppWalletTransactions').doc(`ref_${orderId.slice(0, 32)}`);
+            tx.set(reversalTxRef, {
+              transactionId: reversalTxRef.id,
+              uid,
+              walletType: 'gifting',
+              type: 'payment_refund_reversal',
+              amount: -deductedCoins,
+              coinDelta: -deductedCoins,
+              diamondDelta: 0,
+              amountPkr: Number(order.amountPkr || 0),
+              currency: String(order.currency || 'PKR'),
+              previousBalance,
+              newBalance: nextBalance,
+              status: 'refunded',
+              qualifyingSpend: false,
+              relatedId: orderId,
+              provider: String(order.provider || ''),
+              description: `Refund reconciliation for order ${orderId} (-${deductedCoins.toLocaleString()} Coins)`,
+              note: reason,
+              createdAt: now,
+            });
+          }
+
+          tx.set(
+            orderRef,
+            {
+              status: 'refunded',
+              refundReason: reason,
+              refundDeductedCoins: deductedCoins,
+              refundedBy: admin.email,
+              refundedAt: now,
+              updatedAt: now,
+            },
+            { merge: true },
+          );
+
+          if (order.purchaseTokenHash) {
+            const gpRef = db.collection('ppGooglePlayPurchases').doc(String(order.purchaseTokenHash));
+            tx.set(
+              gpRef,
+              {
+                status: 'refunded',
+                refundReason: reason,
+                refundDeductedCoins: deductedCoins,
+                refundedAt: now,
+                updatedAt: now,
+              },
+              { merge: true },
+            );
+          }
+
+          return { uid, orderCoins, deductedCoins, previousBalance, nextBalance, wasCredited };
+        });
+
+        await logAudit(
+          db,
+          admin,
+          'payment_refund_reconcile',
+          orderId,
+          `Reconciled refund for ${orderId} (deducted ${result.deductedCoins.toLocaleString()} / ${result.orderCoins.toLocaleString()} Coins). Reason: ${reason}`,
+        );
+        return json({ ok: true, orderId, ...result });
+      } catch (e) {
+        return handleAdminError(e);
+      }
+    }],
+
+    'POST /api/super-admin/payments/reconcile-voided': [async (ctx) => {
+      try {
+        const admin = await requireSuperAdmin(ctx);
+        const { db } = await services();
+        const voided = await fetchGooglePlayVoidedPurchases();
+        let matchedCount = 0;
+        const flaggedOrders: string[] = [];
+        const now = new Date();
+
+        for (const item of voided) {
+          if (!item.purchaseTokenHash) continue;
+          const orderDocId = `gp_${item.purchaseTokenHash.slice(0, 28)}`;
+          const orderRef = db.collection('ppPaymentOrders').doc(orderDocId);
+          const snap = await orderRef.get();
+          if (snap.exists) {
+            matchedCount += 1;
+            flaggedOrders.push(orderDocId);
+            await orderRef.set(
+              {
+                voidedDetected: true,
+                voidedTimeMillis: item.voidedTimeMillis,
+                voidedReason: item.voidedReason,
+                voidedSource: item.voidedSource,
+                updatedAt: now,
+              },
+              { merge: true },
+            );
+          }
+        }
+
+        await logAudit(
+          db,
+          admin,
+          'google_play_voided_sync',
+          'ppPaymentOrders',
+          `Synced Google Play Voided Purchases: ${voided.length} voided upstream, ${matchedCount} matched local orders`,
+        );
+        return json({
+          ok: true,
+          upstreamVoidedCount: voided.length,
+          matchedCount,
+          flaggedOrders,
+        });
       } catch (e) {
         return handleAdminError(e);
       }

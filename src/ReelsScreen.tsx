@@ -260,6 +260,14 @@ export default function ReelsScreen({
     };
   }, [initialReelId]);
 
+  useEffect(() => {
+    const onPullRefresh = () => {
+      void loadFeed(feedMode);
+    };
+    window.addEventListener('pardais:pull-refresh', onPullRefresh);
+    return () => window.removeEventListener('pardais:pull-refresh', onPullRefresh);
+  }, [feedMode]);
+
   const visibleReels = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     if (!q) return reels;
